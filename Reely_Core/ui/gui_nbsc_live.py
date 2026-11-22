@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+gui_nbsc_live.py - Live Buffered NBSC Video Receiver UI & Session Controller
+===========================================================================
+Toolkit-agnostic live receiver controller (`NBSCLiveController`) plus Deep Red
+Aurora GTK 4.0 and Tkinter panel builders for real-time buffered NBSC cassette
+video playback, verification status, adaptive sync telemetry, and WAV test streaming.
+
+Strictly 7-bit ASCII and zero heavy NumPy/SciPy top-level imports so GUI startup
+stays instantaneous across both Python 3.15 (GTK 4) and Python 3.14 runtimes.
+"""
+
+import os
+import tempfile
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from Reely_Core.NBSC_Plus.nbsc_protocol import (
+    LIVE_BUFFER_PROFILES,
+    TAPE_SIM_PROFILES,
+)
+from Reely_Core.Data_Archival.vault_tags import (
+    format_vault_display_label,
+    is_cassette_audio_file,
+    is_nbsc_vault_file,
+    resolve_decoder_hints_from_tags,
+    strip_vault_suffix,
+)
+
+
+class NBSCLiveController:
+    """
+    Coordinates incoming DCD pilot hooks, verified `NBSCLiveSession` instances,
+    one-shot GUI navigation on verified `N2` headers, and local WAV test playback.
+    """
+
+    def __init__(
+        self,
+        bridge: Any,
+        navigate_cb: Callable[[str], None],
+        dispatch_cb: Callable[[Callable[[], None]], None],
+        status_cb: Callable[[str], None],
+        log_cb: Callable[[str], None],
+    ) -> None:
+        self.bridge = bridge
+        self.navigate_cb = navigate_cb
+        self.dispatch_cb = dispatch_cb
+        self.status_cb = status_cb
+        self.log_cb = log_cb
+
+        self._lock = threading.RLock()
+        self.active_session: Optional[Any] = None
+        self.wav_feeder: Optional[Any] = None
+        self._test_dcd: Optional[Any] = None
+        self._test_tmp: Optional[tempfile.TemporaryDirectory] = None
+        self._local_seq: int = 0
+        self._last_auto_opened_key: Optional[Tuple[str, int, int]] = None
+
+        self.auto_open_enabled: bool = bool(bridge.settings.get("auto_open_live_nbsc", True))
+        self.buffer_mode: str = str(bridge.settings.get("live_nbsc_buffer_mode", "auto") or "auto")
+        self.volume_pct: int = max(0, min(100, int(bridge.settings.get("live_nbsc_volume", 80))))
+        self.volume: float = self.volume_pct / 100.0
+        self.muted: bool = bool(bridge.settings.get("live_nbsc_muted", False))
+        self.paused: bool = False
+        self._on_wake_ui_cb: Optional[Callable[[], None]] = None
+
+    def set_wake_ui_callback(self, cb: Optional[Callable[[], None]]) -> None:
+        self._on_wake_ui_cb = cb
+
+    def _wake_ui(self) -> None:
+        cb = self._on_wake_ui_cb
+        if cb is not None:
+            self.dispatch_cb(cb)
+
+    def set_auto_open(self, enabled: bool) -> None:
+        self.auto_open_enabled = bool(enabled)
+        self.bridge.update_setting("auto_open_live_nbsc", self.auto_open_enabled)
+
+    def set_buffer_mode(self, mode_key: str) -> None:
+        self.buffer_mode = str(mode_key or "auto")
+        self.bridge.update_setting("live_nbsc_buffer_mode", self.buffer_mode)
+        with self._lock:
+            sess = self.active_session
+        if sess is not None:
+            sess.set_buffer_mode(self.buffer_mode)
+
+    def toggle_pause(self) -> bool:
+        with self._lock:
+            self.paused = not self.paused
+            sess = self.active_session
+            p = self.paused
+        if sess is not None:
+            sess.set_paused(p)
+        return p
+
+    def set_volume_pct(self, pct: int) -> int:
+        clamped = max(0, min(100, int(round(float(pct)))))
+        vol = clamped / 100.0
+        with self._lock:
+            self.volume_pct = clamped
+            self.volume = vol
+            sess = self.active_session
+            test_dcd = self._test_dcd
+            muted = self.muted
+        self.bridge.update_setting("live_nbsc_volume", clamped)
+        if sess is not None:
+            sess.set_volume(vol)
+        if test_dcd is not None and hasattr(test_dcd, "set_live_audio_controls"):
+            test_dcd.set_live_audio_controls(vol, muted)
+        if hasattr(self.bridge, "set_live_audio_controls"):
+            self.bridge.set_live_audio_controls(vol, muted)
+        return clamped
+
+    def set_muted(self, muted: bool) -> bool:
+        m = bool(muted)
+        with self._lock:
+            self.muted = m
+            sess = self.active_session
+            test_dcd = self._test_dcd
+            vol = self.volume
+        self.bridge.update_setting("live_nbsc_muted", m)
+        if sess is not None:
+            sess.set_muted(m)
+        if test_dcd is not None and hasattr(test_dcd, "set_live_audio_controls"):
+            test_dcd.set_live_audio_controls(vol, m)
+        if hasattr(self.bridge, "set_live_audio_controls"):
+            self.bridge.set_live_audio_controls(vol, m)
+        return m
+
+    def attach_session(self, sess: Any) -> None:
+        with self._lock:
+            self.active_session = sess
+            self.paused = False
+            vol = self.volume
+            muted = self.muted
+        if sess is not None:
+            sess.set_buffer_mode(self.buffer_mode)
+            sess.set_paused(False)
+            if hasattr(sess, "set_volume"):
+                sess.set_volume(vol)
+            if hasattr(sess, "set_muted"):
+                sess.set_muted(muted)
+        self._wake_ui()
+
+    def handle_dcd_live_event(self, ev: Dict[str, Any], source_tag: str = "dcd") -> None:
+        """
+        Handle lifecycle milestones emitted by `AutoDecodeSquelchDaemon` / `NBSCLiveSession`.
+        Auto-navigates to `nbsc_live` ONLY after strict `N2` CRC-16 verification, and
+        at most once per verified session ID.
+        """
+        kind = str(ev.get("kind", ""))
+        sess = ev.get("session")
+        sid = int(ev.get("session_id", 0))
+
+        if kind == "verifying":
+            hz = float(ev.get("pilot_hz", 1500.0))
+            self.status_cb(f"NBSC Live: Verifying {hz:.0f} Hz carrier for N2 FEC packet...")
+            if sess is not None and source_tag != "dcd":
+                self.attach_session(sess)
+            return
+
+        if kind == "verified":
+            summary = str(ev.get("summary", "NBSC Video"))
+            vitc = bool(ev.get("vitc_recovered", False))
+            spd = float(ev.get("speed_ratio", 1.0))
+            cal_s = "CAL: ACTIVE" if ev.get("calibrated") else "FLAT/BYPASSED"
+            self.attach_session(sess)
+            self.log_cb(
+                f"\n[LIVE NBSC VERIFIED] {summary} | Speed={spd:.4f}x | VITC={vitc} | {cal_s}\n"
+            )
+            self.status_cb(f"NBSC Live VERIFIED ({cal_s}): {summary}")
+            open_key = (source_tag, sid, id(sess))
+            should_nav = False
+            with self._lock:
+                if self.auto_open_enabled and open_key != self._last_auto_opened_key:
+                    self._last_auto_opened_key = open_key
+                    should_nav = True
+            if should_nav:
+                def _go() -> None:
+                    self.navigate_cb("nbsc_live")
+                    self._wake_ui()
+                self.dispatch_cb(_go)
+            return
+
+        if kind == "rejected":
+            reason = str(ev.get("reason", "No valid N2 header."))
+            self.log_cb(f"\n[LIVE NBSC REJECTED] {reason}\n")
+            self.status_cb(f"NBSC Verification Rejected: {reason}")
+            self._wake_ui()
+            return
+
+        if kind == "signal_lost":
+            self.status_cb("NBSC Live: Video sync lost -- holding last valid frame.")
+            self._wake_ui()
+            return
+
+        if kind == "ended":
+            self._wake_ui()
+            return
+
+        if kind == "error":
+            reason = str(ev.get("reason", "stream error"))
+            self.log_cb(f"\n[!] Live NBSC Error: {reason}\n")
+            self.status_cb(f"Live NBSC Error: {reason}")
+            self._wake_ui()
+
+    @staticmethod
+    def list_available_nbsc_wavs(app: Any) -> List[str]:
+        """Collect WAV paths from Export/ (+ subdirs), Convert/Loop_folder/, and nbsc_rd_results/wav."""
+        dirs = [
+            app.export_dir,
+            app.received_dir,
+            os.path.join(app.root_dir, "nbsc_rd_results", "wav"),
+            os.path.join(os.path.dirname(app.root_dir), "nbsc_rd_results", "wav"),
+        ]
+        seen = set()
+        found: List[str] = []
+
+        def _scan_dir(folder: str, include_subdirs: bool) -> None:
+            if not folder or not os.path.isdir(folder):
+                return
+            try:
+                names = sorted(os.listdir(folder))
+            except OSError:
+                return
+            for fn in names:
+                if fn.startswith(".") or fn == "__pycache__":
+                    continue
+                full = os.path.join(folder, fn)
+                if os.path.isdir(full):
+                    if include_subdirs:
+                        _scan_dir(full, False)
+                    continue
+                if not is_cassette_audio_file(fn) or not os.path.isfile(full):
+                    continue
+                rp = os.path.realpath(full)
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(full)
+
+        for d in dirs:
+            _scan_dir(d, True)
+        # Prioritize NBSC+ vault / Sharp R10 WAVs before generic archive WAVs
+        found.sort(
+            key=lambda p: (
+                0 if is_nbsc_vault_file(p) else (1 if ("nbsc" in os.path.basename(p).lower() or "r10_" in os.path.basename(p).lower()) else 2),
+                os.path.basename(p).lower(),
+            )
+        )
+        return found
+
+    def start_wav_live_playback(
+        self,
+        wav_path: str,
+        sim_profile: str = "clean",
+        via_dcd_test: bool = False,
+    ) -> bool:
+        """
+        Stream a WAV file at real-time speed directly into a live session OR
+        through an isolated manual-feed `AutoDecodeSquelchDaemon` to test pilot hook + auto-open.
+        """
+        if not wav_path or not os.path.isfile(wav_path):
+            self.log_cb("\n[Warning] Select a valid NBSC .wav file to stream live.\n")
+            self.status_cb("No NBSC WAV selected for live streaming.")
+            return False
+
+        self.stop_local_playback()
+
+        from Reely_Core.NBSC_Plus.nbsc_live import NBSCLiveSession, NBSCWavLiveFeeder
+
+        hints = resolve_decoder_hints_from_tags(wav_path)
+        eff_buf_mode = self.buffer_mode
+        if self.buffer_mode == "auto" and hints.get("recommended_buffer_mode") == "resilient":
+            eff_buf_mode = "balanced_06"
+        clean_name = strip_vault_suffix(wav_path) if hints.get("is_vault") else os.path.basename(wav_path)
+        if hints.get("is_vault"):
+            self.log_cb(f"\n[VAULT TAGS] Auto-configured live receiver from tags: {hints['summary']}\n")
+
+        comp, cal_badge = _resolve_active_calibration()
+        feeder = NBSCWavLiveFeeder(
+            wav_path=wav_path,
+            sim_profile=sim_profile,
+            realtime_pace=1.0,
+            chunk_samples=1024,
+        )
+        if not via_dcd_test:
+            with self._lock:
+                self._local_seq += 1
+                sid = self._local_seq
+            sess = NBSCLiveSession(
+                session_id=sid,
+                source_label=f"{clean_name} [{sim_profile}]",
+                pilot_hz=1500.0,
+                buffer_mode=eff_buf_mode,
+                event_callback=lambda ev: self.handle_dcd_live_event(ev, source_tag="wav_direct"),
+                compensation=comp,
+                live_realtime=True,
+                enable_audio_output=True,
+                initial_volume=self.volume,
+                initial_muted=self.muted,
+            )
+            with self._lock:
+                self.wav_feeder = feeder
+            self.attach_session(sess)
+            self.log_cb(
+                f"\n[LIVE STREAM] Streaming '{clean_name}' (sim={sim_profile}, buf={eff_buf_mode}, {cal_badge})...\n"
+            )
+            self.status_cb(f"Live NBSC+ stream started ({cal_badge}): {clean_name}")
+            feeder.start_into_session(sess)
+            return True
+
+        # Simulated DCD Pilot Lock -> Verify -> Auto-Open pipeline inside isolated temp dirs
+        from Reely_Core.audio.audio_hw import AutoDecodeSquelchDaemon
+
+        tmp_dir = tempfile.TemporaryDirectory(prefix="nbsc_live_sim_")
+        rx = os.path.join(tmp_dir.name, "rx")
+        conv = os.path.join(tmp_dir.name, "conv")
+        os.makedirs(rx, exist_ok=True)
+        os.makedirs(conv, exist_ok=True)
+
+        dcd = AutoDecodeSquelchDaemon(
+            output_dir=rx,
+            converted_dir=conv,
+            capture_mode="manual_feed",
+            enable_audio_cue=False,
+            live_video_callback=lambda ev: self.handle_dcd_live_event(ev, source_tag="dcd_sim"),
+            live_buffer_mode=eff_buf_mode,
+            calibration_compensation=comp,
+            live_realtime=True,
+            decode_callback=lambda res: self.log_cb(f"\n[DCD SIM FINISHED] {res.get('summary', '')}\n"),
+        )
+        with self._lock:
+            self._test_tmp = tmp_dir
+            self._test_dcd = dcd
+            self.wav_feeder = feeder
+        dcd.set_live_audio_controls(self.volume, self.muted)
+        dcd.start()
+        self.log_cb(
+            f"\n[DCD SIM TEST] Injecting '{clean_name}' ({sim_profile}) into isolated DCD squelch...\n"
+        )
+        self.status_cb(f"Simulated DCD listening for pilot on '{clean_name}'...")
+        feeder.start_into_dcd(dcd, lead_silence_sec=0.25, trail_silence_sec=1.8)
+        return True
+
+    def stop_local_playback(self) -> None:
+        """Stop active WAV feeder, simulated DCD harness, and abort attached live session."""
+        with self._lock:
+            feeder = self.wav_feeder
+            self.wav_feeder = None
+            test_dcd = self._test_dcd
+            self._test_dcd = None
+            tmp_dir = self._test_tmp
+            self._test_tmp = None
+            sess = self.active_session
+            self.active_session = None
+            self.paused = False
+
+        if feeder is not None:
+            try:
+                feeder.stop(timeout=0.4)
+            except Exception:
+                pass
+        if test_dcd is not None:
+            try:
+                test_dcd.force_abort()
+            except Exception:
+                pass
+        if sess is not None:
+            try:
+                sess.abort()
+            except Exception:
+                pass
+        if tmp_dir is not None:
+            try:
+                tmp_dir.cleanup()
+            except Exception:
+                pass
+        self._wake_ui()
+
+    def shutdown(self) -> None:
+        """Clean non-blocking teardown invoked on GUI window close."""
+        self._on_wake_ui_cb = None
+        self.stop_local_playback()
+
+
+def _resolve_active_calibration() -> tuple:
+    """Lazy-load active calibration compensation and status label without heavy DSP imports."""
+    try:
+        from Reely_Core.audio.deck_calibration import CalibrationManager
+        prof = CalibrationManager.load()
+        comp = prof.to_compensation()
+        _, short_badge, _ = prof.status_badge()
+        return comp, short_badge
+    except Exception:
+        return None, "FLAT/BYPASSED"
+
+
+def _session_cal_tag(sess: Any) -> str:
+    comp = getattr(sess, "compensation", None) if sess is not None else None
+    return "CAL: ACTIVE" if (comp is not None and getattr(comp, "active", False)) else "FLAT/BYPASSED"
+
+
+def _format_telemetry_line(tel: Any, cal_label: str = "") -> str:
+    if tel is None:
+        return "State: STANDBY | Resolution: -- | Sync Buffer: 0 ms | Backend: stdlib"
+    dims = f"{tel.width}x{tel.height}@{tel.fps:g}" if tel.width > 0 else "--"
+    ch_s = "L+R" if tel.channels == 2 else "Mono"
+    rot_s = " 90V->Upright" if getattr(tel, "auto_rotated_vertical", False) else ""
+    asp_lbl = getattr(tel, "aspect_label", "4:3")
+    asp_s = f" [{asp_lbl}{rot_s}]" if tel.width > 0 else ""
+    aud_lbl = str(getattr(tel, "audio_label", "None") or "None")
+    aud_s = f" | Aud: {aud_lbl}" if tel.width > 0 else ""
+    vitc_s = " | VITC" if tel.vitc_recovered else ""
+    cal_s = f" | {cal_label}" if cal_label else ""
+    return (
+        f"State: {tel.state} | {dims}{asp_s} {tel.interlace}:1 {ch_s}{aud_s} | "
+        f"Buf: {tel.buffer_ms:.0f}/{tel.target_buffer_ms:.0f} ms ({tel.queued_frames} fr) | "
+        f"TBC: {tel.speed_ratio:.4f}x | Dec: {tel.avg_decode_ms:.1f} ms/fr | "
+        f"DOC: {tel.dropouts_concealed} | Drops: {tel.frames_dropped} | "
+        f"Rebuf: {tel.rebuffer_count} | [{tel.backend}{vitc_s}{cal_s}]"
+    )
+
+
+# ---------------------------------------------------------------------
+# GTK 4.0 Live NBSC Video Page Builder
+# ---------------------------------------------------------------------
+
+def build_gtk4_nbsc_live_page(
+    *,
+    app: Any,
+    bridge: Any,
+    stack: Any,
+    make_gtk_section_header: Callable[[str, str], Any],
+    make_gtk_action_button: Callable[[str, str, str], Any],
+    append_gtk_ribbon: Callable[..., Any],
+    switch_section: Callable[[str], None],
+    dispatch_gtk: Callable[[Callable[[], None]], None],
+    set_status: Callable[[str], None],
+    append_log: Callable[[str], None],
+    toggle_global_dcd_cb: Callable[[], None],
+    alive_flag: Dict[str, bool],
+) -> Dict[str, Any]:
+    """Build the GTK 4 Live NBSC Video Receiver page and return control hooks."""
+    import gi
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    ctrl = NBSCLiveController(
+        bridge=bridge,
+        navigate_cb=switch_section,
+        dispatch_cb=dispatch_gtk,
+        status_cb=set_status,
+        log_cb=append_log,
+    )
+
+    v_live = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    v_live.add_css_class("card-panel")
+    v_live.append(make_gtk_section_header("Live NBSC+ Video Receiver & Sync Monitor", "nbsc_live"))
+
+    desc_lbl = Gtk.Label(
+        label=(
+            "Receives live 1500 Hz pilot-locked NBSC+ streams after CRC-16 N2 packet verification, "
+            "buffers frames against tape capstan wow/jitter, and auto-opens only on verified video."
+        ),
+        xalign=0,
+    )
+    desc_lbl.add_css_class("muted-text")
+    desc_lbl.set_wrap(True)
+    v_live.append(desc_lbl)
+
+    # CRT Viewport Bezel + Gtk.Picture
+    crt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    crt_box.add_css_class("nbsc-crt-frame")
+    crt_box.set_vexpand(True)
+    crt_box.set_hexpand(True)
+    crt_box.set_size_request(-1, 270)
+
+    overlay = Gtk.Overlay()
+    overlay.set_vexpand(True)
+    overlay.set_hexpand(True)
+
+    pic = Gtk.Picture()
+    pic.set_can_shrink(True)
+    pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+    pic.set_vexpand(True)
+    pic.set_hexpand(True)
+    overlay.set_child(pic)
+
+    standby_lbl = Gtk.Label(
+        label="NO VERIFIED NBSC SIGNAL\nArm Live DCD or stream a local NBSC WAV below.",
+        justify=Gtk.Justification.CENTER,
+    )
+    standby_lbl.add_css_class("nbsc-standby-text")
+    standby_lbl.set_halign(Gtk.Align.CENTER)
+    standby_lbl.set_valign(Gtk.Align.CENTER)
+    overlay.add_overlay(standby_lbl)
+    crt_box.append(overlay)
+    v_live.append(crt_box)
+
+    # Sync Telemetry Row + Buffer ProgressBar
+    tel_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    state_badge = Gtk.Label(label="STANDBY")
+    state_badge.add_css_class("nbsc-badge-idle")
+    state_badge.add_css_class("telemetry-mono")
+    tel_row.append(state_badge)
+
+    tel_lbl = Gtk.Label(label=_format_telemetry_line(None), xalign=0)
+    tel_lbl.add_css_class("progress-stage-label")
+    tel_lbl.add_css_class("telemetry-mono")
+    tel_lbl.set_hexpand(True)
+    tel_lbl.set_wrap(True)
+    tel_row.append(tel_lbl)
+    v_live.append(tel_row)
+
+    buf_bar = Gtk.ProgressBar()
+    buf_bar.set_fraction(0.0)
+    v_live.append(buf_bar)
+
+    # Controls & Settings Row
+    ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    ctrl_row.append(Gtk.Label(label="Sync Buffer:"))
+    buf_keys = [p[0] for p in LIVE_BUFFER_PROFILES]
+    buf_labels = [p[1] for p in LIVE_BUFFER_PROFILES]
+    buf_dd = Gtk.DropDown(model=Gtk.StringList.new(buf_labels))
+    buf_dd.set_selected(buf_keys.index(ctrl.buffer_mode) if ctrl.buffer_mode in buf_keys else 0)
+    ctrl_row.append(buf_dd)
+
+    auto_open_chk = Gtk.CheckButton(label="Auto-Open on Verified Pilot")
+    auto_open_chk.set_active(ctrl.auto_open_enabled)
+    ctrl_row.append(auto_open_chk)
+    v_live.append(ctrl_row)
+
+    btn_arm_dcd = make_gtk_action_button("Arm / Toggle Live DCD", "microphone_alt", "action-btn")
+    btn_pause = make_gtk_action_button("Pause / Hold Frame", "dots_h", "secondary-btn")
+    btn_stop = make_gtk_action_button("Stop / Reset Stream", "delete", "danger-btn")
+    append_gtk_ribbon(v_live, btn_arm_dcd, btn_pause, btn_stop, sep=False)
+
+    # Local Real-Time WAV Stream Test Bar
+    test_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    test_card.add_css_class("sub-card")
+    test_hdr = Gtk.Label(label="LOCAL CASSETTE WAV TEST STREAMER", xalign=0)
+    test_hdr.add_css_class("sub-card-title")
+    test_card.append(test_hdr)
+
+    wav_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    wav_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+    wav_dd.set_hexpand(True)
+    wav_row.append(wav_dd)
+    wav_row.append(Gtk.Label(label="Tape Sim:"))
+    sim_dd = Gtk.DropDown(model=Gtk.StringList.new(list(TAPE_SIM_PROFILES)))
+    sim_dd.set_selected(0)
+    wav_row.append(sim_dd)
+    test_card.append(wav_row)
+
+    btn_stream_wav = make_gtk_action_button("Stream WAV Live", "audio", "action-btn")
+    btn_sim_dcd = make_gtk_action_button("Simulate DCD Auto-Open", "shield", "secondary-btn")
+    append_gtk_ribbon(test_card, btn_stream_wav, btn_sim_dcd, sep=False)
+    v_live.append(test_card)
+
+    stack.add_named(v_live, "nbsc_live")
+
+    ui_state: Dict[str, Any] = {
+        "wav_paths": [],
+        "timer_id": None,
+        "last_texture": None,
+        "tick_n": 0,
+        "last_badge": "",
+    }
+
+    def _apply_badge_state(st: str) -> None:
+        if ui_state["last_badge"] == st:
+            return
+        ui_state["last_badge"] = st
+        for cls in ("nbsc-badge-idle", "nbsc-badge-verifying", "nbsc-badge-playing", "nbsc-badge-rebuf", "nbsc-badge-error"):
+            state_badge.remove_css_class(cls)
+        state_badge.set_text(st)
+        if st in ("PLAYING", "DRAINING", "COMPLETE"):
+            state_badge.add_css_class("nbsc-badge-playing")
+        elif st in ("VERIFYING", "VERIFIED", "BUFFERING"):
+            state_badge.add_css_class("nbsc-badge-verifying")
+        elif st == "REBUFFERING":
+            state_badge.add_css_class("nbsc-badge-rebuf")
+        elif st in ("REJECTED", "SIGNAL_LOST"):
+            state_badge.add_css_class("nbsc-badge-error")
+        else:
+            state_badge.add_css_class("nbsc-badge-idle")
+
+    def _render_frame(frame: Any) -> None:
+        w = int(frame.width)
+        h = int(frame.height)
+        rgb = frame.rgb_bytes
+        if w <= 0 or h <= 0 or not isinstance(rgb, (bytes, bytearray)) or len(rgb) != w * h * 3:
+            return
+        gbytes = GLib.Bytes.new(rgb)
+        tex = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8, gbytes, w * 3)
+        ui_state["last_texture"] = tex
+        pic.set_paintable(tex)
+        if standby_lbl.get_visible():
+            standby_lbl.set_visible(False)
+
+    def _gtk_tick() -> bool:
+        if not alive_flag["ok"]:
+            ui_state["timer_id"] = None
+            return False
+        sess = ctrl.active_session
+        if sess is None:
+            _apply_badge_state("STANDBY")
+            tel_lbl.set_text(_format_telemetry_line(None))
+            buf_bar.set_fraction(0.0)
+            ui_state["timer_id"] = None
+            return False
+
+        frame = sess.poll_display_frame()
+        if frame is not None:
+            _render_frame(frame)
+
+        ui_state["tick_n"] += 1
+        tel = sess.get_telemetry()
+        if ui_state["tick_n"] % 6 == 0 or frame is not None or tel.state != ui_state["last_badge"]:
+            _apply_badge_state(tel.state)
+            tel_lbl.set_text(_format_telemetry_line(tel, cal_label=_session_cal_tag(sess)))
+            if tel.target_buffer_ms > 0.0:
+                buf_bar.set_fraction(max(0.0, min(1.0, tel.buffer_ms / tel.target_buffer_ms)))
+            else:
+                buf_bar.set_fraction(1.0 if tel.queued_frames > 0 or tel.frames_displayed > 0 else 0.0)
+            if tel.state in ("REJECTED", "COMPLETE", "ABORTED") and not tel.verified:
+                standby_lbl.set_text(tel.status_text or f"Stream {tel.state}")
+                standby_lbl.set_visible(True)
+
+        if tel.state in ("COMPLETE", "REJECTED", "ABORTED") and tel.queued_frames == 0:
+            ui_state["timer_id"] = None
+            return False
+        return True
+
+    def _ensure_timer_running() -> None:
+        if not alive_flag["ok"]:
+            return
+        if ui_state["timer_id"] is None:
+            ui_state["timer_id"] = GLib.timeout_add(16, _gtk_tick)
+
+    ctrl.set_wake_ui_callback(_ensure_timer_running)
+
+    def refresh_wavs() -> None:
+        old_paths = ui_state.get("wav_paths", [])
+        old_idx = wav_dd.get_selected()
+        prev = old_paths[old_idx] if (0 <= old_idx < len(old_paths)) else ""
+        paths = ctrl.list_available_nbsc_wavs(app)
+        ui_state["wav_paths"] = paths
+        labels = [format_vault_display_label(p) for p in paths]
+        wav_dd.set_model(Gtk.StringList.new(labels))
+        if prev and prev in paths:
+            wav_dd.set_selected(paths.index(prev))
+        elif paths:
+            wav_dd.set_selected(0)
+
+    def _get_selected_wav() -> str:
+        idx = wav_dd.get_selected()
+        paths = ui_state["wav_paths"]
+        return paths[idx] if 0 <= idx < len(paths) else ""
+
+    def _get_selected_sim() -> str:
+        idx = sim_dd.get_selected()
+        return TAPE_SIM_PROFILES[idx] if 0 <= idx < len(TAPE_SIM_PROFILES) else "clean"
+
+    buf_dd.connect(
+        "notify::selected",
+        lambda *_a: (
+            ctrl.set_buffer_mode(buf_keys[buf_dd.get_selected()] if buf_dd.get_selected() < len(buf_keys) else "auto"),
+            set_status("Updated Live NBSC Sync Buffer preset."),
+        ),
+    )
+    auto_open_chk.connect(
+        "toggled",
+        lambda b: (
+            ctrl.set_auto_open(b.get_active()),
+            set_status(f"Auto-Open on Verified NBSC Pilot = {b.get_active()}"),
+        ),
+    )
+    btn_arm_dcd.connect("clicked", lambda *_: toggle_global_dcd_cb())
+
+    def _on_pause_click(*_: Any) -> None:
+        p = ctrl.toggle_pause()
+        if hasattr(btn_pause, "_lbl"):
+            btn_pause._lbl.set_text("Resume Playback" if p else "Pause / Hold Frame")
+        set_status("NBSC Live Playback Paused (Frame Held)." if p else "NBSC Live Playback Resumed.")
+
+    def _on_stop_click(*_: Any) -> None:
+        ctrl.stop_local_playback()
+        standby_lbl.set_text("STREAM RESET -- Arm Live DCD or stream a WAV below.")
+        standby_lbl.set_visible(True)
+        pic.set_paintable(None)
+        ui_state["last_texture"] = None
+        _apply_badge_state("STANDBY")
+        tel_lbl.set_text(_format_telemetry_line(None))
+        buf_bar.set_fraction(0.0)
+        set_status("NBSC Live stream reset.")
+
+    btn_pause.connect("clicked", _on_pause_click)
+    btn_stop.connect("clicked", _on_stop_click)
+    btn_stream_wav.connect(
+        "clicked",
+        lambda *_: ctrl.start_wav_live_playback(_get_selected_wav(), sim_profile=_get_selected_sim(), via_dcd_test=False),
+    )
+    btn_sim_dcd.connect(
+        "clicked",
+        lambda *_: ctrl.start_wav_live_playback(_get_selected_wav(), sim_profile=_get_selected_sim(), via_dcd_test=True),
+    )
+
+    def shutdown() -> None:
+        tid = ui_state.get("timer_id")
+        if tid is not None:
+            ui_state["timer_id"] = None
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+        ctrl.shutdown()
+
+    return {
+        "controller": ctrl,
+        "on_dcd_live_event": lambda ev: ctrl.handle_dcd_live_event(ev, source_tag="dcd"),
+        "refresh_wavs": refresh_wavs,
+        "shutdown": shutdown,
+        "set_volume_pct": ctrl.set_volume_pct,
+        "set_muted": ctrl.set_muted,
+        "set_dcd_button_armed": lambda armed: (
+            btn_arm_dcd._lbl.set_text("Disarm Live DCD" if armed else "Arm / Toggle Live DCD")
+            if hasattr(btn_arm_dcd, "_lbl")
+            else None
+        ),
+    }
+
+
+# ---------------------------------------------------------------------
+# Standard Library Tkinter Live NBSC Video Page Builder
+# ---------------------------------------------------------------------
+
+def build_tk_nbsc_live_page(
+    *,
+    app: Any,
+    bridge: Any,
+    parent_page: Any,
+    make_tk_section_header: Callable[[Any, str, str], None],
+    make_tk_ribbon: Callable[..., Any],
+    show_page: Callable[[str], None],
+    dispatch_tk: Callable[[Callable[[], None]], None],
+    set_status: Callable[[str], None],
+    append_log: Callable[[str], None],
+    toggle_global_dcd_cb: Callable[[], None],
+    alive_flag: Dict[str, bool],
+    root: Any,
+    bg_input: str = "#121216",
+    fg_main: str = "#f4f4f5",
+    fg_muted: str = "#a1a1aa",
+    accent: str = "#b91c1c",
+) -> Dict[str, Any]:
+    """Build the Tkinter Live NBSC Video Receiver page and return control hooks."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    try:
+        from PIL import Image, ImageTk
+        _has_pil = True
+    except ImportError:
+        _has_pil = False
+
+    ctrl = NBSCLiveController(
+        bridge=bridge,
+        navigate_cb=show_page,
+        dispatch_cb=dispatch_tk,
+        status_cb=set_status,
+        log_cb=append_log,
+    )
+
+    make_tk_section_header(parent_page, "Live NBSC+ Video Receiver & Sync Monitor", "nbsc_live")
+    ttk.Label(
+        parent_page,
+        text="Verifies 1500 Hz N2 FEC packets, buffers frames against tape jitter, and auto-opens when valid video locks.",
+        style="Muted.TLabel",
+        wraplength=580,
+    ).pack(anchor="w", pady=(0, 4))
+
+    crt_canvas = tk.Canvas(
+        parent_page,
+        height=250,
+        bg="#070709",
+        highlightbackground="#5c1721",
+        highlightthickness=2,
+    )
+    crt_canvas.pack(fill="both", expand=True, pady=(2, 6))
+    crt_canvas.create_text(
+        220, 125,
+        text="NO VERIFIED NBSC SIGNAL\nArm Live DCD or stream a local NBSC WAV below.",
+        fill="#fca5a5",
+        font=("Sans", 10, "bold"),
+        justify="center",
+        tags="standby",
+    )
+
+    tel_var = tk.StringVar(value=_format_telemetry_line(None))
+    tk.Label(
+        parent_page,
+        textvariable=tel_var,
+        bg="#0b0b0e",
+        fg="#e4e4e7",
+        font=("Monospace", 8),
+        anchor="w",
+        padx=8,
+        pady=4,
+    ).pack(fill="x", pady=(0, 4))
+
+    buf_prog = ttk.Progressbar(parent_page, orient="horizontal", mode="determinate", maximum=100)
+    buf_prog.pack(fill="x", pady=(0, 6))
+
+    opt_row = ttk.Frame(parent_page, style="Card.TFrame")
+    opt_row.pack(fill="x", pady=2)
+    ttk.Label(opt_row, text="Sync Buffer:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    buf_keys = [p[0] for p in LIVE_BUFFER_PROFILES]
+    buf_labels = [p[1] for p in LIVE_BUFFER_PROFILES]
+    tk_buf_var = tk.StringVar(
+        value=buf_labels[buf_keys.index(ctrl.buffer_mode)] if ctrl.buffer_mode in buf_keys else buf_labels[0]
+    )
+    buf_combo = ttk.Combobox(opt_row, textvariable=tk_buf_var, values=buf_labels, state="readonly", width=30)
+    buf_combo.pack(side="left", padx=(0, 10))
+    tk_auto_var = tk.BooleanVar(value=ctrl.auto_open_enabled)
+    ttk.Checkbutton(
+        opt_row,
+        text="Auto-Open on Verified Pilot",
+        style="Sub.TCheckbutton",
+        variable=tk_auto_var,
+        command=lambda: ctrl.set_auto_open(tk_auto_var.get()),
+    ).pack(side="left")
+
+    ribbon1 = make_tk_ribbon(parent_page, pad_top=4)
+    tk_pause_var = tk.StringVar(value="Pause / Hold Frame")
+    tk_dcd_var = tk.StringVar(value="Arm / Toggle Live DCD")
+
+    def _on_pause_tk() -> None:
+        p = ctrl.toggle_pause()
+        tk_pause_var.set("Resume Playback" if p else "Pause / Hold Frame")
+
+    def _on_stop_tk() -> None:
+        ctrl.stop_local_playback()
+        crt_canvas.delete("frame")
+        crt_canvas._live_photo_ref = None
+        crt_canvas.itemconfigure("standby", state="normal")
+        tel_var.set(_format_telemetry_line(None))
+        buf_prog["value"] = 0
+
+    ttk.Button(ribbon1, textvariable=tk_dcd_var, command=toggle_global_dcd_cb).pack(side="left", padx=(0, 6))
+    ttk.Button(ribbon1, textvariable=tk_pause_var, style="Secondary.TButton", command=_on_pause_tk).pack(side="left", padx=(0, 6))
+    ttk.Button(ribbon1, text="Stop / Reset Stream", style="Secondary.TButton", command=_on_stop_tk).pack(side="left")
+
+    wav_row = ttk.Frame(parent_page, style="Card.TFrame")
+    wav_row.pack(fill="x", pady=(6, 2))
+    ttk.Label(wav_row, text="Test WAV:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    tk_wav_var = tk.StringVar(value="")
+    wav_combo = ttk.Combobox(wav_row, textvariable=tk_wav_var, values=[], state="readonly", width=34)
+    wav_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+    ttk.Label(wav_row, text="Tape Sim:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    tk_sim_var = tk.StringVar(value="clean")
+    ttk.Combobox(wav_row, textvariable=tk_sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=17).pack(side="left")
+
+    ribbon2 = make_tk_ribbon(parent_page, pad_top=4)
+    ui_state: Dict[str, Any] = {"wav_paths": [], "after_id": None, "tick_n": 0}
+
+    def _sel_wav() -> str:
+        idx = wav_combo.current()
+        paths = ui_state["wav_paths"]
+        return paths[idx] if 0 <= idx < len(paths) else ""
+
+    ttk.Button(
+        ribbon2,
+        text="Stream WAV Live",
+        command=lambda: ctrl.start_wav_live_playback(_sel_wav(), sim_profile=tk_sim_var.get(), via_dcd_test=False),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        ribbon2,
+        text="Simulate DCD Auto-Open",
+        style="Secondary.TButton",
+        command=lambda: ctrl.start_wav_live_playback(_sel_wav(), sim_profile=tk_sim_var.get(), via_dcd_test=True),
+    ).pack(side="left")
+
+    def _render_tk_frame(frame: Any) -> None:
+        w = int(frame.width)
+        h = int(frame.height)
+        rgb = frame.rgb_bytes
+        if w <= 0 or h <= 0 or len(rgb) != w * h * 3:
+            return
+        cw = max(120, int(crt_canvas.winfo_width()))
+        ch = max(90, int(crt_canvas.winfo_height()))
+        if _has_pil:
+            im = Image.frombytes("RGB", (w, h), rgb)
+            scale = min(cw / float(w), ch / float(h))
+            tw = max(1, int(round(w * scale)))
+            th = max(1, int(round(h * scale)))
+            im = im.resize((tw, th), Image.BILINEAR)
+            photo = ImageTk.PhotoImage(im)
+        else:
+            ppm = f"P6\n{w} {h}\n255\n".encode("ascii") + rgb
+            photo = tk.PhotoImage(data=ppm, format="PPM")
+            zoom = max(1, min(6, min(cw // w, ch // h)))
+            if zoom > 1:
+                photo = photo.zoom(zoom, zoom)
+        crt_canvas.itemconfigure("standby", state="hidden")
+        crt_canvas.delete("frame")
+        crt_canvas._live_photo_ref = photo
+        crt_canvas.create_image(cw // 2, ch // 2, image=photo, anchor="center", tags="frame")
+
+    def _tk_tick() -> None:
+        ui_state["after_id"] = None
+        if not alive_flag["ok"]:
+            return
+        sess = ctrl.active_session
+        if sess is None:
+            tel_var.set(_format_telemetry_line(None))
+            buf_prog["value"] = 0
+            return
+        frame = sess.poll_display_frame()
+        if frame is not None:
+            _render_tk_frame(frame)
+        ui_state["tick_n"] += 1
+        tel = sess.get_telemetry()
+        if ui_state["tick_n"] % 6 == 0 or frame is not None:
+            tel_var.set(_format_telemetry_line(tel, cal_label=_session_cal_tag(sess)))
+            if tel.target_buffer_ms > 0.0:
+                buf_prog["value"] = max(0.0, min(100.0, 100.0 * tel.buffer_ms / tel.target_buffer_ms))
+            else:
+                buf_prog["value"] = 100.0 if (tel.queued_frames > 0 or tel.frames_displayed > 0) else 0.0
+        if not (tel.state in ("COMPLETE", "REJECTED", "ABORTED") and tel.queued_frames == 0):
+            ui_state["after_id"] = root.after(16, _tk_tick)
+
+    def _ensure_tk_timer() -> None:
+        if alive_flag["ok"] and ui_state["after_id"] is None:
+            ui_state["after_id"] = root.after(16, _tk_tick)
+
+    ctrl.set_wake_ui_callback(_ensure_tk_timer)
+    buf_combo.bind(
+        "<<ComboboxSelected>>",
+        lambda *_: ctrl.set_buffer_mode(
+            buf_keys[buf_combo.current()] if 0 <= buf_combo.current() < len(buf_keys) else "auto"
+        ),
+    )
+
+    def refresh_wavs() -> None:
+        old_paths = ui_state.get("wav_paths", [])
+        old_idx = wav_combo.current()
+        prev = old_paths[old_idx] if (0 <= old_idx < len(old_paths)) else ""
+        paths = ctrl.list_available_nbsc_wavs(app)
+        ui_state["wav_paths"] = paths
+        labels = [format_vault_display_label(p) for p in paths]
+        wav_combo.configure(values=labels)
+        if prev and prev in paths:
+            wav_combo.current(paths.index(prev))
+        elif labels and wav_combo.current() < 0:
+            wav_combo.current(0)
+
+    def shutdown() -> None:
+        aid = ui_state.get("after_id")
+        if aid is not None:
+            ui_state["after_id"] = None
+            try:
+                root.after_cancel(aid)
+            except Exception:
+                pass
+        ctrl.shutdown()
+
+    return {
+        "controller": ctrl,
+        "on_dcd_live_event": lambda ev: ctrl.handle_dcd_live_event(ev, source_tag="dcd"),
+        "refresh_wavs": refresh_wavs,
+        "shutdown": shutdown,
+        "set_volume_pct": ctrl.set_volume_pct,
+        "set_muted": ctrl.set_muted,
+        "set_dcd_button_armed": lambda armed: tk_dcd_var.set(
+            "Disarm Live DCD" if armed else "Arm / Toggle Live DCD"
+        ),
+    }

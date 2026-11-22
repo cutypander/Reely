@@ -1,0 +1,380 @@
+"""
+NBSC+ Vault Suffix Tagging, Parsing & Standard-WAV Export Helpers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Vault files saved inside Reely workspace folders use an intentional non-`.wav`
+trailing suffix so OS media players and desktop indexers ignore raw FSK/MAC
+cassette signals:
+
+    <name>.wav.NBSC_plus.<tape_tier>.<fps>fps.<channels>.<audio_mode>
+    Example: clip.wav.NBSC_plus.t4.15fps.stereo.vbi
+
+When exporting for external tools or deck playback apps via the Export File
+sub-section, the internal suffix flips into a standard playable `.wav`:
+
+    clip_[NBSC+_t4_15fps_stereo_vbi].wav
+"""
+
+from dataclasses import dataclass
+import os
+import re
+import shutil
+from typing import Any, Dict, List, Optional, Tuple
+
+VAULT_MARKER = ".wav.NBSC_plus"
+_VAULT_MARKER_LOWER = VAULT_MARKER.lower()
+
+_TIER_TO_CODE: Dict[str, str] = {
+    "type_i": "t1",
+    "type_ii": "t2",
+    "type_iv": "t4",
+    "worn_portable": "worn",
+}
+
+_CODE_TO_TIER: Dict[str, Optional[str]] = {
+    "t1": "type_i",
+    "type_i": "type_i",
+    "type1": "type_i",
+    "ferric": "type_i",
+    "t2": "type_ii",
+    "type_ii": "type_ii",
+    "type2": "type_ii",
+    "chrome": "type_ii",
+    "t4": "type_iv",
+    "type_iv": "type_iv",
+    "type4": "type_iv",
+    "metal": "type_iv",
+    "worn": "worn_portable",
+    "worn_portable": "worn_portable",
+    "hifi": None,
+}
+
+_TIER_BADGES: Dict[str, str] = {
+    "t1": "T1 Ferric",
+    "t2": "T2 Chrome",
+    "t4": "T4 Metal",
+    "worn": "Worn Portable",
+    "hifi": "HiFi",
+}
+
+_AUDIO_TO_CODE: Dict[str, str] = {
+    "vbi_video_first": "vbi",
+    "vbi": "vbi",
+    "channel_split_music_first": "split",
+    "split": "split",
+}
+
+_CODE_TO_AUDIO: Dict[str, str] = {
+    "vbi": "vbi_video_first",
+    "vbi_video_first": "vbi_video_first",
+    "split": "channel_split_music_first",
+    "channel_split_music_first": "channel_split_music_first",
+}
+
+_AUDIO_BADGES: Dict[str, str] = {
+    "vbi": "VBI",
+    "split": "Split",
+}
+
+_FPS_RE = re.compile(r"^(\d+(?:\.\d+)?)fps$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class VaultTagInfo:
+    """Structured representation of parsed `.wav.NBSC_plus.*` vault filename metadata."""
+
+    is_vault: bool
+    raw_filename: str
+    base_name: str
+    tape_tier_code: str = ""
+    tape_type: Optional[str] = None
+    tape_tier_badge: str = ""
+    fps: Optional[float] = None
+    channels: Optional[int] = None
+    channel_label: str = ""
+    audio_mode_code: str = ""
+    audio_mode: Optional[str] = None
+    audio_mode_badge: str = ""
+    extra_tokens: Tuple[str, ...] = ()
+    badges: Tuple[str, ...] = ()
+
+
+def is_nbsc_vault_file(path_or_name: str) -> bool:
+    """Return True if basename contains the `.wav.NBSC_plus` vault suffix marker."""
+    if not path_or_name:
+        return False
+    bn = os.path.basename(str(path_or_name))
+    low = bn.lower()
+    idx = low.find(_VAULT_MARKER_LOWER)
+    if idx < 0:
+        return False
+    tail = low[idx + len(_VAULT_MARKER_LOWER) :]
+    return tail == "" or tail.startswith(".")
+
+
+def is_cassette_audio_file(path_or_name: str) -> bool:
+    """Return True for plain `.wav` files AND `.wav.NBSC_plus.*` vault WAV files."""
+    if not path_or_name:
+        return False
+    bn = os.path.basename(str(path_or_name))
+    return bn.lower().endswith(".wav") or is_nbsc_vault_file(bn)
+
+
+def strip_vault_suffix(path_or_name: str) -> str:
+    """Strip `.wav.NBSC_plus...` (or `.wav`) from a filename/path, returning the base stem."""
+    bn = os.path.basename(str(path_or_name or ""))
+    low = bn.lower()
+    idx = low.find(_VAULT_MARKER_LOWER)
+    if idx >= 0:
+        tail = low[idx + len(_VAULT_MARKER_LOWER) :]
+        if tail == "" or tail.startswith("."):
+            return bn[:idx]
+    if low.endswith(".wav"):
+        return bn[:-4]
+    return os.path.splitext(bn)[0]
+
+
+def _normalize_tier_code(tape_type: Optional[str]) -> str:
+    if not tape_type:
+        return "hifi"
+    key = str(tape_type).strip().lower()
+    return _TIER_TO_CODE.get(key, key if key in _TIER_BADGES else "t1")
+
+
+def _normalize_audio_code(audio_mode: Optional[str]) -> str:
+    if not audio_mode:
+        return "vbi"
+    key = str(audio_mode).strip().lower()
+    return _AUDIO_TO_CODE.get(key, "vbi")
+
+
+def build_nbsc_vault_filename(
+    stem: str,
+    *,
+    tape_type: Optional[str],
+    fps: float,
+    channels: int,
+    audio_mode: str = "vbi_video_first",
+    sim_profile: Optional[str] = None,
+) -> str:
+    """
+    Build `<name>.wav.NBSC_plus.<tape_tier>.<fps>fps.<channels>.<audio_mode>`.
+    """
+    clean_stem = strip_vault_suffix(stem).strip() or "nbsc_clip"
+    if sim_profile and sim_profile != "clean":
+        sim_tok = f"_{sim_profile}"
+        if not clean_stem.endswith(sim_tok):
+            clean_stem = f"{clean_stem}{sim_tok}"
+    tier_code = _normalize_tier_code(tape_type)
+    fps_val = max(0.25, float(fps))
+    fps_tok = f"{fps_val:g}fps"
+    ch_tok = "stereo" if int(channels) >= 2 else "mono"
+    aud_code = _normalize_audio_code(audio_mode)
+    return f"{clean_stem}{VAULT_MARKER}.{tier_code}.{fps_tok}.{ch_tok}.{aud_code}"
+
+
+def parse_vault_filename(path_or_name: str) -> VaultTagInfo:
+    """Parse `.wav.NBSC_plus.*` tags (gracefully falling back for plain `.wav` files)."""
+    bn = os.path.basename(str(path_or_name or ""))
+    low = bn.lower()
+    idx = low.find(_VAULT_MARKER_LOWER)
+    if idx < 0 or (low[idx + len(_VAULT_MARKER_LOWER) :] not in ("",) and not low[idx + len(_VAULT_MARKER_LOWER) :].startswith(".")):
+        return VaultTagInfo(
+            is_vault=False,
+            raw_filename=bn,
+            base_name=strip_vault_suffix(bn),
+        )
+
+    base = bn[:idx] or "nbsc_clip"
+    raw_tail = bn[idx + len(VAULT_MARKER) :]
+    tokens = [t for t in raw_tail.lstrip(".").split(".") if t]
+
+    tier_code = ""
+    tape_type: Optional[str] = None
+    tier_badge = ""
+    fps_val: Optional[float] = None
+    channels: Optional[int] = None
+    channel_label = ""
+    aud_code = ""
+    audio_mode: Optional[str] = None
+    aud_badge = ""
+    extra: List[str] = []
+
+    for tok in tokens:
+        tl = tok.lower()
+        if not tier_code and tl in _CODE_TO_TIER:
+            tier_code = tl if tl in _TIER_BADGES else _normalize_tier_code(_CODE_TO_TIER[tl])
+            tape_type = _CODE_TO_TIER[tl]
+            tier_badge = _TIER_BADGES.get(tier_code, tok.upper())
+            continue
+        m_fps = _FPS_RE.match(tok)
+        if fps_val is None and m_fps:
+            try:
+                fps_val = float(m_fps.group(1))
+                continue
+            except ValueError:
+                pass
+        if channels is None and tl in ("mono", "stereo"):
+            channels = 2 if tl == "stereo" else 1
+            channel_label = "Stereo" if channels == 2 else "Mono"
+            continue
+        if not aud_code and tl in _CODE_TO_AUDIO:
+            aud_code = _AUDIO_TO_CODE.get(tl, tl)
+            audio_mode = _CODE_TO_AUDIO[tl]
+            aud_badge = _AUDIO_BADGES.get(aud_code, tok.upper())
+            continue
+        extra.append(tok)
+
+    badges: List[str] = ["NBSC+"]
+    if tier_badge:
+        badges.append(tier_badge)
+    if fps_val is not None:
+        badges.append(f"{fps_val:g} FPS")
+    if channel_label:
+        badges.append(channel_label)
+    if aud_badge:
+        badges.append(aud_badge)
+    for ex in extra:
+        badges.append(ex)
+
+    return VaultTagInfo(
+        is_vault=True,
+        raw_filename=bn,
+        base_name=base,
+        tape_tier_code=tier_code,
+        tape_type=tape_type,
+        tape_tier_badge=tier_badge,
+        fps=fps_val,
+        channels=channels,
+        channel_label=channel_label,
+        audio_mode_code=aud_code,
+        audio_mode=audio_mode,
+        audio_mode_badge=aud_badge,
+        extra_tokens=tuple(extra),
+        badges=tuple(badges),
+    )
+
+
+def format_vault_display_label(
+    path: str,
+    *,
+    include_dir: bool = True,
+    include_size: bool = True,
+) -> str:
+    """
+    Format a cassette WAV path for GUI lists/dropdowns, stripping `.wav.NBSC_plus...`
+    into a clean base name alongside compact metadata badges.
+    """
+    bn = os.path.basename(path)
+    info = parse_vault_filename(bn)
+    if info.is_vault:
+        badge_str = " | ".join(info.badges)
+        label = f"{info.base_name}  [{badge_str}]"
+    else:
+        label = bn
+
+    if include_size and os.path.isfile(path):
+        try:
+            label = f"{label} ({os.path.getsize(path):,} B)"
+        except OSError:
+            pass
+    if include_dir:
+        dname = os.path.basename(os.path.dirname(path))
+        if dname:
+            label = f"{label} [{dname}/]"
+    return label
+
+
+def build_export_wav_filename(path_or_name: str) -> str:
+    """
+    Flip an internal vault suffix into a standard playable `.wav` filename:
+      `clip.wav.NBSC_plus.t4.15fps.stereo.vbi` -> `clip_[NBSC+_t4_15fps_stereo_vbi].wav`
+    """
+    bn = os.path.basename(str(path_or_name or ""))
+    if not is_nbsc_vault_file(bn):
+        return bn if bn.lower().endswith(".wav") else f"{strip_vault_suffix(bn)}.wav"
+
+    low = bn.lower()
+    idx = low.find(_VAULT_MARKER_LOWER)
+    base = bn[:idx] or "nbsc_clip"
+    tail = bn[idx + len(VAULT_MARKER) :].lstrip(".")
+    tokens = [t for t in tail.split(".") if t]
+    if tokens:
+        tag_part = "_".join(tokens)
+        return f"{base}_[NBSC+_{tag_part}].wav"
+    return f"{base}_[NBSC+].wav"
+
+
+def default_export_dir() -> str:
+    """Return the default external export destination (`~/Downloads`)."""
+    return os.path.expanduser("~/Downloads")
+
+
+def export_vault_file(
+    src_path: str,
+    dest_dir: Optional[str] = None,
+    *,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Copy an internal `.wav.NBSC_plus.*` (or `.wav`) file to `dest_dir` (default
+    `~/Downloads`) using the flipped playable `.wav` filename. Non-destructive:
+    keeps the source file untouched in the workspace vault.
+    """
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"Source vault WAV not found: {src_path}")
+
+    target_dir = os.path.abspath(os.path.expanduser(dest_dir) if dest_dir else default_export_dir())
+    os.makedirs(target_dir, exist_ok=True)
+
+    out_name = build_export_wav_filename(src_path)
+    dest_path = os.path.join(target_dir, out_name)
+    if not overwrite and os.path.exists(dest_path):
+        stem, ext = os.path.splitext(out_name)
+        idx = 1
+        while os.path.exists(dest_path):
+            dest_path = os.path.join(target_dir, f"{stem}_{idx}{ext}")
+            idx += 1
+
+    shutil.copy2(src_path, dest_path)
+    info = parse_vault_filename(src_path)
+    return {
+        "ok": True,
+        "src_path": src_path,
+        "dest_path": dest_path,
+        "dest_dir": target_dir,
+        "dest_filename": os.path.basename(dest_path),
+        "size_bytes": os.path.getsize(dest_path),
+        "tag_info": info,
+    }
+
+
+def resolve_decoder_hints_from_tags(path_or_name: str) -> Dict[str, Any]:
+    """
+    Derive decoder configuration hints from `.wav.NBSC_plus.*` tags for
+    automatic Live / Offline decoder configuration.
+    """
+    info = parse_vault_filename(path_or_name)
+    if not info.is_vault:
+        return {
+            "is_vault": False,
+            "tape_type": None,
+            "fps": None,
+            "channels": None,
+            "audio_mode": None,
+            "worn_tier": False,
+            "recommended_buffer_mode": "auto",
+            "summary": "Standard WAV (header auto-detect on N2/v1 sync)",
+        }
+
+    worn_tier = info.tape_type == "worn_portable"
+    rec_buf = "resilient" if worn_tier else "auto"
+    return {
+        "is_vault": True,
+        "tape_type": info.tape_type,
+        "fps": info.fps,
+        "channels": info.channels,
+        "audio_mode": info.audio_mode,
+        "worn_tier": worn_tier,
+        "recommended_buffer_mode": rec_buf,
+        "summary": " | ".join(info.badges),
+    }

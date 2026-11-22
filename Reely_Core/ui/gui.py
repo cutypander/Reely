@@ -1,0 +1,8296 @@
+#!/usr/bin/env python3
+"""
+gui.py - Dark-Grey Sidebar GUI Presentation Layer for Reely
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Architectural Intent:
+    Provides an optional, decoupled graphical user interface (GUI) featuring:
+      - A high-contrast dark-grey theme with compact padding, crisp sans-serif
+        typography, and zero emoji clutter.
+      - Complete asset registration in `assets/` (`system_icon`, `file_icon`,
+        `video_icon`, `audio_icon`, `settings_icon`, and `cassette_icon` in PNG
+        and SVG formats) with explicit widget attribute anchoring to prevent
+        Python garbage collection.
+      - An active processing indicator powered by `cassette_icon` that appears
+        dynamically whenever the background pipeline is executing or loading.
+      - A Preflight Environment Auditor (`PreflightAuditor`) and conditional
+        Diagnostic & Recovery Panel (`Run As-Is`, `Resolve Missing Requirements`,
+        and `Quit`) that stays muted/disabled during normal healthy operation
+        and activates automatically if `launch.sh` passes `--preflight-issue`
+        or if Developer Mode fault simulations are toggled.
+      - Developer Options in Settings (`dev_mode`) exposing live fault simulation
+        switches (`Simulate FFmpeg Missing`, `Simulate Asset Failure`,
+        `Simulate Audio Backend Failure`) that dynamically trigger and test the
+        Diagnostic & Recovery Panel without crashing the application.
+      - Mode-exclusive interactive prompt cards that display EITHER choice
+        buttons (for Y/n or strip/keep questions) OR a text input field (for
+        written responses), never both simultaneously.
+
+    Strict Separation of Concerns:
+    Contains NO duplicated audio DSP math, container framing, or FFmpeg command
+    construction. All operations delegate to `CassetteApp`, `TapeModem`,
+    `TapeArchive`, `AudioHardware`, `DeviceManager`, `VideoCrusher`, and
+    `build_announcement`.
+"""
+
+import os
+import sys
+sys.dont_write_bytecode = True
+
+import builtins
+import io
+import json
+import queue
+import re
+import shutil
+import threading
+import time
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from Reely_Core.audio.audio_hw import (
+    AudioHardware,
+    AudioHWError,
+    AutoDecodeSquelchDaemon,
+    DeviceManager,
+    PilotToneDetector,
+    ReelyRouteMonitor,
+)
+from Reely_Core.Data_Archival.modem import ArchiveError, BlockTextCodec, ModemError, PROFILES, TapeArchive, TapeModem
+from Reely_Core.Retro_Emu.sid_emulator import (
+    MOS6510CPU,
+    MOS6581SID,
+    MysteryCassetteSandbox,
+    RetroGameManager,
+)
+from Reely_Core.core.video_crush import (
+    BYPASS_LIMIT_SEC,
+    SAFE_LIMIT_SEC,
+    ImageAndFormatManager,
+    VideoCrusher,
+)
+from Reely_Core.audio.voice import build_announcement
+from Reely_Core.audio.deck_calibration import (
+    CalibrationManager,
+    CalibrationProfile,
+    DeckRegistry,
+)
+from Reely_Core.Data_Archival.vault_tags import (
+    build_nbsc_vault_filename,
+    format_vault_display_label,
+    is_cassette_audio_file,
+    parse_vault_filename,
+    resolve_decoder_hints_from_tags,
+)
+from Reely_Core.ui.gui_nbsc_live import build_gtk4_nbsc_live_page, build_tk_nbsc_live_page
+from Reely_Core.ui.gui_video_encoding import build_gtk4_video_encoding_page, build_tk_video_encoding_page
+from Reely_Core.ui.gui_calibration import build_gtk4_calibration_page, build_tk_calibration_page
+from Reely_Core.ui.gui_dashboard import build_gtk4_dashboard_page, resolve_startup_view
+from Reely_Core.ui.gui_export_info import (
+    build_gtk4_export_page,
+    build_gtk4_info_page,
+    build_tk_export_page,
+    build_tk_info_page,
+)
+
+_DSP_EXPORT_NAMES = (
+    "HardwareStressMode",
+    "MIDINoteEvent",
+    "MIDIToSIDCompiler",
+    "MIDITranscriber",
+    "ModernToRetroMusicTranslator",
+    "SIDAudioPreprocessor",
+)
+
+
+def _ensure_dsp_loaded() -> None:
+    """Lazy-bind heavy DSP symbols from `Reely_Core.Music.sid_converter` after background boot completion."""
+    if all(name in globals() for name in _DSP_EXPORT_NAMES):
+        return
+    import Reely_Core.Music.sid_converter as _sc
+    for _name in _DSP_EXPORT_NAMES:
+        globals()[_name] = getattr(_sc, _name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DSP_EXPORT_NAMES:
+        _ensure_dsp_loaded()
+        return globals()[name]
+    raise AttributeError(f"module 'gui' has no attribute {name!r}")
+
+from Reely_Core.core.paths import (
+    PROJECT_ROOT as BASE_DIR,
+    ASSETS_DIR,
+    GUI_SETTINGS_FILE as SETTINGS_FILE,
+    assets_dir_for,
+    settings_dir_for,
+    workspace_dirs_for,
+)
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# Catalog of registered assets inside assets/ (integrating custom Reely & SVGrepo icon pack)
+ICON_BASENAMES: Dict[str, str] = {
+    "reely_logo": "reely_logo",                            # Brand cassette graphic (HeaderBar, Sidebar, Splash)
+    "spool_selector": "Cass_spool_selector",               # Center Dashboard rotary tape spool selector
+    "system": "system_icon",                               # System category, Live CRT monitor & Diagnostics header
+    "file": "file_icon",                                   # Data & Archival category, Export File & Info header
+    "video": "video_icon",                                 # Video Encoding header, Encode NBSC+ & Simplify Image
+    "audio": "audio_icon",                                 # Tape Transport category, Play to Deck & Monitor route
+    "settings": "settings_icon",                           # Bottom-locked Settings button & Settings header
+    "play_icon": "play_icon",                              # Retro Sandbox category & Confirm Play Retro Tape
+    "cassette": "cassette_icon",                           # Calibration category, Encode to Tape & Busy badge
+    "games": "game-controller-svgrepo-com",                # Legacy / Games tab icon
+    "joystick": "joystick-svgrepo-com",                    # Export .prg action icon
+    "joystick_alt": "joystick-svgrepo-com(1)",             # Retro emulator boot / Confirm Boot Game icon
+    "music": "music-svgrepo-com",                          # Audio -> MIDI -> SID Music Translator tab icon
+    "shield": "shield-svgrepo-com",                        # Mystery Sandbox, [Safe] mode & Inspect Hardware icon
+    "volume_knob": "volume-knob-svgrepo-com",              # Audio Hardware, Test Cable VU & [Stressful] mode icon
+    "volume_high": "volume-high-svgrepo-com",              # High volume (>=50%), Play SID, Start Countdown & Sweep
+    "volume_low": "volume-low-svgrepo-com",                # Low volume (1-49%) header icon
+    "volume_none": "volume-none-svgrepo-com",              # Muted volume & Stop audio icon
+    "skull": "skull-svgrepo-com",                          # Force Abort / alert badge icon
+    "skull_alt": "skull-svgrepo-com(1)",                   # [Damaging] stress mode & Recovery Diagnostics header
+    "microphone": "microphone-svgrepo-com",                # Record from Deck tab & Manual Record icon
+    "microphone_alt": "microphone-svgrepo-com(1)",         # Arm Auto-Decode DCD & 4-Part Return Capture icon
+    "code_block": "code-block-svgrepo-com",                # Text & Data Storage, Info & MIDI extraction icon
+    "cog": "cog-svgrepo-com",                              # Save Calibration Preferences & B&W / config actions
+    "checkmark": "checkmark-svgrepo-com",                  # Confirmation / Execute / Restore action icon
+    "delete": "delete-svgrepo-com",                        # Stop / Delete / Clear action icon
+    "circle_dots": "circle-3-dots-horizontal-svgrepo-com", # Bulk File Archive & Refresh Vault icon
+    "dots_h": "dots-horizontal-svgrepo-com",               # Video Archival crusher & Pause frame icon
+    "dots_v": "dots-vertical-svgrepo-com",                 # Side Terminal Pipeline & Self-Test Logs icon
+}
+
+REQUIRED_ICON_KEYS: Tuple[str, ...] = (
+    "system",
+    "file",
+    "video",
+    "audio",
+    "settings",
+    "cassette",
+    "games",
+)
+
+SECTION_ICON_KEY: Dict[str, str] = {
+    "dashboard": "reely_logo",
+    "text_storage": "code_block",
+    "sandbox": "shield",
+    "music_trans": "music",
+    "convert": "circle_dots",
+    "crush": "dots_h",
+    "video_encode": "video",
+    "nbsc_live": "system",
+    "export_file": "file",
+    "games": "games",
+    "play": "audio",
+    "record": "microphone",
+    "decode": "checkmark",
+    "hardware": "volume_knob",
+    "calibration": "volume_knob",
+    "info": "code_block",
+    "diagnostics": "dots_v",
+    "recovery": "skull_alt",
+    "settings": "settings",
+}
+
+SIDEBAR_CATEGORIES: Tuple[Dict[str, Any], ...] = (
+    {
+        "key": "cat_data",
+        "label": "Data & Archival",
+        "icon": "file",
+        "subtitle": "Offline UTF-8 text blocks and CRC32/SHA-256 compressed tape archives.",
+        "items": (
+            ("Text & Data Storage", "text_storage", "Encode & demodulate plain UTF-8 text blocks"),
+            ("Bulk File Archive", "convert", "Pack files into modular cassette WAV albums"),
+            ("Export File", "export_file", "Flip .wav.NBSC_plus vault files into standard playable .wav in ~/Downloads"),
+        ),
+        "extra_pills": (
+            ("Decode Saved WAV", "decode"),
+        ),
+    },
+    {
+        "key": "cat_media",
+        "label": "Media & Music",
+        "icon": "music",
+        "subtitle": "Polyphonic C64 SID translation, video archival, NBSC+ encoding & live reception.",
+        "items": (
+            ("Music Translator", "music_trans", "4-stage Audio -> MIDI -> 3-voice SID & .prg"),
+            ("Video Archival", "crush", "10-stage Video Crusher, KCS baud archival & Image Format Converter"),
+            ("Video Encoding", "video_encode", "Dedicated NBSC+ analog video encode/decode workspace with empirical tape caps"),
+            ("Live NBSC+ Video", "nbsc_live", "Real-time buffered NBSC+ cassette video receiver & monitor"),
+        ),
+        "extra_pills": (),
+    },
+    {
+        "key": "cat_retro",
+        "label": "Retro Sandbox",
+        "icon": "play_icon",
+        "subtitle": "Non-destructive cassette inspection and MOS 6510/6581 emulation.",
+        "items": (
+            ("Mystery Sandbox", "sandbox", "Inspect unknown tape WAV headers before execution"),
+            ("Legacy / Games", "games", "Emulate .prg / .sid / retro binaries"),
+        ),
+        "extra_pills": (),
+    },
+    {
+        "key": "cat_transport",
+        "label": "Tape Transport",
+        "icon": "audio",
+        "subtitle": "Analog cassette playback, recording, PipeWire routing & Auto-Decode DCD.",
+        "items": (
+            ("Play to Deck", "play", "Countdown & stream cassette WAV to analog deck"),
+            ("Record from Deck", "record", "Capture 48kHz WAV & Auto-Decode Squelch (DCD)"),
+            ("Audio Hardware", "hardware", "Configure PipeWire/Pulse jacks & test cable meter"),
+        ),
+        "extra_pills": (
+            ("Decode Saved WAV", "decode"),
+        ),
+    },
+    {
+        "key": "cat_calibration",
+        "label": "Calibration",
+        "icon": "cassette",
+        "subtitle": "Non-destructive cassette deck speed, wow/flutter, ceiling & noise profiling.",
+        "items": (
+            ("Deck Calibration", "calibration", "Tape type, multi-tone sweep & encoding target compensation"),
+        ),
+        "extra_pills": (),
+    },
+    {
+        "key": "cat_info",
+        "label": "Info",
+        "icon": "file",
+        "subtitle": "NBSC+ `.wav.NBSC_plus` vault suffix format documentation & manual `.wav` fallback.",
+        "items": (
+            ("Vault Format & Info", "info", "Inspect `.wav.NBSC_plus` tags & manual WAV recovery steps"),
+        ),
+        "extra_pills": (),
+    },
+    {
+        "key": "cat_system",
+        "label": "System",
+        "icon": "system",
+        "subtitle": "Environment diagnostics, loopback self-test, logs & workspace settings.",
+        "items": (
+            ("Diagnostics", "recovery", "Inspect startup & preflight recovery checks"),
+            ("Self-Test & Logs", "diagnostics", "Run loopback modem test & view activity logs"),
+            ("Settings", "settings", "Configure automation, developer & SID defaults"),
+        ),
+        "extra_pills": (),
+    },
+)
+
+PAGE_TO_CATEGORY: Dict[str, str] = {}
+for _cat in SIDEBAR_CATEGORIES:
+    for _lbl, _key, _desc in _cat["items"]:
+        PAGE_TO_CATEGORY[_key] = _cat["key"]
+    for _lbl, _key in _cat.get("extra_pills", ()):
+        PAGE_TO_CATEGORY.setdefault(_key, _cat["key"])
+PAGE_TO_CATEGORY.setdefault("decode", "cat_data")
+
+
+def compute_aurora_strip_hex(norm_x: float) -> str:
+    """
+    Procedurally compute the 'Deep Red Aurora' RGB hex at normalized horizontal
+    position `norm_x` in [0.0, 1.0].
+
+    Bleeds deep crimson smoothly leftward from the right-hand terminal boundary
+    (`norm_x == 1.0`) and fades completely to pitch-black (`#0d0d0d`) at or left
+    of `norm_x == 0.50` before reaching the horizontal center of the workspace.
+    """
+    if norm_x <= 0.50:
+        return "#0d0d0d"
+    t = max(0.0, min(1.0, (float(norm_x) - 0.50) / 0.50))
+    # Smooth quadratic + sine ease for a subtle velvet aurora falloff
+    eased = (t * t) * (0.65 + 0.35 * t)
+    r = int(round(13 + (88 - 13) * eased))
+    g = int(round(13 + (10 - 13) * eased))
+    b = int(round(13 + (18 - 13) * eased))
+    return f"#{max(0, min(255, r)):02x}{max(0, min(255, g)):02x}{max(0, min(255, b)):02x}"
+
+
+def strip_ansi(text: str) -> str:
+    """Removes terminal ANSI color/style escape sequences for clean GUI display."""
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def get_asset_icon_path(
+    icon_key: str,
+    root_dir: str = BASE_DIR,
+    prefer_svg: bool = False,
+    simulate_asset_failure: bool = False,
+) -> Optional[str]:
+    """
+    Resolves the filesystem path for a registered `icon_key` ('system', 'file',
+    'video', 'audio', 'settings', 'cassette', 'games') inside `assets/`.
+
+    If `icon_key == 'games'` (`play_icon`) is not yet present on disk, falls back
+    gracefully to `cassette_icon`. Returns None if `simulate_asset_failure` is True.
+    """
+    if simulate_asset_failure:
+        return None
+    base = ICON_BASENAMES.get(icon_key, icon_key)
+    exts = (".svg", ".png") if prefer_svg else (".png", ".svg")
+    search_dirs = (
+        assets_dir_for(root_dir),
+        os.path.join(root_dir, "assets"),
+        settings_dir_for(root_dir),
+        os.path.join(root_dir, "logs"),
+        root_dir,
+    )
+    for folder in search_dirs:
+        for ext in exts:
+            candidate = os.path.join(folder, base + ext)
+            if os.path.isfile(candidate):
+                return candidate
+    if icon_key in ("games", "shield", "skull"):
+        return get_asset_icon_path(
+            "cassette",
+            root_dir=root_dir,
+            prefer_svg=prefer_svg,
+            simulate_asset_failure=simulate_asset_failure,
+        )
+    if icon_key in ("music", "volume_knob", "microphone"):
+        return get_asset_icon_path(
+            "audio",
+            root_dir=root_dir,
+            prefer_svg=prefer_svg,
+            simulate_asset_failure=simulate_asset_failure,
+        )
+    if icon_key == "code_block":
+        return get_asset_icon_path(
+            "file",
+            root_dir=root_dir,
+            prefer_svg=prefer_svg,
+            simulate_asset_failure=simulate_asset_failure,
+        )
+    return None
+
+
+def find_icon_png(root_dir: str = BASE_DIR, simulate_asset_failure: bool = False) -> Optional[str]:
+    """
+    Returns the primary application PNG icon path (`assets/system_icon.png` or
+    fallback `icon.png` / `logo.png`) for `tk.PhotoImage` / `root.iconphoto()`.
+    """
+    if simulate_asset_failure:
+        return None
+    primary = get_asset_icon_path("system", root_dir=root_dir, prefer_svg=False)
+    if primary and primary.lower().endswith(".png"):
+        return primary
+    for name in ("icon.png", "logo.png"):
+        for sub in (os.path.join("Assets_n_Data", "assets"), "assets", ""):
+            p = os.path.join(root_dir, sub, name) if sub else os.path.join(root_dir, name)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+class SettingsManager:
+    """
+    Manages persistent GUI, workflow automation, and developer simulation
+    preferences stored in `logs/gui_settings.json`.
+    """
+
+    DEFAULTS: Dict[str, Any] = {
+        "open_last_view_on_launch": False,
+        "last_active_view": "",
+        "force_automate": False,
+        "enforce_gui": False,
+        "simpler_gui": False,
+        "auto_monochrome": False,
+        "auto_strip_audio": False,
+        "default_voice_intro": True,
+        "show_pipeline": False,
+        "increment_limit": 0,
+        "simplify_images": False,
+        "retro_auto_recognize": True,
+        "emu_c64": True,
+        "emu_zx_cpc": True,
+        "emu_msx_atari": True,
+        "emu_bbc_apple": True,
+        "dev_mode": False,
+        "sid_playback_duration": 60,
+        "music_conversion_max_duration": 120,
+        "sid_stress_mode": "safe",
+        "keep_extracted_midi": True,
+        "omni_mode": False,
+        "legato_gap_ms": 80,
+        "min_blip_duration_ms": 30,
+        "auto_open_live_nbsc": True,
+        "live_nbsc_buffer_mode": "auto",
+        "live_nbsc_volume": 80,
+        "live_nbsc_muted": False,
+        "override_empirical_limits": False,
+        "sim_missing_ffmpeg": False,
+        "sim_missing_assets": False,
+        "sim_missing_audio": False,
+    }
+
+    _cached_cfg: Optional[Dict[str, Any]] = None
+    _cached_mtime: float = -1.0
+
+    @classmethod
+    def load(cls) -> Dict[str, Any]:
+        """Loads settings from `logs/gui_settings.json` with mtime caching, merging with defaults."""
+        if os.path.isfile(SETTINGS_FILE):
+            try:
+                mtime = os.path.getmtime(SETTINGS_FILE)
+                if cls._cached_cfg is not None and mtime == cls._cached_mtime:
+                    return dict(cls._cached_cfg)
+                cfg: Dict[str, Any] = dict(cls.DEFAULTS)
+                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    for k, default_val in cls.DEFAULTS.items():
+                        if k in data:
+                            if isinstance(default_val, bool):
+                                cfg[k] = bool(data[k])
+                            elif isinstance(default_val, int):
+                                if k == "increment_limit":
+                                    cfg[k] = max(0, min(100, int(data[k])))
+                                elif k in ("sid_playback_duration", "music_conversion_max_duration"):
+                                    cfg[k] = max(5, min(600, int(data[k])))
+                                elif k == "legato_gap_ms":
+                                    cfg[k] = max(0, min(300, int(data[k])))
+                                elif k == "min_blip_duration_ms":
+                                    cfg[k] = max(0, min(200, int(data[k])))
+                                else:
+                                    cfg[k] = int(data[k])
+                            else:
+                                cfg[k] = data[k]
+                cls._cached_cfg = dict(cfg)
+                cls._cached_mtime = mtime
+                return cfg
+            except Exception:
+                pass
+        return dict(cls.DEFAULTS)
+
+    @classmethod
+    def save(cls, settings: Dict[str, Any]) -> None:
+        """Atomically persists settings to `logs/gui_settings.json` and updates cache."""
+        try:
+            s_dir = os.path.dirname(SETTINGS_FILE)
+            os.makedirs(s_dir, exist_ok=True)
+            tmp_path = os.path.join(s_dir, f".gui_settings_{os.getpid()}.tmp")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, SETTINGS_FILE)
+            cls._cached_cfg = dict(settings)
+            if os.path.isfile(SETTINGS_FILE):
+                cls._cached_mtime = os.path.getmtime(SETTINGS_FILE)
+        except Exception:
+            pass
+
+
+class PreflightAuditor:
+    """
+    Audits runtime dependencies (core binaries, Python modules, asset icons, and
+    configuration files) and merges any CLI `--preflight-issue` reports or active
+    Developer Mode fault simulations.
+    """
+
+    @staticmethod
+    def audit(
+        root_dir: str = BASE_DIR,
+        settings: Optional[Dict[str, bool]] = None,
+        external_report: Optional[str] = None,
+    ) -> List[str]:
+        """
+        Inspects the environment and returns a list of diagnostic issue strings
+        prefixed with `[FATAL]` or `[WARNING]`. An empty list means 100% healthy.
+        """
+        if settings is None:
+            settings = SettingsManager.load()
+
+        issues: List[str] = []
+
+        # 1. Include external report passed from launch.sh (--preflight-issue)
+        if external_report:
+            for line in external_report.splitlines():
+                clean = line.strip()
+                if clean and clean not in issues:
+                    issues.append(clean)
+
+        sim_ffmpeg = settings.get("dev_mode", False) and settings.get("sim_missing_ffmpeg", False)
+        sim_assets = settings.get("dev_mode", False) and settings.get("sim_missing_assets", False)
+        sim_audio = settings.get("dev_mode", False) and settings.get("sim_missing_audio", False)
+
+        # 2. Core Binaries (ffmpeg, ffprobe)
+        for bin_name in ("ffmpeg", "ffprobe"):
+            if sim_ffmpeg or not shutil.which(bin_name):
+                msg = f"[FATAL] Missing core binary: '{bin_name}' (required for media transcoding and resampling)"
+                if sim_ffmpeg:
+                    msg += " [Simulated via Developer Mode]"
+                if msg not in issues:
+                    issues.append(msg)
+
+        # 3. Audio Hardware Control Binaries
+        if sim_audio or not shutil.which("pactl"):
+            msg = "[WARNING] Missing audio control binary: 'pactl' (required for PipeWire/PulseAudio device discovery)"
+            if sim_audio:
+                msg += " [Simulated via Developer Mode]"
+            if msg not in issues:
+                issues.append(msg)
+
+        if sim_audio or not (shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")):
+            msg = "[WARNING] Missing audio playback binary: expected 'pw-play', 'paplay', or 'aplay'"
+            if sim_audio:
+                msg += " [Simulated via Developer Mode]"
+            if msg not in issues:
+                issues.append(msg)
+
+        # 4. Asset & Project Integrity
+        assets_dir = assets_dir_for(root_dir)
+        if not os.path.isdir(assets_dir) and os.path.isdir(os.path.join(root_dir, "assets")):
+            assets_dir = os.path.join(root_dir, "assets")
+        if sim_assets or not os.path.isdir(assets_dir):
+            msg = "[WARNING] Broken or missing 'Assets_n_Data/assets/' directory (UI icons unavailable; using text fallback)"
+            if sim_assets:
+                msg += " [Simulated via Developer Mode]"
+            if msg not in issues:
+                issues.append(msg)
+        else:
+            for key in REQUIRED_ICON_KEYS:
+                base = ICON_BASENAMES[key]
+                png_file = os.path.join(assets_dir, f"{base}.png")
+                svg_file = os.path.join(assets_dir, f"{base}.svg")
+                if not os.path.isfile(png_file) and not os.path.isfile(svg_file):
+                    issues.append(f"[WARNING] Missing registered asset icon for '{key}': expected Assets_n_Data/assets/{base}.png")
+
+        # 5. Core Python Modules
+        for py_mod in (
+            "main.py",
+            os.path.join("Reely_Core", "__init__.py"),
+            os.path.join("Reely_Core", "core", "__init__.py"),
+            os.path.join("Reely_Core", "core", "paths.py"),
+            os.path.join("Reely_Core", "core", "app.py"),
+            os.path.join("Reely_Core", "core", "diagnostics.py"),
+            os.path.join("Reely_Core", "core", "empirical_limits.py"),
+            os.path.join("Reely_Core", "core", "video_crush.py"),
+            os.path.join("Reely_Core", "ui", "__init__.py"),
+            os.path.join("Reely_Core", "ui", "gui.py"),
+            os.path.join("Reely_Core", "ui", "gui_dashboard.py"),
+            os.path.join("Reely_Core", "ui", "gui_nbsc_live.py"),
+            os.path.join("Reely_Core", "ui", "gui_video_encoding.py"),
+            os.path.join("Reely_Core", "ui", "gui_calibration.py"),
+            os.path.join("Reely_Core", "ui", "gui_export_info.py"),
+            os.path.join("Reely_Core", "Data_Archival", "__init__.py"),
+            os.path.join("Reely_Core", "Data_Archival", "modem.py"),
+            os.path.join("Reely_Core", "Data_Archival", "vault_tags.py"),
+            os.path.join("Reely_Core", "NBSC_Plus", "__init__.py"),
+            os.path.join("Reely_Core", "NBSC_Plus", "nbsc_protocol.py"),
+            os.path.join("Reely_Core", "NBSC_Plus", "nbsc_codec.py"),
+            os.path.join("Reely_Core", "NBSC_Plus", "nbsc_live.py"),
+            os.path.join("Reely_Core", "audio", "__init__.py"),
+            os.path.join("Reely_Core", "audio", "audio_hw.py"),
+            os.path.join("Reely_Core", "audio", "deck_calibration.py"),
+            os.path.join("Reely_Core", "audio", "voice.py"),
+            os.path.join("Reely_Core", "Music", "__init__.py"),
+            os.path.join("Reely_Core", "Music", "sid_converter.py"),
+            os.path.join("Reely_Core", "Retro_Emu", "__init__.py"),
+            os.path.join("Reely_Core", "Retro_Emu", "sid_emulator.py"),
+        ):
+            if not os.path.isfile(os.path.join(root_dir, py_mod)):
+                issues.append(f"[FATAL] Missing core project module: '{py_mod}'")
+
+        return issues
+
+    @staticmethod
+    def has_fatal_issues(issues: List[str]) -> bool:
+        """Returns True if any detected issue is marked `[FATAL]`."""
+        return any(i.startswith("[FATAL]") for i in issues)
+
+    @classmethod
+    def resolve_missing_requirements(
+        cls,
+        root_dir: str = BASE_DIR,
+        settings: Optional[Dict[str, bool]] = None,
+    ) -> Tuple[List[str], str]:
+        """
+        Re-scans the environment, repairs missing directories/config files, clears
+        simulated Developer Mode fault flags if active, and generates actionable
+        package manager remediation instructions for any remaining missing binaries.
+
+        Returns:
+            Tuple of `(remaining_issues, resolution_log_text)`.
+        """
+        if settings is None:
+            settings = SettingsManager.load()
+
+        actions_taken: List[str] = ["--- Environment Recovery & Requirement Resolution ---"]
+
+        # 1. Ensure all canonical workflow directories, User_data, and Assets_n_Data/assets/ exist
+        for d_path in (*workspace_dirs_for(root_dir), assets_dir_for(root_dir)):
+            if not os.path.isdir(d_path):
+                try:
+                    os.makedirs(d_path, exist_ok=True)
+                    rel_lbl = os.path.relpath(d_path, root_dir)
+                    actions_taken.append(f"[FIXED] Recreated missing directory: {rel_lbl}/")
+                except Exception as e:
+                    actions_taken.append(f"[ERROR] Failed to create {d_path}/: {e}")
+
+        # 2. Reset simulated developer faults if any were active
+        sim_cleared = False
+        for sim_key in ("sim_missing_ffmpeg", "sim_missing_assets", "sim_missing_audio"):
+            if settings.get(sim_key, False):
+                settings[sim_key] = False
+                sim_cleared = True
+                actions_taken.append(f"[FIXED] Cleared Developer Mode simulation flag: '{sim_key}'")
+        if sim_cleared:
+            SettingsManager.save(settings)
+
+        # 3. Validate or repair Reely_Core/User_data/Settings and affiliate/gui_settings.json
+        SettingsManager.save(settings)
+        actions_taken.append("[OK] Verified configuration integrity in 'Reely_Core/User_data/Settings and affiliate/gui_settings.json'.")
+
+        # 4. Re-audit environment
+        remaining = cls.audit(root_dir=root_dir, settings=settings, external_report=None)
+        if not remaining:
+            actions_taken.append("[SUCCESS] All core binaries, Python packages, and assets are healthy!")
+        else:
+            actions_taken.append(f"[NOTICE] {len(remaining)} issue(s) still require system package installation:")
+            actions_taken.append("  Recommended remediation commands for Bazzite / Fedora Atomic / Linux:")
+            actions_taken.append("    * Fedora Atomic / Bazzite : rpm-ostree install ffmpeg pulseaudio-utils")
+            actions_taken.append("    * Standard Fedora / RHEL  : sudo dnf install ffmpeg pulseaudio-utils pipewire-utils")
+            actions_taken.append("    * Debian / Ubuntu         : sudo apt install ffmpeg pulseaudio-utils pipewire-bin")
+
+        return remaining, "\n".join(actions_taken)
+
+
+class WorkspaceFolderWatcher:
+    """
+    Lightweight, cross-frontend directory monitor for all managed workspace folders:
+      - `to_convert/`
+      - `export/`
+      - `received_audio/`
+      - `converted_files/` (and restored_* subdirectories)
+      - `cassette_data/`, `cassette_data/text/`, `cassette_data/music_conversions/`, `cassette_data/legacy_games/`
+      - `logs/`
+      - `nbsc_rd_results/wav/` (if present)
+      - project root (`root_dir`)
+
+    Computes a fast directory-entry snapshot `(dir_path, name, is_dir, size_bytes, mtime_ns)`
+    so both GTK 4 (via `Gio.FileMonitor` + periodic `GLib.timeout_add`) and Tkinter
+    (via `root.after`) automatically refresh all file lists whenever any file is added,
+    moved in/out, renamed, modified, or deleted in any folder while the application is open.
+    """
+
+    _IGNORED_NAMES = {"__pycache__", "tape_activity.log", ".git"}
+
+    @classmethod
+    def watched_directories(cls, app: Any) -> List[str]:
+        raw_dirs: List[str] = [
+            getattr(app, "to_convert_dir", ""),
+            getattr(app, "export_dir", ""),
+            getattr(app, "received_dir", ""),
+            getattr(app, "converted_dir", ""),
+            getattr(app, "cassette_data_dir", ""),
+            getattr(app, "cassette_text_dir", ""),
+            getattr(app, "cassette_music_dir", ""),
+            getattr(app, "cassette_games_dir", ""),
+            getattr(app, "logs_dir", ""),
+            getattr(app, "decks_dir", ""),
+            getattr(app, "retro_emu_dir", ""),
+            getattr(app, "root_dir", ""),
+        ]
+        root_dir = getattr(app, "root_dir", "")
+        if root_dir:
+            raw_dirs.append(os.path.join(root_dir, "nbsc_rd_results", "wav"))
+            raw_dirs.append(os.path.join(os.path.dirname(root_dir), "nbsc_rd_results", "wav"))
+        for parent_attr in ("to_convert_dir", "export_dir", "converted_dir"):
+            parent_dir = getattr(app, parent_attr, "")
+            if parent_dir and os.path.isdir(parent_dir):
+                try:
+                    with os.scandir(parent_dir) as it:
+                        for entry in sorted(it, key=lambda e: e.name):
+                            if entry.is_dir() and not entry.name.startswith(".") and entry.name != "__pycache__":
+                                raw_dirs.append(entry.path)
+                except OSError:
+                    pass
+
+        seen = set()
+        out: List[str] = []
+        for d in raw_dirs:
+            if not d:
+                continue
+            ap = os.path.abspath(d)
+            if ap not in seen and os.path.isdir(ap):
+                seen.add(ap)
+                out.append(ap)
+        return out
+
+    @classmethod
+    def compute_snapshot(cls, app: Any) -> Tuple[Tuple[str, str, bool, int, int], ...]:
+        items: List[Tuple[str, str, bool, int, int]] = []
+        for d in cls.watched_directories(app):
+            try:
+                with os.scandir(d) as it:
+                    for entry in sorted(it, key=lambda e: e.name):
+                        name = entry.name
+                        if (
+                            name.startswith(".")
+                            or name.startswith("ABOUT_")
+                            or name.startswith("DROP_FILES")
+                            or name in cls._IGNORED_NAMES
+                            or "_loop_" in name
+                        ):
+                            continue
+                        try:
+                            is_d = entry.is_dir(follow_symlinks=False)
+                            st = entry.stat(follow_symlinks=False)
+                            sz = 0 if is_d else int(st.st_size)
+                            mt = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+                            items.append((d, name, is_d, sz, mt))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return tuple(items)
+
+
+def classify_prompt(question: str) -> Tuple[str, List[Tuple[str, str]]]:
+    """
+    Inspects an interactive pipeline prompt string and classifies whether it
+    should be answered via dedicated choice buttons ('buttons') or via text
+    entry ('text').
+    """
+    q_low = question.lower()
+    if "(delete/save)" in q_low:
+        return "buttons", [
+            ("Delete Loop File(s)", "delete"),
+            ("Save Current File", "save"),
+        ]
+    if "(keep/convert)" in q_low:
+        return "buttons", [
+            ("Keep Original Format (Bit-Exact)", "keep"),
+            ("Convert for Simplicity (.jpg)", "convert"),
+        ]
+    if "(strip/keep)" in q_low:
+        return "buttons", [
+            ("Strip Audio (Recommended)", "strip"),
+            ("Keep Audio", "keep"),
+        ]
+    if "[y/c]" in q_low:
+        return "buttons", [
+            ("Refresh Now", "y"),
+            ("Cancel", "c"),
+        ]
+    if "monochrome" in q_low and ("y/n" in q_low or "[y/n]" in q_low):
+        return "buttons", [
+            ("Yes - Convert to Monochrome (B&W)", "y"),
+            ("No - Skip Monochrome", "n"),
+        ]
+    if "[y/n]" in q_low or "y/n" in q_low:
+        return "buttons", [
+            ("Yes", "y"),
+            ("No", "n"),
+        ]
+    return "text", []
+
+
+class _GUIStdoutStream(io.TextIOBase):
+    """
+    Thread-safe `sys.stdout` interceptor that forwards pipeline `print()` output
+    both to the original terminal stdout and to the GUI's side pipeline drawer.
+    """
+
+    def __init__(self, orig_stdout: Any, log_callback: Callable[[str], None]):
+        self._orig = orig_stdout
+        self._log_cb = log_callback
+
+    def write(self, s: str) -> int:
+        if self._orig:
+            try:
+                self._orig.write(s)
+            except Exception:
+                pass
+        clean = strip_ansi(s)
+        if clean:
+            self._log_cb(clean)
+        return len(s)
+
+    def flush(self) -> None:
+        if self._orig:
+            try:
+                self._orig.flush()
+            except Exception:
+                pass
+
+
+class CassetteGUIBridge:
+    """
+    Toolkit-agnostic presentation controller that connects GUI views to the
+    existing `CassetteApp`, `TapeModem`, `TapeArchive`, `AudioHardware`,
+    `DeviceManager`, and `VideoCrusher` methods without duplicating pipeline logic.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        log_callback: Callable[[str], None],
+        prompt_callback: Callable[[str, str], str],
+        refresh_callback: Callable[[], None],
+        status_callback: Optional[Callable[[str], None]] = None,
+        busy_callback: Optional[Callable[[bool, str], None]] = None,
+        increment_callback: Optional[Callable[[int, int, str], None]] = None,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+    ):
+        self.app = app
+        self.log_cb = log_callback
+        self.prompt_cb = prompt_callback
+        self.refresh_cb = refresh_callback
+        self.status_cb = status_callback or (lambda _: None)
+        self.busy_cb = busy_callback or (lambda _b, _lbl: None)
+        self.inc_cb = increment_callback or (lambda _c, _l, _s: None)
+        self.progress_cb = progress_callback or (lambda _f, _lbl: None)
+        self.settings = SettingsManager.load()
+        self._busy = False
+        self.last_sandbox_inspection: Optional[Dict[str, Any]] = None
+        self._dcd_daemon: Optional[AutoDecodeSquelchDaemon] = None
+        self._dcd_op_lock = threading.Lock()
+
+    def reload_settings(self) -> Dict[str, Any]:
+        """Reloads settings from disk and returns the updated dictionary."""
+        self.settings = SettingsManager.load()
+        return self.settings
+
+    def update_setting(self, key: str, value: Any) -> None:
+        """Updates a single setting key and persists to `logs/gui_settings.json`."""
+        if key == "increment_limit":
+            self.settings[key] = max(0, min(100, int(value)))
+        elif key in ("sid_playback_duration", "music_conversion_max_duration"):
+            self.settings[key] = max(5, min(600, int(value)))
+        elif key == "legato_gap_ms":
+            self.settings[key] = max(0, min(300, int(value)))
+        elif key == "min_blip_duration_ms":
+            self.settings[key] = max(0, min(200, int(value)))
+        elif key == "sid_stress_mode":
+            self.settings[key] = HardwareStressMode.normalize(str(value))
+        elif key == "omni_mode":
+            self.settings[key] = bool(value)
+        elif key == "live_nbsc_volume":
+            self.settings[key] = max(0, min(100, int(value)))
+        elif key == "live_nbsc_buffer_mode":
+            self.settings[key] = str(value or "auto")
+        else:
+            self.settings[key] = bool(value)
+        SettingsManager.save(self.settings)
+
+    def _emit_status_from_log(self, msg: str) -> None:
+        """Extracts the most recent non-empty line for the bottom status bar."""
+        lines = [
+            ln.strip()
+            for ln in msg.splitlines()
+            if ln.strip() and not ln.strip().startswith("=") and not ln.strip().startswith("-")
+        ]
+        if lines:
+            self.status_cb(lines[-1][:115])
+
+    def _resolve_automated_prompt(self, clean_q: str) -> Optional[str]:
+        """
+        Checks whether an incoming pipeline question should be answered
+        automatically based on active user settings ('Force Automate',
+        'Auto-Allow Monochrome Fallback', or 'Auto-Strip Video Audio').
+        """
+        q_low = clean_q.lower()
+        if self.settings.get("force_automate"):
+            if "automate downscaling" in q_low or "would you like to downscale" in q_low:
+                return "y"
+        if "(keep/convert)" in q_low:
+            if self.settings.get("simplify_images"):
+                return "convert"
+            if self.settings.get("force_automate"):
+                return "keep"
+        if self.settings.get("auto_monochrome") and "monochrome" in q_low:
+            return "y"
+        if self.settings.get("auto_strip_audio") and "(strip/keep)" in q_low:
+            return "strip"
+        return None
+
+    def run_in_background(self, task_fn: Callable[[], None], activity_label: str = "Processing...") -> None:
+        """
+        Executes a pipeline operation on a worker thread while activating the
+        `cassette_icon` processing indicator and routing `print()` / `input()`
+        calls through the GUI's side pipeline and prompt callbacks.
+        """
+        if self._busy:
+            self.log_cb("\n[Notice] An operation is already in progress. Please wait...\n")
+            self.status_cb("Busy: another operation is currently running...")
+            return
+
+        def combined_log(text: str) -> None:
+            self.log_cb(text)
+            self._emit_status_from_log(text)
+
+        def worker() -> None:
+            self._busy = True
+            self.busy_cb(True, activity_label)
+            self.reload_settings()
+            orig_stdout = sys.stdout
+            orig_input = builtins.input
+
+            def hooked_input(prompt_text: str = "") -> str:
+                clean_q = strip_ansi(str(prompt_text)).strip()
+                auto_ans = self._resolve_automated_prompt(clean_q)
+                if auto_ans is not None:
+                    combined_log(f"\n[Auto-Setting Applied] {clean_q} -> {auto_ans}\n")
+                    return auto_ans
+
+                combined_log(f"\n[Prompt] {clean_q}\n")
+                self.status_cb(f"Action required: {clean_q}")
+                ans = self.prompt_cb(clean_q, "y")
+                combined_log(f"  -> Response: {ans}\n")
+                return ans
+
+            sys.stdout = _GUIStdoutStream(orig_stdout, combined_log)
+            builtins.input = hooked_input
+            try:
+                task_fn()
+            except Exception as e:
+                combined_log(f"\n[Error] {e}\n")
+                self.status_cb(f"Error: {e}")
+            finally:
+                sys.stdout = orig_stdout
+                builtins.input = orig_input
+                self._busy = False
+                self.busy_cb(False, "Idle")
+                self.refresh_cb()
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+
+    # -----------------------------------------------------------------
+    # Delegated Pipeline Operations (Zero Duplication of Core Logic)
+    # -----------------------------------------------------------------
+
+    def encode_files(
+        self,
+        selected_files: List[str],
+        profile_key: str,
+        voice_on: bool,
+        out_name: str,
+    ) -> None:
+        """
+        Delegates file/video duration verification, video downscaling, archive
+        packaging, and AFSK modulation to `VideoCrusher`, `CassetteApp`,
+        `TapeArchive`, and `TapeModem`.
+        """
+        if not selected_files:
+            self.log_cb("\n[Warning] Please select at least one file from 'Convert/'.\n")
+            self.status_cb("Select at least one file from 'Convert/' to convert.")
+            return
+
+        def task() -> None:
+            baud = PROFILES.get(profile_key, PROFILES["standard"])["baud"]
+            processed_files: List[str] = []
+
+            for f_path in selected_files:
+                if VideoCrusher.is_video_file(f_path):
+                    processed = VideoCrusher.process_video_workflow(
+                        video_path=f_path,
+                        output_dir=self.app.to_convert_dir,
+                        baud=baud,
+                        interactive=True,
+                        increment_limit=int(self.settings.get("increment_limit", 0)),
+                        increment_callback=self.inc_cb,
+                    )
+                    if processed:
+                        processed_files.append(processed)
+                    else:
+                        print(f"Skipped '{os.path.basename(f_path)}' (not downscaled).")
+                elif ImageAndFormatManager.is_image_file(f_path):
+                    processed = ImageAndFormatManager.process_image_workflow(
+                        image_path=f_path,
+                        output_dir=self.app.to_convert_dir,
+                        baud=baud,
+                        interactive=True,
+                        force_convert=bool(self.settings.get("simplify_images", False)),
+                    )
+                    if processed:
+                        processed_files.append(processed)
+                else:
+                    processed_files.append(f_path)
+
+            if not processed_files:
+                print("No files remain to encode.")
+                return
+
+            print("\nAnalyzing files and estimating tape duration...")
+            track_estimates: List[Dict[str, Any]] = []
+            total_seconds = 0.0
+            for f_path in processed_files:
+                dur, r_sz, c_sz = self.app.estimate_track_seconds(f_path, baud=baud)
+                track_estimates.append({
+                    "path": f_path,
+                    "name": os.path.basename(f_path),
+                    "duration": dur,
+                    "raw_size": r_sz,
+                    "comp_size": c_sz,
+                })
+                total_seconds += dur
+
+            total_mins = total_seconds / 60.0
+
+            print("=" * 60)
+            for item in track_estimates:
+                print(
+                    f"  * {item['name']:<24} {int(item['duration']//60):02d}m {int(item['duration']%60):02d}s "
+                    f"({item['raw_size']:,} B -> {item['comp_size']:,} B)"
+                )
+            print(f"TOTAL ESTIMATED TAPE AUDIO: {int(total_mins)}m {int(total_seconds%60):02d}s")
+            print("=" * 60)
+
+            if total_seconds > BYPASS_LIMIT_SEC:
+                prune_ans = input(
+                    f"Total duration ({total_mins:.1f}m) exceeds the 30-minute tape limit! "
+                    "Automatically remove smallest file(s) until under 25 minutes? [Y/n]: "
+                ).strip().lower()
+                if prune_ans == "n":
+                    print("Bulk export cancelled to prevent tape overflow.")
+                    return
+
+                sorted_by_size = sorted(track_estimates, key=lambda x: x["raw_size"])
+                while total_seconds > SAFE_LIMIT_SEC and sorted_by_size:
+                    smallest = sorted_by_size.pop(0)
+                    processed_files.remove(smallest["path"])
+                    total_seconds -= smallest["duration"]
+                    print(f"  - Pruned: {smallest['name']} ({smallest['raw_size']:,} bytes)")
+
+                if not processed_files:
+                    print("No files remain after pruning.")
+                    return
+
+            elif total_seconds > SAFE_LIMIT_SEC:
+                bypass_ans = input(
+                    f"Extended tape length ({total_mins:.1f}m) exceeds 20-25m target. "
+                    "Use 25-30 minute bypass to proceed? [Y/n]: "
+                ).strip().lower()
+                if bypass_ans == "n":
+                    print("Operation cancelled by user.")
+                    return
+
+            final_name = out_name.strip()
+            if not final_name:
+                if len(processed_files) == 1:
+                    base = os.path.splitext(os.path.basename(processed_files[0]))[0]
+                    final_name = f"tape_{base}.wav"
+                else:
+                    final_name = f"tape_bulk_album_{int(time.time())}.wav"
+            if not final_name.endswith(".wav"):
+                final_name += ".wav"
+            out_path = os.path.join(self.app.export_dir, final_name)
+
+            modem = TapeModem(profile_name=profile_key)
+            tracks_data: List[Dict[str, Any]] = []
+            for idx, f_path in enumerate(processed_files, 1):
+                fname = os.path.basename(f_path)
+                fsize = os.path.getsize(f_path)
+                print(f"Encoding Track {idx}/{len(processed_files)}: {fname}...")
+                archive_bytes, summary = TapeArchive.pack([f_path], compress=True)
+                voice_cue = None
+                if voice_on:
+                    size_kb = max(1, round(fsize / 1024))
+                    if len(processed_files) > 1:
+                        voice_cue = (
+                            f"Track {idx} of {len(processed_files)}. File: {fname}. "
+                            f"Size: {size_kb} kilobytes. Data begins in three, two, one."
+                        )
+                    else:
+                        voice_cue = (
+                            f"Track recording. File: {fname}. "
+                            f"Size: {size_kb} kilobytes. Data begins in three, two, one."
+                        )
+                tracks_data.append({
+                    "filename": fname,
+                    "data": archive_bytes,
+                    "voice_text": voice_cue,
+                    "summary": summary,
+                })
+
+            wav_bytes = modem.encode_bulk_album(tracks_data)
+            with open(out_path, "wb") as f:
+                f.write(wav_bytes)
+
+            actual_dur_s = max(0.0, (len(wav_bytes) - 44) / (48000 * 2))
+            print(f"\n[OK] CASSETTE AUDIO EXPORT READY: {out_path}")
+            print(f"  Duration: {int(actual_dur_s // 60)}m {int(actual_dur_s % 60):02d}s ({len(wav_bytes):,} bytes)")
+            self.app.logger.log("ENCODE_GUI", "SUCCESS", {
+                "Tracks Packed": len(processed_files),
+                "Files": ", ".join(os.path.basename(p) for p in processed_files),
+                "Output WAV": os.path.basename(out_path),
+                "Audio Duration": f"{int(actual_dur_s // 60)}m {int(actual_dur_s % 60):02d}s",
+                "Baud Profile": profile_key,
+            })
+
+        self.run_in_background(task, activity_label="Modulating Cassette Audio...")
+
+    def crush_video(
+        self,
+        video_path: str,
+        profile_key: str,
+        force_monochrome: bool = False,
+        auto_nbsc: bool = False,
+        nbsc_preset: str = "r10_standard",
+        nbsc_color: bool = True,
+        nbsc_encoding_mode: str = "hifi",
+        nbsc_tape_type: Optional[str] = None,
+        nbsc_audio_mode: str = "vbi_video_first",
+        nbsc_hs_samples: Optional[int] = None,
+        nbsc_porch_samples: Optional[int] = None,
+        nbsc_vbi_audio_key: str = "none",
+        nbsc_audio_cap_db: float = -10.0,
+        nbsc_override_limits: Optional[bool] = None,
+        nbsc_auto_crop: bool = False,
+        nbsc_auto_rotate_vertical: bool = True,
+        nbsc_max_duration_sec: Optional[float] = None,
+    ) -> None:
+        """
+        Delegates 10-stage incremental video downscaling (-50px / -5 FPS per turn)
+        to `VideoCrusher`, honoring the active `increment_limit` setting, optionally
+        following up with NBSC (`30 Hz - 12 kHz`) WAV encoding when `auto_nbsc=True`.
+        """
+        if not video_path or not os.path.isfile(video_path):
+            self.log_cb("\n[Warning] Please select a valid video file from 'Convert/'.\n")
+            self.status_cb("No video file selected in 'Convert/'.")
+            return
+
+        use_override = (
+            bool(self.settings.get("override_empirical_limits", False))
+            if nbsc_override_limits is None
+            else bool(nbsc_override_limits)
+        )
+
+        def task() -> None:
+            baud = PROFILES.get(profile_key, PROFILES["standard"])["baud"]
+            active_limit = int(self.settings.get("increment_limit", 0))
+            crushed = VideoCrusher.process_video_workflow(
+                video_path=video_path,
+                output_dir=self.app.to_convert_dir,
+                baud=baud,
+                interactive=not auto_nbsc,
+                increment_limit=active_limit,
+                force_monochrome=force_monochrome,
+                increment_callback=self.inc_cb,
+                auto_nbsc=auto_nbsc,
+                nbsc_preset=nbsc_preset,
+                nbsc_color=nbsc_color,
+                nbsc_encoding_mode=nbsc_encoding_mode,
+                nbsc_tape_type=nbsc_tape_type,
+                nbsc_audio_mode=nbsc_audio_mode,
+                nbsc_hs_samples=nbsc_hs_samples,
+                nbsc_porch_samples=nbsc_porch_samples,
+                nbsc_vbi_audio_key=nbsc_vbi_audio_key,
+                nbsc_audio_cap_db=nbsc_audio_cap_db,
+                nbsc_override_limits=use_override,
+                nbsc_auto_crop=bool(nbsc_auto_crop),
+                nbsc_auto_rotate_vertical=bool(nbsc_auto_rotate_vertical),
+                nbsc_max_duration_sec=nbsc_max_duration_sec,
+            )
+
+            nbsc_wav = VideoCrusher.last_nbsc_wav_path
+            if auto_nbsc and nbsc_wav and os.path.isfile(nbsc_wav):
+                out_exp_dir = getattr(self.app, "export_videos_dir", None) or self.app.export_dir
+                os.makedirs(out_exp_dir, exist_ok=True)
+                export_nbsc = os.path.join(out_exp_dir, os.path.basename(nbsc_wav))
+                if os.path.abspath(nbsc_wav) != os.path.abspath(export_nbsc):
+                    shutil.copy2(nbsc_wav, export_nbsc)
+                self.app.logger.log("VIDEO_CRUSH_NBSC_GUI", "SUCCESS", {
+                    "Original Video": os.path.basename(video_path),
+                    "Crushed Video": os.path.basename(crushed or video_path),
+                    "NBSC WAV": os.path.basename(export_nbsc),
+                    "NBSC Preset": nbsc_preset,
+                    "Encoding Mode": nbsc_encoding_mode,
+                    "Tape Type": nbsc_tape_type or "default",
+                })
+                self.status_cb(f"NBSC sequence ready: {os.path.basename(export_nbsc)}")
+                return
+
+            if crushed and os.path.isfile(crushed):
+                enc_now = input(
+                    f"Would you like to encode '{os.path.basename(crushed)}' to cassette audio now? [Y/n]: "
+                ).strip().lower()
+                if enc_now != "n":
+                    out_name = f"tape_{os.path.splitext(os.path.basename(crushed))[0]}.wav"
+                    out_path = os.path.join(self.app.export_dir, out_name)
+                    modem = TapeModem(profile_name=profile_key)
+                    arc_bytes, summary = TapeArchive.pack([crushed], compress=True)
+                    voice_text = build_announcement(summary["files"], summary["uncompressed_bytes"])
+                    wav_bytes = modem.encode_to_wav(arc_bytes, voice_intro=voice_text)
+                    with open(out_path, "wb") as f:
+                        f.write(wav_bytes)
+                    dur_s = max(0.0, (len(wav_bytes) - 44) / (48000 * 2))
+                    print(f"\n[OK] Cassette audio created: {out_path} ({int(dur_s//60)}m {int(dur_s%60):02d}s)")
+                    self.app.logger.log("VIDEO_CRUSH_GUI", "SUCCESS", {
+                        "Original Video": os.path.basename(video_path),
+                        "Crushed Video": os.path.basename(crushed),
+                        "Audio Output": os.path.basename(out_path),
+                        "Monochrome Mode": "Forced" if force_monochrome else "10-Stage Pipeline",
+                        "Increments Taken": VideoCrusher.last_increment_count,
+                        "Increment Limiter": "Infinite (0)" if active_limit == 0 else active_limit,
+                    })
+
+        self.run_in_background(task, activity_label="Crushing / NBSC Video Workflow...")
+
+    def encode_video_nbsc(
+        self,
+        video_path: str,
+        preset: str = "r10_standard",
+        color: bool = True,
+        tape_sim_profile: str = "clean",
+        encoding_mode: str = "hifi",
+        tape_type: Optional[str] = None,
+        audio_mode: str = "vbi_video_first",
+        hs_samples: Optional[int] = None,
+        porch_samples: Optional[int] = None,
+        vbi_audio_key: str = "none",
+        audio_cap_db: float = -10.0,
+        override_empirical_limits: Optional[bool] = None,
+        auto_crop_black_bars: bool = False,
+        auto_rotate_vertical: bool = True,
+        max_duration_sec: Optional[float] = None,
+    ) -> None:
+        """Encode any video or still image to NBSC / NBSC+ analog cassette WAV."""
+        if not video_path or not os.path.isfile(video_path):
+            self.log_cb("\n[Warning] Select a video or image file in 'Convert/' to encode as NBSC+.\n")
+            self.status_cb("No media file selected for NBSC+ encoding.")
+            return
+
+        use_override = (
+            bool(self.settings.get("override_empirical_limits", False))
+            if override_empirical_limits is None
+            else bool(override_empirical_limits)
+        )
+
+        def task() -> None:
+            from Reely_Core.NBSC_Plus.nbsc_protocol import get_preset
+            from Reely_Core.core.video_crush import NBSCVideoCodec, CassetteTapeSimulator
+            out_dir = getattr(self.app, "export_videos_dir", None) or self.app.export_dir
+            os.makedirs(out_dir, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(video_path))[0]
+            preset_obj = get_preset(preset)
+            eff_ch = 1 if audio_mode == "channel_split_music_first" else int(preset_obj.channels)
+            out_name = build_nbsc_vault_filename(
+                f"{stem}_nbsc_{preset}",
+                tape_type=tape_type,
+                fps=float(preset_obj.fps),
+                channels=eff_ch,
+                audio_mode=audio_mode,
+                sim_profile=tape_sim_profile,
+            )
+            out_wav = os.path.join(out_dir, out_name)
+            print(
+                f"\n[*] Encoding '{os.path.basename(video_path)}' -> NBSC+ Vault "
+                f"(preset={preset}, tier={tape_type or 'default'}, audio={audio_mode}, "
+                f"color={color}, crop={auto_crop_black_bars}, rot90={auto_rotate_vertical}, "
+                f"mode={encoding_mode}, sim={tape_sim_profile}, override={use_override})..."
+            )
+            comp = DeckRegistry.load().get_compensation()
+            meta = NBSCVideoCodec.encode_video_to_nbsc_wav(
+                video_path=video_path,
+                output_wav_path=out_wav,
+                preset=preset,
+                color=color,
+                max_duration_sec=max_duration_sec,
+                encoding_mode=encoding_mode,
+                tape_type=tape_type,
+                audio_mode=audio_mode,
+                hs_samples_override=hs_samples,
+                porch_samples_override=porch_samples,
+                vbi_audio_key=vbi_audio_key,
+                audio_cap_db=audio_cap_db,
+                override_empirical_limits=use_override,
+                auto_crop_black_bars=bool(auto_crop_black_bars),
+                auto_rotate_vertical=bool(auto_rotate_vertical),
+                compensation=comp,
+            )
+            real_fps = float(meta.get("fps", preset_obj.fps))
+            if abs(real_fps - float(preset_obj.fps)) > 0.05:
+                adj_name = build_nbsc_vault_filename(
+                    f"{stem}_nbsc_{preset}",
+                    tape_type=tape_type,
+                    fps=real_fps,
+                    channels=eff_ch,
+                    audio_mode=audio_mode,
+                    sim_profile=tape_sim_profile,
+                )
+                adj_wav = os.path.join(out_dir, adj_name)
+                if adj_wav != out_wav and os.path.isfile(out_wav):
+                    try:
+                        os.replace(out_wav, adj_wav)
+                        out_wav = adj_wav
+                    except OSError:
+                        pass
+            if tape_sim_profile and tape_sim_profile != "clean":
+                sim_meta = CassetteTapeSimulator.simulate_wav(
+                    out_wav, out_wav, profile=tape_sim_profile
+                )
+                meta["duration_sec"] = sim_meta.get("duration_sec", meta["duration_sec"])
+                meta["r10_inband_pct"] = sim_meta.get("r10_inband_pct", meta.get("r10_inband_pct", 99.0))
+            rot_tag = " [90°V->Landscape]" if meta.get("rotated_vertical") else ""
+            crop_tag = " [Auto-Cropped]" if meta.get("auto_cropped") else ""
+            print(
+                f"[+] NBSC+ Vault written: {out_wav}\n"
+                f"    Preset: {meta['preset_label']} | Mode={encoding_mode} | {meta['width']}x{meta['height']} @ {meta['fps']} FPS"
+                f"{rot_tag}{crop_tag} | Int={meta.get('interlace', 1)}:1 Ch={meta.get('channels', 1)} | "
+                f"Sync hs={meta.get('hs_samples')} porch={meta.get('porch_samples')} | "
+                f"InBand={meta.get('r10_inband_pct', 99.0):.1f}% | Frames: {meta['frames_encoded']} ({meta['duration_sec']:.1f}s)"
+            )
+            self.app.logger.log("NBSC_ENCODE_GUI", "SUCCESS", {
+                "Source Media": os.path.basename(video_path),
+                "NBSC Vault File": os.path.basename(out_wav),
+                "Dimensions": f"{meta['width']}x{meta['height']} @ {meta['fps']}fps",
+                "Encoding Mode": encoding_mode,
+                "Tape Type": meta.get("tape_type") or "default",
+                "Audio Mode": audio_mode,
+                "Auto Crop": bool(meta.get("auto_cropped", False)),
+                "Vertical Rotated": bool(meta.get("rotated_vertical", False)),
+                "Tape Sim": tape_sim_profile,
+                "Override Limits": use_override,
+                "Duration": f"{meta['duration_sec']:.1f}s",
+            })
+            self.refresh_cb()
+            self.status_cb(f"NBSC+ Vault encoded ({encoding_mode}/{tape_sim_profile}): {os.path.basename(out_wav)} ({meta['duration_sec']:.1f}s)")
+
+        self.run_in_background(task, activity_label="Encoding NBSC+ Video WAV...")
+
+    def decode_nbsc_wav(self, wav_path: str) -> None:
+        """Demodulate an NBSC analog video cassette WAV back into a playable .mp4."""
+        if not wav_path or not os.path.isfile(wav_path):
+            self.log_cb("\n[Warning] Select an NBSC .wav recording from 'Convert/Loop_folder/' or 'Export/'.\n")
+            self.status_cb("No NBSC WAV selected.")
+            return
+
+        def task() -> None:
+            from Reely_Core.core.video_crush import NBSCVideoCodec
+            out_dir = getattr(self.app, "formatted_video_dir", None) or self.app.converted_dir
+            os.makedirs(out_dir, exist_ok=True)
+            tag_info = parse_vault_filename(wav_path)
+            hints = resolve_decoder_hints_from_tags(wav_path)
+            stem = tag_info.base_name or os.path.splitext(os.path.basename(wav_path))[0]
+            out_mp4 = os.path.join(out_dir, f"{stem}_decoded_nbsc.mp4")
+            comp = DeckRegistry.load().get_compensation()
+            cal_str = "CAL: ACTIVE" if comp.active else "FLAT/BYPASSED"
+            if hints.get("is_vault"):
+                print(f"\n[*] Auto-configured decoder from vault tags: {hints['summary']}")
+            print(f"[*] Demodulating NBSC cassette audio '{tag_info.raw_filename}' -> MP4 ({cal_str})...")
+            meta = NBSCVideoCodec.decode_nbsc_wav_to_mp4(wav_path, out_mp4, compensation=comp)
+            rot_note = " (Auto-Rotated 90° Upright)" if meta.get("auto_rotated_upright") else ""
+            print(
+                f"[+] NBSC v{meta.get('version', 2)} MP4 Restored: {out_mp4}\n"
+                f"    Resolution: {meta['width']}x{meta['height']} @ {meta.get('fps', 2)} FPS{rot_note} | "
+                f"Frames: {meta['frames_decoded']} | Color: {meta['color']} | "
+                f"DOC Concealed: {meta.get('dropouts_concealed', 0)} | VITC: {meta.get('vitc_recovered', False)} | {cal_str}"
+            )
+            self.app.logger.log("NBSC_DECODE_GUI", "SUCCESS", {
+                "Source WAV": os.path.basename(wav_path),
+                "Decoded MP4": os.path.basename(out_mp4),
+                "Frames": meta.get("frames_decoded", 0),
+                "Auto Rotated Upright": bool(meta.get("auto_rotated_upright", False)),
+                "Dropouts Concealed": meta.get("dropouts_concealed", 0),
+                "Calibration": cal_str,
+            })
+            self.refresh_cb()
+            self.status_cb(f"Decoded NBSC video: {os.path.basename(out_mp4)}")
+
+        self.run_in_background(task, activity_label="Decoding NBSC Video WAV...")
+
+    def play_audio(self, wav_path: str, countdown_sec: int) -> None:
+        """Delegates deck playback to `AudioHardware.play_to_tape`."""
+        if not wav_path or not os.path.isfile(wav_path):
+            self.log_cb("\n[Warning] Please select a .wav file from 'Export/' to play.\n")
+            self.status_cb("Select a .wav file from 'Export/' first.")
+            return
+
+        def task() -> None:
+            _, active_out = DeviceManager.get_active_devices()
+            comp = DeckRegistry.load().get_compensation()
+            tx_gain = float(comp.tx_gain) if comp.active else 1.0
+            AudioHardware.play_to_tape(
+                wav_path,
+                countdown_sec=countdown_sec,
+                output_device=active_out,
+                tx_gain=tx_gain,
+            )
+            self.app.logger.log("PLAY_GUI", "SUCCESS", {
+                "Played File": os.path.basename(wav_path),
+                "Output Device": active_out.get("desc", active_out["name"]),
+            })
+
+        self.run_in_background(task, activity_label="Streaming Audio to Deck...")
+
+    def record_audio(self, out_name: str, duration_sec: int) -> None:
+        """Delegates line-in tape capture to `AudioHardware.record_from_tape`."""
+        def task() -> None:
+            active_in, _ = DeviceManager.get_active_devices()
+            final_name = out_name.strip() or f"tape_rec_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.wav"
+            if not final_name.endswith(".wav"):
+                final_name += ".wav"
+            out_path = os.path.join(self.app.received_dir, final_name)
+            AudioHardware.record_from_tape(out_path, duration_sec=duration_sec, input_device=active_in)
+            self.app.logger.log("RECORD_GUI", "SUCCESS", {
+                "Recorded File": os.path.basename(out_path),
+                "Input Device": active_in.get("desc", active_in["name"]),
+                "Duration": f"{duration_sec}s",
+            })
+
+        self.run_in_background(task, activity_label="Recording from Tape Deck...")
+
+    def decode_audio(self, audio_path: str, profile_key: str) -> None:
+        """Delegates multi-track demodulation and extraction to `TapeModem` and `TapeArchive`."""
+        if not audio_path or not os.path.isfile(audio_path):
+            self.log_cb("\n[Warning] Please select an audio recording to decode.\n")
+            self.status_cb("Select an audio recording to decode.")
+            return
+
+        def task() -> None:
+            wav_path = (
+                audio_path
+                if is_cassette_audio_file(audio_path)
+                else AudioHardware.convert_to_wav(audio_path)
+            )
+            timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            source_tag = parse_vault_filename(audio_path).base_name or os.path.splitext(os.path.basename(audio_path))[0]
+            dest_folder_name = f"restored_{timestamp}_{source_tag}"
+            target_dir = os.path.join(self.app.converted_dir, dest_folder_name)
+            os.makedirs(target_dir, exist_ok=True)
+
+            print(f"\nScanning '{os.path.basename(wav_path)}' for cassette carrier tones ({profile_key})...")
+            modem = TapeModem(profile_name=profile_key)
+            with open(wav_path, "rb") as f:
+                decoded_tracks = modem.decode_from_wav_bytes(f.read())
+
+            all_extracted: List[Dict[str, Any]] = []
+            for arc_bytes in decoded_tracks:
+                extracted = TapeArchive.unpack(arc_bytes, output_dir=target_dir)
+                all_extracted.extend(extracted)
+
+            print(f"\n[OK] 100% BIT-EXACT RESTORATION COMPLETE! ({len(all_extracted)} file(s))")
+            print(f"  Destination: {target_dir}")
+            for item in all_extracted:
+                print(f"  * {item['filename']} ({item['size']:,} bytes, SHA-256: {item['sha256']})")
+
+            self.app.logger.log("DECODE_GUI", "SUCCESS", {
+                "Source Audio": os.path.basename(audio_path),
+                "Extracted Folder": dest_folder_name,
+                "Files Restored": ", ".join(i["filename"] for i in all_extracted),
+            })
+
+        self.run_in_background(task, activity_label="Demodulating Tape Audio...")
+
+    def run_vu_meter(self, duration_sec: float = 6.0) -> None:
+        """Delegates live cable signal monitoring to `AudioHardware.live_signal_meter`."""
+        def task() -> None:
+            active_in, _ = DeviceManager.get_active_devices()
+            AudioHardware.live_signal_meter(input_device=active_in, duration_sec=duration_sec)
+
+        self.run_in_background(task, activity_label="Monitoring Cable Signal...")
+
+    def run_self_test(self) -> None:
+        """Delegates loopback diagnostic verification to `CassetteApp.action_test`."""
+        self.run_in_background(self.app.action_test, activity_label="Running Self-Test...")
+
+    def convert_image_file(
+        self,
+        image_path: str,
+        profile_key: str,
+        force_convert: bool = True,
+    ) -> None:
+        """
+        Delegates image format inspection and optional simplicity conversion
+        (`.png`/`.bmp`/`.tiff`/`.webp` -> compact `.jpg` with `-50px` scaling if
+        needed) to `ImageAndFormatManager.process_image_workflow`.
+        """
+        if not image_path or not os.path.isfile(image_path):
+            self.log_cb("\n[Warning] Please select a valid image file from 'Convert/'.\n")
+            self.status_cb("No image file selected in 'Convert/'.")
+            return
+
+        def task() -> None:
+            baud = PROFILES.get(profile_key, PROFILES["standard"])["baud"]
+            processed = ImageAndFormatManager.process_image_workflow(
+                image_path=image_path,
+                output_dir=self.app.to_convert_dir,
+                baud=baud,
+                interactive=True,
+                force_convert=force_convert,
+            )
+            if processed and os.path.isfile(processed):
+                enc_now = input(
+                    f"Would you like to encode '{os.path.basename(processed)}' to cassette audio now? [Y/n]: "
+                ).strip().lower()
+                if enc_now != "n":
+                    out_name = f"tape_{os.path.splitext(os.path.basename(processed))[0]}.wav"
+                    out_path = os.path.join(self.app.export_dir, out_name)
+                    modem = TapeModem(profile_name=profile_key)
+                    arc_bytes, summary = TapeArchive.pack([processed], compress=True)
+                    voice_text = build_announcement(summary["files"], summary["uncompressed_bytes"])
+                    wav_bytes = modem.encode_to_wav(arc_bytes, voice_intro=voice_text)
+                    with open(out_path, "wb") as f:
+                        f.write(wav_bytes)
+                    dur_s = max(0.0, (len(wav_bytes) - 44) / (48000 * 2))
+                    print(f"\n[OK] Cassette image audio created: {out_path} ({int(dur_s//60)}m {int(dur_s%60):02d}s)")
+                    self.app.logger.log("IMAGE_CONVERT_GUI", "SUCCESS", {
+                        "Original Image": os.path.basename(image_path),
+                        "Output Image": os.path.basename(processed),
+                        "Audio Output": os.path.basename(out_path),
+                    })
+
+        self.run_in_background(task, activity_label="Processing Image for Tape...")
+
+    def inspect_retro_game(
+        self,
+        file_path: str,
+        profile_key: str = "standard",
+        report_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Inspects a retro/cassette game or chiptune file via `RetroGameManager.recognize_file`
+        and outputs the hardware recognition report.
+        """
+        if not file_path or not os.path.isfile(file_path):
+            self.log_cb("\n[Warning] Please select a retro/cassette file first.\n")
+            self.status_cb("Select a retro/cassette file to inspect.")
+            return
+
+        baud = PROFILES.get(profile_key, PROFILES["standard"])["baud"]
+        info = RetroGameManager.recognize_file(file_path, baud=baud)
+        report_str = RetroGameManager.format_recognition_report(info)
+        self.log_cb("\n" + report_str + "\n")
+        if report_cb:
+            report_cb(report_str)
+        self.status_cb(
+            f"Recognized: {info['filename']} -> {info['platform_name']} ({info['entry_point']})"
+        )
+
+    def emulate_retro_game(
+        self,
+        file_path: str,
+        duration_sec: float = 8.0,
+        report_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Delegates retro hardware verification, 6502/6510 + MOS 6581 SID audio
+        synthesis, and playback to `RetroGameManager.emulate_retro_file`.
+        """
+        if not file_path or not os.path.isfile(file_path):
+            self.log_cb("\n[Warning] Please select a retro/cassette file to emulate.\n")
+            self.status_cb("Select a retro/cassette file to emulate.")
+            return
+
+        def task() -> None:
+            ok, info, logs = RetroGameManager.emulate_retro_file(
+                file_path=file_path,
+                settings=self.settings,
+                play_audio=True,
+                duration_sec=duration_sec,
+                export_dir=self.app.export_dir,
+            )
+            if report_cb:
+                report_cb("\n".join(logs))
+            self.app.logger.log("RETRO_EMULATE_GUI", "SUCCESS" if ok else "BLOCKED", {
+                "File": os.path.basename(file_path),
+                "Detected System": info.get("platform_name", "Unknown"),
+                "Entry Point": info.get("entry_point", "N/A"),
+                "Automated Recognition": "Enabled" if self.settings.get("retro_auto_recognize", True) else "Disabled",
+            })
+
+        self.run_in_background(task, activity_label="Emulating Retro Program...")
+
+    def encode_retro_game(
+        self,
+        file_path: str,
+        profile_key: str = "standard",
+        voice_on: bool = True,
+        report_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Packs a retro/cassette program (`a_mind_is_born.prg`, `A_Mind_Is_Born.sid`, etc.)
+        into a `TapeArchive` and modulates it into a cassette `.wav` in `export/`.
+        """
+        if not file_path or not os.path.isfile(file_path):
+            self.log_cb("\n[Warning] Please select a retro file to encode to cassette.\n")
+            self.status_cb("Select a retro file to encode.")
+            return
+
+        def task() -> None:
+            baud = PROFILES.get(profile_key, PROFILES["standard"])["baud"]
+            info = RetroGameManager.recognize_file(file_path, baud=baud)
+            fname = os.path.basename(file_path)
+            stem = os.path.splitext(fname)[0]
+            out_name = f"tape_retro_{stem}.wav"
+            out_path = os.path.join(self.app.export_dir, out_name)
+
+            modem = TapeModem(profile_name=profile_key)
+            arc_bytes, summary = TapeArchive.pack([file_path], compress=True)
+            voice_text = build_announcement(summary["files"], summary["uncompressed_bytes"]) if voice_on else None
+            wav_bytes = modem.encode_to_wav(arc_bytes, voice_intro=voice_text)
+            with open(out_path, "wb") as f:
+                f.write(wav_bytes)
+            dur_s = max(0.0, (len(wav_bytes) - 44) / (48000 * 2))
+            msg_lines = [
+                RetroGameManager.format_recognition_report(info),
+                "",
+                f"[OK] Retro Program Encoded to Cassette WAV: {out_path}",
+                f"     Audio Duration: {dur_s:.1f}s ({len(wav_bytes):,} bytes) at {baud} Baud",
+            ]
+            full_msg = "\n".join(msg_lines)
+            print("\n" + full_msg)
+            if report_cb:
+                report_cb(full_msg)
+            self.app.logger.log("RETRO_ENCODE_GUI", "SUCCESS", {
+                "Retro File": fname,
+                "Platform": info.get("platform_name", "Unknown"),
+                "Output WAV": out_name,
+                "Audio Duration": f"{dur_s:.1f}s",
+            })
+
+        self.run_in_background(task, activity_label="Encoding Retro Game to Tape...")
+
+    def load_and_emulate_from_tape(
+        self,
+        wav_path: str,
+        profile_key: str = "standard",
+        duration_sec: float = 8.0,
+        report_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Safely inspects a cassette `.wav` recording in the Mystery Cassette Sandbox
+        (auto-boot is strictly disabled) and prompts for manual confirmation before
+        booting the legacy emulator.
+        """
+        if not wav_path or not os.path.isfile(wav_path):
+            self.log_cb("\n[Warning] Please select a cassette WAV file to inspect.\n")
+            self.status_cb("Select a cassette WAV file first.")
+            return
+
+        def task() -> None:
+            inspection = MysteryCassetteSandbox.inspect_wav(wav_path, profile_key=profile_key)
+            self.last_sandbox_inspection = inspection
+            print("\n" + inspection["report"])
+            if report_cb:
+                report_cb(inspection["report"])
+            if not inspection.get("valid"):
+                return
+            ans = input(
+                f"Sandbox inspected '{os.path.basename(wav_path)}' ({inspection['primary_type']}). "
+                "Manually confirm booting in Legacy Emulator? [Y/n]: "
+            ).strip().lower()
+            if ans == "n":
+                print("Manual confirmation declined. Legacy binary remains quarantined in memory.")
+                return
+            ok, out_str, logs = MysteryCassetteSandbox.execute_confirmed_action(
+                inspection=inspection,
+                action_key="boot_legacy_game",
+                app_dirs=self.app.get_app_dirs(),
+                settings=self.settings,
+                play_audio=True,
+            )
+            if report_cb:
+                report_cb(inspection["report"] + "\n\n" + "\n".join(logs))
+
+        self.run_in_background(task, activity_label="Inspecting Cassette Header...")
+
+    # -----------------------------------------------------------------
+    # Core Priority 1: Two-Way Text & Data Block-Parsing Pipeline
+    # -----------------------------------------------------------------
+
+    def encode_text_blocks(
+        self,
+        raw_text: str,
+        file_path: str,
+        doc_name: str,
+        profile_key: str = "standard",
+        block_size: int = 256,
+        voice_on: bool = False,
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Encodes raw text (from GUI text box or a `.txt`/`.md` file) into a
+        modulated FSK audio block sequence saved as a `.wav` in `export/` and
+        `cassette_data/text/`.
+        """
+        text_payload = (raw_text or "").strip()
+        resolved_doc = (doc_name or "").strip() or "offline_note.txt"
+        if not text_payload and file_path and os.path.isfile(file_path):
+            try:
+                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                    text_payload = f.read()
+                resolved_doc = os.path.basename(file_path)
+            except Exception as e:
+                self.log_cb(f"\n[Error] Failed to read text file: {e}\n")
+                return
+
+        if not text_payload:
+            self.log_cb("\n[Warning] Please enter text in the text box or select a .txt/.md file to encode.\n")
+            self.status_cb("Enter raw text or select a .txt/.md file first.")
+            return
+
+        def task() -> None:
+            safe_doc = os.path.basename(resolved_doc)
+            if not safe_doc.lower().endswith((".txt", ".md")):
+                safe_doc += ".txt"
+
+            # Save source text in cassette_data/text/
+            os.makedirs(self.app.cassette_text_dir, exist_ok=True)
+            txt_save_path = os.path.join(self.app.cassette_text_dir, safe_doc)
+            with open(txt_save_path, "w", encoding="utf-8") as f:
+                f.write(text_payload)
+
+            wav_bytes, meta = BlockTextCodec.encode_text_to_wav(
+                text=text_payload,
+                doc_name=safe_doc,
+                profile_name=profile_key,
+                block_size=max(32, min(4096, int(block_size))),
+                voice_on=voice_on,
+            )
+
+            stem = os.path.splitext(safe_doc)[0]
+            wav_name = f"tape_text_{stem}.wav"
+            export_wav = os.path.join(self.app.export_dir, wav_name)
+            archive_wav = os.path.join(self.app.cassette_text_dir, wav_name)
+            with open(export_wav, "wb") as f:
+                f.write(wav_bytes)
+            with open(archive_wav, "wb") as f:
+                f.write(wav_bytes)
+
+            report_lines = [
+                "=== FSK BLOCK-PARSED TEXT ENCODING COMPLETE ===",
+                f"Document Name  : {meta['doc_name']} ({meta['total_bytes']:,} UTF-8 bytes)",
+                f"FSK Block Map  : {meta['block_count']} block(s) @ {meta['block_size']} bytes/block",
+                f"Modem Profile  : {meta['profile']} ({meta['baud']} Baud AFSK)",
+                f"SHA-256 Digest : {meta['sha256']}",
+                f"Audio Duration : {meta['duration_sec']:.1f}s ({len(wav_bytes):,} WAV bytes)",
+                f"Saved Text     : {txt_save_path}",
+                f"Saved Tape WAV : {export_wav}",
+                f"Mirror WAV     : {archive_wav}",
+            ]
+            msg = "\n".join(report_lines)
+            print("\n" + msg)
+            if out_cb:
+                out_cb(msg + "\n\n--- Encoded Source Text ---\n" + text_payload)
+            self.app.logger.log("TEXT_BLOCK_ENCODE_GUI", "SUCCESS", {
+                "Document": meta["doc_name"],
+                "UTF-8 Bytes": meta["total_bytes"],
+                "FSK Blocks": meta["block_count"],
+                "Output WAV": wav_name,
+            })
+
+        self.run_in_background(task, activity_label="Encoding Text to FSK Blocks...")
+
+    def decode_wav_to_text_console(
+        self,
+        wav_path: str,
+        profile_key: str = "standard",
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Demodulates a modulated `.wav` file back into plain text and displays it
+        safely in the GUI console & text output viewer.
+        """
+        if not wav_path or not os.path.isfile(wav_path):
+            self.log_cb("\n[Warning] Please select a modulated .wav file to decode to text.\n")
+            self.status_cb("Select a .wav file to demodulate to plain text.")
+            return
+
+        def task() -> None:
+            with open(wav_path, "rb") as f:
+                wav_bytes = f.read()
+
+            decoded_text, meta = BlockTextCodec.decode_wav_to_text(wav_bytes, profile_name=profile_key)
+            os.makedirs(self.app.cassette_text_dir, exist_ok=True)
+            safe_doc = os.path.basename(meta.get("doc_name") or "decoded_tape_text.txt")
+            if not safe_doc.lower().endswith((".txt", ".md")):
+                safe_doc += ".txt"
+            saved_path = os.path.join(self.app.cassette_text_dir, f"decoded_{safe_doc}")
+            with open(saved_path, "w", encoding="utf-8") as f:
+                f.write(decoded_text)
+
+            header = (
+                f"=== DEMODULATED FSK AUDIO -> PLAIN TEXT ===\n"
+                f"Source WAV      : {os.path.basename(wav_path)}\n"
+                f"Document Name   : {meta['doc_name']}\n"
+                f"Blocks Restored : {meta['blocks_recovered']} block(s) ({meta['total_bytes']:,} bytes)\n"
+                f"SHA-256 Verified: {'YES (100% Bit-Exact)' if meta['verified'] else 'NO'}\n"
+                f"Saved Text Copy : {saved_path}\n"
+                f"-------------------------------------------\n"
+                f"{decoded_text}"
+            )
+            print("\n" + header)
+            if out_cb:
+                out_cb(header)
+            self.app.logger.log("TEXT_BLOCK_DECODE_GUI", "SUCCESS", {
+                "Source WAV": os.path.basename(wav_path),
+                "Document": meta["doc_name"],
+                "Blocks Recovered": meta["blocks_recovered"],
+                "Characters": len(decoded_text),
+            })
+
+        self.run_in_background(task, activity_label="Demodulating FSK Text Blocks...")
+
+    # -----------------------------------------------------------------
+    # Core Priority 2: The "Mystery Cassette" Inspection Sandbox
+    # -----------------------------------------------------------------
+
+    def sandbox_inspect_wav(
+        self,
+        wav_path: str,
+        profile_key: str = "standard",
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Safely demodulates and inspects the header of an unknown `.wav` cassette
+        file in memory without auto-booting or writing files to disk.
+        """
+        if not wav_path or not os.path.isfile(wav_path):
+            self.log_cb("\n[Warning] Please select a cassette .wav file to inspect in the Sandbox.\n")
+            self.status_cb("Select a cassette .wav file to inspect.")
+            return
+
+        def task() -> None:
+            inspection = MysteryCassetteSandbox.inspect_wav(wav_path, profile_key=profile_key)
+            self.last_sandbox_inspection = inspection
+            print("\n" + inspection["report"])
+            if out_cb:
+                out_cb(inspection["report"])
+            self.status_cb(
+                f"Sandbox Inspected: {inspection.get('wav_filename', '')} -> {inspection.get('primary_type', '')} (Awaiting Confirmation)"
+            )
+            self.app.logger.log("SANDBOX_INSPECT_GUI", "HOLD_FOR_CONFIRM", {
+                "Source WAV": os.path.basename(wav_path),
+                "Detected Type": inspection.get("primary_type", "Unknown"),
+                "Entries": inspection.get("total_files", 0),
+                "Integrity": "Verified" if inspection.get("integrity_verified") else "Unverified",
+            })
+
+        self.run_in_background(task, activity_label="Sandbox Header Inspection...")
+
+    def sandbox_confirm_action(
+        self,
+        action_key: str,
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Executes a manually confirmed action (`parse_text`, `play_sid`,
+        `extract_files`, or `boot_legacy_game`) on the currently inspected
+        cassette in the Mystery Sandbox.
+        """
+        if not self.last_sandbox_inspection or not self.last_sandbox_inspection.get("valid"):
+            msg = "[!] Please click '1. Load & Inspect Cassette WAV Header' first before confirming an action."
+            self.log_cb("\n" + msg + "\n")
+            if out_cb:
+                out_cb(msg)
+            self.status_cb("Inspect a cassette WAV header first before confirming an action.")
+            return
+
+        def task() -> None:
+            insp = self.last_sandbox_inspection
+            assert insp is not None
+            ok, result_text, logs = MysteryCassetteSandbox.execute_confirmed_action(
+                inspection=insp,
+                action_key=action_key,
+                app_dirs=self.app.get_app_dirs(),
+                settings=self.settings,
+                play_audio=True,
+            )
+            combined = insp.get("report", "") + "\n\n" + "\n".join(logs)
+            print("\n" + "\n".join(logs))
+            if out_cb:
+                out_cb(combined)
+            self.app.logger.log("SANDBOX_CONFIRM_GUI", "SUCCESS" if ok else "FAILED", {
+                "Source WAV": insp.get("wav_filename", "Unknown"),
+                "Payload Type": insp.get("primary_type", "Unknown"),
+                "Confirmed Action": action_key,
+            })
+
+        self.run_in_background(task, activity_label=f"Executing Confirmed: {action_key}...")
+
+    # -----------------------------------------------------------------
+    # Core Priority 3: Modern Audio to Retro 3-Voice C64 SID Translator
+    # -----------------------------------------------------------------
+
+    def translate_modern_music_to_sid(
+        self,
+        audio_path: str,
+        title: str = "",
+        max_dur_sec: float = 120.0,
+        playback_dur_sec: float = 60.0,
+        play_after: bool = True,
+        stress_mode: Optional[str] = None,
+        keep_midi: Optional[bool] = None,
+        legato_gap_ms: Optional[float] = None,
+        min_blip_ms: Optional[float] = None,
+        omni_mode: Optional[bool] = None,
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        4-stage Audio -> Filtering -> MIDI -> 3-Voice Commodore 64 SID pipeline:
+          1. File Parsing: Decodes `.wav`/`.mp3`/`.flac`/`.ogg`/`.mp4` stream.
+          2. Filtering: Evaluates frequency spread and runs multi-stage High-Pass
+             (27 Hz) + Low-Pass (4250 Hz) filtering covering the full A0-C8 spectrum.
+          3. MIDI Extraction: Extracts discrete polyphonic MIDI notes via Dual-Sweep
+             HDR residual looping and Legato Note Smoothing (`legato_gap_ms`, `min_blip_ms`),
+             saving `.mid` alongside `.sid` when `keep_midi` is enabled. When `omni_mode`
+             is True, bypasses HPSS and pitch-tracks raw mixed vocals + drums directly.
+          4. SID Generation: Compiles 3-voice MOS 6581 SID instructions governed
+             by `stress_mode` (`[Safe]`, `[Stressful]`, `[Damaging]`), writes `.sid`,
+             and synthesizes/plays preview audio.
+        """
+        if not audio_path or not os.path.isfile(audio_path):
+            self.log_cb("\n[Warning] Please select a modern audio or MIDI file to translate to .sid.\n")
+            self.status_cb("Select an audio/MIDI file (.wav/.mp3/.flac/.ogg/.mp4/.mid) to translate.")
+            return
+
+        resolved_stress = HardwareStressMode.normalize(stress_mode or self.settings.get("sid_stress_mode", "safe"))
+        resolved_keep_midi = bool(
+            keep_midi if keep_midi is not None else self.settings.get("keep_extracted_midi", True)
+        )
+        resolved_omni = bool(
+            omni_mode if omni_mode is not None else self.settings.get("omni_mode", False)
+        )
+        resolved_legato_gap = float(
+            legato_gap_ms if legato_gap_ms is not None else self.settings.get("legato_gap_ms", 80)
+        )
+        resolved_min_blip = float(
+            min_blip_ms if min_blip_ms is not None else self.settings.get("min_blip_duration_ms", 30)
+        )
+        self.update_setting("sid_stress_mode", resolved_stress)
+        self.update_setting("keep_extracted_midi", resolved_keep_midi)
+        self.update_setting("omni_mode", resolved_omni)
+        self.update_setting("legato_gap_ms", int(round(resolved_legato_gap)))
+        self.update_setting("min_blip_duration_ms", int(round(resolved_min_blip)))
+        self.update_setting("music_conversion_max_duration", int(max_dur_sec))
+        self.update_setting("sid_playback_duration", int(playback_dur_sec))
+
+        def _stage_progress(frac: float, stage_msg: str) -> None:
+            clean_msg = strip_ansi(stage_msg).replace("\u2014", "--")
+            self.progress_cb(max(0.0, min(1.0, float(frac))), clean_msg)
+            self.status_cb(clean_msg)
+
+        def task() -> None:
+            _stage_progress(0.02, "Stage 1/4: File Parsing -- Initializing conversion pipeline...")
+            os.makedirs(self.app.cassette_music_dir, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(audio_path))[0]
+            clean_title = (title or stem)[:31]
+            out_midi_path = os.path.join(self.app.cassette_music_dir, f"{stem}.mid")
+            out_sid_path = os.path.join(self.app.cassette_music_dir, f"{stem}_3voice_{resolved_stress}.sid")
+
+            ok, info, logs = ModernToRetroMusicTranslator.translate_audio_to_sid(
+                input_audio_path=audio_path,
+                output_sid_path=out_sid_path,
+                title=clean_title,
+                max_duration_sec=max_dur_sec,
+                synthesize_preview_wav=True,
+                preview_duration_sec=min(max_dur_sec, playback_dur_sec),
+                stress_mode=resolved_stress,
+                output_midi_path=out_midi_path,
+                keep_midi=resolved_keep_midi,
+                progress_cb=_stage_progress,
+                legato_gap_ms=resolved_legato_gap,
+                min_blip_ms=resolved_min_blip,
+                omni_mode=resolved_omni,
+            )
+            if ok and play_after and info.get("preview_wav"):
+                player = RetroGameManager._play_wav_nonblocking_or_short(
+                    info["preview_wav"], duration_sec=playback_dur_sec
+                )
+                if player:
+                    logs.append(
+                        f"[+] Internal SID Playback active ({playback_dur_sec:.0f}s) via '{player}' ({info['preview_wav']})."
+                    )
+                else:
+                    logs.append(f"[+] Playable SID audio rendered to '{info['preview_wav']}'.")
+
+            full_report = "\n".join(logs)
+            print("\n" + full_report)
+            if out_cb:
+                out_cb(full_report)
+            self.app.logger.log("MUSIC_TO_SID_GUI", "SUCCESS" if ok else "FAILED", {
+                "Source Audio": os.path.basename(audio_path),
+                "Stereo Mode": "Enabled (Independent L+R)" if info.get("stereo_mode") else "Mono",
+                "Keep Extracted MIDI": "Enabled (Un-Culled)" if resolved_keep_midi else "Disabled",
+                "Omni-Transcription": "Enabled (Voice-to-MIDI)" if resolved_omni else "Disabled (HPSS Drums)",
+                "Extracted MIDI": os.path.basename(out_midi_path) if resolved_keep_midi else "(In-Memory Only)",
+                "Un-Culled MIDI Notes": info.get("midi_note_count", 0),
+                "SID Culled Notes": info.get("sid_culled_note_count", 0),
+                "Recursive Iterations": f"{info.get('recursive_iterations', 1)}/{MIDITranscriber.MAX_RECURSIVE_ITERATIONS} ({info.get('sweep2_stop_reason', 'done')})",
+                "HPSS Drum Hits": info.get("hpss_percussive_onsets", 0),
+                "Legato Gap (ms)": f"{resolved_legato_gap:.0f}ms",
+                "Min Blip (ms)": f"{resolved_min_blip:.0f}ms",
+                "Stress Mode": resolved_stress.upper(),
+                "Output SID": os.path.basename(out_sid_path),
+                "PAL Frames": info.get("pal_frames", 0),
+                "Duration": f"{info.get('duration_sec', 0.0):.1f}s",
+            })
+
+        self.run_in_background(
+            task,
+            activity_label=f"Audio -> Filter -> MIDI -> SID [{resolved_stress.upper()}]...",
+        )
+
+    def extract_audio_to_midi_only(
+        self,
+        audio_path: str,
+        title: str = "",
+        max_dur_sec: float = 120.0,
+        stress_mode: Optional[str] = None,
+        legato_gap_ms: Optional[float] = None,
+        min_blip_ms: Optional[float] = None,
+        omni_mode: Optional[bool] = None,
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Executes Stages 1-3 standalone: parses audio, runs multi-stage bandwidth
+        filtering (27 Hz - 4250 Hz, A0-C8), extracts discrete polyphonic MIDI notes via
+        Dual-Sweep HDR residual looping and legato note smoothing, and saves a Standard
+        MIDI File (`.mid`, SMF Format 1) to `cassette_data/music_conversions/`.
+        """
+        if not audio_path or not os.path.isfile(audio_path):
+            self.log_cb("\n[Warning] Please select an audio file to transcribe to MIDI (.mid).\n")
+            self.status_cb("Select an audio file to extract discrete MIDI notes.")
+            return
+
+        resolved_stress = HardwareStressMode.normalize(stress_mode or self.settings.get("sid_stress_mode", "safe"))
+        resolved_omni = bool(
+            omni_mode if omni_mode is not None else self.settings.get("omni_mode", False)
+        )
+        resolved_legato_gap = float(
+            legato_gap_ms if legato_gap_ms is not None else self.settings.get("legato_gap_ms", 80)
+        )
+        resolved_min_blip = float(
+            min_blip_ms if min_blip_ms is not None else self.settings.get("min_blip_duration_ms", 30)
+        )
+        self.update_setting("omni_mode", resolved_omni)
+        self.update_setting("legato_gap_ms", int(round(resolved_legato_gap)))
+        self.update_setting("min_blip_duration_ms", int(round(resolved_min_blip)))
+        profile = HardwareStressMode.get_profile(resolved_stress)
+
+        def _stage_progress(frac: float, stage_msg: str) -> None:
+            clean_msg = strip_ansi(stage_msg).replace("\u2014", "--")
+            self.progress_cb(max(0.0, min(1.0, float(frac))), clean_msg)
+            self.status_cb(clean_msg)
+
+        def task() -> None:
+            _stage_progress(0.04, "Stage 1/3: File Parsing -- Initializing MIDI extraction...")
+            os.makedirs(self.app.cassette_music_dir, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(audio_path))[0]
+            clean_title = (title or stem)[:31]
+            out_mid = os.path.join(self.app.cassette_music_dir, f"{stem}.mid")
+
+            ok, events, total_frames, stats, _spread, filter_logs, dec_msg = (
+                MIDITranscriber.extract_stereo_audio_to_midi_events(
+                    input_audio_path=audio_path,
+                    max_duration_sec=max_dur_sec,
+                    max_polyphony=max(3, int(profile["max_virtual_voices"])),
+                    progress_cb=_stage_progress,
+                    legato_gap_ms=resolved_legato_gap,
+                    min_blip_ms=resolved_min_blip,
+                    omni_mode=resolved_omni,
+                )
+            )
+            if not ok:
+                msg = f"[!] Audio decode/extraction failed: {dec_msg}"
+                print(msg)
+                if out_cb:
+                    out_cb(msg)
+                return
+
+            mid_bytes = MIDITranscriber.write_midi_file(events, out_mid, title=clean_title)
+            _stage_progress(1.0, f"Complete (100%) -- Extracted {stats['note_count']} un-culled MIDI notes -> {os.path.basename(out_mid)}")
+            stereo_info = (
+                f"Stereo (Independent L={stats.get('left_note_count', 0)}, R={stats.get('right_note_count', 0)})"
+                if stats.get("stereo_mode")
+                else "Mono"
+            )
+            lines = [
+                "=== STAGES 1-3: FILTERED AUDIO -> UN-CULLED POLYPHONIC MIDI EXTRACTION REPORT ===",
+                f"Source Audio     : {os.path.basename(audio_path)}",
+                f"Decode Status    : {dec_msg}",
+                f"Channel Mode     : {stereo_info}",
+                f"Omni Mode        : {'ENABLED (HPSS bypassed, raw mix vocals+drums -> CQT)' if resolved_omni else 'Disabled (HPSS percussive bypass active)'}",
+                *filter_logs,
+                *[f"  {ilog}" for ilog in stats.get("iteration_logs", [])],
+                f"Stress Polyphony : {profile['title']} (up to {profile['max_virtual_voices']} virtual voices; MIDI export un-culled)",
+                (
+                    f"HPSS Drum Bypass : {'Bypassed by Omni-Transcription' if resolved_omni else str(stats.get('hpss_percussive_onsets', 0)) + ' percussive spikes -> static C2 drum notes'}"
+                ),
+                f"Dual Sweep       : Sweep1 Strict={stats.get('strict_sweep_notes', 0)} notes | Sweep2 Wide Net={stats.get('wide_net_notes', 0)} notes ({stats.get('recursive_iterations', 1)}/{MIDITranscriber.MAX_RECURSIVE_ITERATIONS} loops, {stats.get('sweep2_stop_reason', 'done')}, HDR->{stats.get('hdr_min_db_end', -80.0):.0f}dB, ResRatio={stats.get('residual_energy_ratio', 1.0):.3f})",
+                f"Legato Smoothing : Gap<={resolved_legato_gap:.0f}ms merged={stats.get('legato_merged_notes', 0)} | Blips<{resolved_min_blip:.0f}ms removed={stats.get('blip_notes_removed', 0)}",
+                f"Extracted Notes  : {stats['note_count']} un-culled MIDI notes ({stats['duration_sec']:.1f}s)",
+                f"Track Breakdown  : Lead={stats['lead_notes']} | Harmony={stats['harmony_notes']} | "
+                f"Bass={stats['bass_notes']} | Percussion={stats['percussion_notes']}",
+                f"Saved MIDI File  : {out_mid} ({mid_bytes:,} bytes, SMF Format 1)",
+                "-----------------------------------------------------------------------",
+                "Sample Extracted Discrete MIDI Note Events:",
+            ]
+            for ev in events[:12]:
+                n_name = MIDITranscriber.midi_note_to_name(ev.note)
+                lines.append(
+                    f"  * {n_name:3s} (MIDI {ev.note:3d}, {ev.freq_hz:6.1f} Hz) | "
+                    f"Role={ev.role:10s} | Vel={ev.velocity:3d} | "
+                    f"{ev.start_frame * 0.02:5.2f}s -> {ev.end_frame * 0.02:5.2f}s"
+                )
+            rep = "\n".join(lines)
+            print("\n" + rep)
+            if out_cb:
+                out_cb(rep)
+
+        self.run_in_background(task, activity_label="Filtering & Extracting Audio -> MIDI (.mid)...")
+
+    def play_sid_internally(
+        self,
+        sid_path: str,
+        duration_sec: float = 60.0,
+        stress_mode: Optional[str] = None,
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Synthesizes and plays a `.sid` file from `cassette_data/music_conversions/`
+        internally using the built-in 6510 CPU + 3-Voice MOS 6581 SID synthesizer.
+        """
+        if not sid_path or not os.path.isfile(sid_path):
+            self.log_cb("\n[Warning] Please select a .sid file to synthesize and play.\n")
+            self.status_cb("Select a .sid file from cassette_data/music_conversions/.")
+            return
+
+        resolved_stress = HardwareStressMode.normalize(stress_mode or self.settings.get("sid_stress_mode", "safe"))
+        self.update_setting("sid_stress_mode", resolved_stress)
+        self.update_setting("sid_playback_duration", int(duration_sec))
+
+        def task() -> None:
+            os.makedirs(self.app.cassette_music_dir, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(sid_path))[0]
+            preview_wav = os.path.join(self.app.cassette_music_dir, f"{stem}_sid6581_play.wav")
+            ok, telemetry = RetroGameManager.synthesize_c64_sid_audio(
+                file_path=sid_path,
+                output_wav_path=preview_wav,
+                duration_sec=duration_sec,
+                sample_rate=48000,
+                stress_mode=resolved_stress,
+            )
+            if ok:
+                player = RetroGameManager._play_wav_nonblocking_or_short(preview_wav, duration_sec=duration_sec)
+                if player:
+                    telemetry.append(
+                        f"[+] Internal SID Playback streaming ({duration_sec:.0f}s, Stress={resolved_stress.upper()}) "
+                        f"via '{player}' ({preview_wav})."
+                    )
+                else:
+                    telemetry.append(f"[+] Synthesized 48 kHz SID WAV saved to: {preview_wav}")
+            rep = "\n".join(telemetry)
+            print("\n" + rep)
+            if out_cb:
+                out_cb(rep)
+
+        self.run_in_background(task, activity_label=f"Playing C64 SID ({duration_sec:.0f}s)...")
+
+    def stop_audio_playback(self) -> None:
+        """Stops any currently active audio playback process."""
+        stopped = RetroGameManager.stop_playback()
+        msg = "[+] Audio playback stopped." if stopped else "[*] No active audio playback process was running."
+        print(msg)
+        self.log_cb("\n" + msg + "\n")
+        self.status_cb(msg)
+
+    def export_sid_to_prg(
+        self,
+        sid_path: str,
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Exports a compiled `.sid` into a standalone runnable C64 `.prg` (`2026 SYS 2061`)."""
+        if not sid_path or not os.path.isfile(sid_path):
+            self.log_cb("\n[Warning] Please select a .sid file to export as C64 .prg.\n")
+            self.status_cb("Select a .sid file from cassette_data/music_conversions/.")
+            return
+
+        def task() -> None:
+            _ensure_dsp_loaded()
+            ok, info, logs = MIDIToSIDCompiler.compile_sid_to_c64_prg(sid_path)
+            rep = "\n".join(logs)
+            print("\n" + rep)
+            if out_cb:
+                out_cb(rep)
+            self.app.logger.log("SID_TO_C64_PRG_GUI", "SUCCESS" if ok else "FAILED", {
+                "Source SID": os.path.basename(sid_path),
+                "Output PRG": os.path.basename(info.get("output_prg", "")),
+                "PRG Size": f"{info.get('prg_size_bytes', 0):,} bytes" if ok else "N/A",
+            })
+
+        self.run_in_background(task, activity_label="Exporting Standalone C64 .prg...")
+
+    def is_squelch_running(self) -> bool:
+        """Returns True if the background Auto-Decode Squelch (DCD) daemon is active."""
+        return self._dcd_daemon is not None and self._dcd_daemon.get_status().get("state") != "STOPPED"
+
+    def get_live_nbsc_session(self) -> Optional[Any]:
+        """Return the active verified/verifying `NBSCLiveSession` on the DCD daemon, if any."""
+        daemon = self._dcd_daemon
+        return daemon.get_live_nbsc_session() if daemon is not None else None
+
+    def start_squelch_daemon(
+        self,
+        profile_key: str = "standard",
+        dcd_status_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        dcd_result_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        capture_mode: str = "live",
+        enable_loopback: bool = False,
+        monitor_only: bool = False,
+        enable_audio_cue: bool = True,
+        auto_play_retro: bool = False,
+        live_video_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        live_buffer_mode: str = "auto",
+        on_started_cb: Optional[Callable[[bool], None]] = None,
+    ) -> bool:
+        """
+        Arm the 5-second rolling FFT Auto-Decode Squelch (or Live Scope Monitor) daemon.
+        When `on_started_cb` is provided, device probing and subprocess launch run
+        in a detached background thread so GUI clicks never block.
+        """
+        def _do_start() -> bool:
+            with self._dcd_op_lock:
+                self.stop_squelch_daemon(flush_locked=False, blocking=False)
+                try:
+                    active_in, active_out = DeviceManager.get_active_devices()
+                    mon_en_cfg, mon_dev_cfg = DeviceManager.get_monitor_config()
+                    eff_loopback = bool(enable_loopback) or bool(mon_en_cfg)
+
+                    def _on_status(snap: Dict[str, Any]) -> None:
+                        if dcd_status_cb is not None:
+                            dcd_status_cb(snap)
+                        st = snap.get("state", "")
+                        if st == "CARRIER_LOCKED":
+                            warn = snap.get("signal_warning") or f"CARRIER LOCKED ({snap.get('peak_hz', 0):.0f} Hz)"
+                            self.status_cb(warn)
+
+                    def _on_decode(res: Dict[str, Any]) -> None:
+                        summary = res.get("summary", "Auto-decode completed.")
+                        self.log_cb(f"\n[DCD AUTO-DECODE] {summary}\n")
+                        if res.get("decoded_text"):
+                            self.log_cb(f"{res['decoded_text']}\n")
+                        self.app.logger.log("DCD_AUTO_DECODE", "SUCCESS" if res.get("ok") else "CAPTURED", {
+                            "Pilot Hz": f"{res.get('pilot_hz', 0):.1f}",
+                            "Mode": res.get("mode", "none"),
+                            "Snipped": f"{res.get('snipped_duration_sec', res.get('duration_sec', 0)):.2f}s",
+                            "WAV": os.path.basename(res.get("wav_path", "")),
+                        })
+                        if dcd_result_cb is not None:
+                            dcd_result_cb(res)
+                        self.refresh_cb()
+                        self.status_cb(summary)
+
+                    daemon = AutoDecodeSquelchDaemon(
+                        output_dir=self.app.received_dir,
+                        converted_dir=self.app.converted_dir,
+                        input_device=active_in,
+                        profile_name=profile_key,
+                        buffer_seconds=5.0,
+                        status_callback=_on_status,
+                        decode_callback=_on_decode,
+                        capture_mode=capture_mode,
+                        enable_loopback=eff_loopback,
+                        monitor_only=monitor_only,
+                        enable_audio_cue=enable_audio_cue,
+                        auto_play_retro=auto_play_retro,
+                        live_video_callback=live_video_callback,
+                        live_buffer_mode=live_buffer_mode,
+                        monitor_output_device=mon_dev_cfg,
+                        deck_output_device=active_out,
+                    )
+                    init_vol = max(0.0, min(1.0, float(self.settings.get("live_nbsc_volume", 80)) / 100.0))
+                    init_muted = bool(self.settings.get("live_nbsc_muted", False))
+                    daemon.set_live_audio_controls(init_vol, init_muted)
+                    daemon.start()
+                    self._dcd_daemon = daemon
+                    if monitor_only:
+                        self.log_cb(
+                            f"\n[LIVE SCOPE] 5.0s FFT Visualizer active on '{active_in.get('desc', 'Default')}' (monitor only).\n"
+                        )
+                        self.status_cb("Live Audio Scope active (monitor only - no capture/decode).")
+                    else:
+                        self.log_cb(
+                            f"\n[DCD ARMED] 5.0s rolling FFT pilot monitor listening on '{active_in.get('desc', 'Default')}'...\n"
+                        )
+                        self.status_cb("Auto-Decode Squelch (DCD) armed: listening for tape pilot tone...")
+                    ok = True
+                except Exception as exc:
+                    self._dcd_daemon = None
+                    self.log_cb(f"\n[!] Failed to start Auto-Decode Squelch Daemon: {exc}\n")
+                    self.status_cb(f"DCD Error: {exc}")
+                    ok = False
+            if on_started_cb is not None:
+                try:
+                    on_started_cb(ok)
+                except Exception:
+                    pass
+            return ok
+
+        if on_started_cb is not None:
+            threading.Thread(target=_do_start, daemon=True, name="DCDStartWorker").start()
+            return True
+        return _do_start()
+
+    def set_live_audio_controls(self, volume: float, muted: bool) -> None:
+        with self._dcd_op_lock:
+            daemon = self._dcd_daemon
+        if daemon is not None and hasattr(daemon, "set_live_audio_controls"):
+            try:
+                daemon.set_live_audio_controls(volume, muted)
+            except Exception:
+                pass
+
+    def finish_squelch_capture_now(self) -> bool:
+        """Manually finish and decode the currently locked DCD capture without waiting or aborting."""
+        daemon = self._dcd_daemon
+        if daemon is None:
+            self.status_cb("DCD is not running.")
+            return False
+        ok = daemon.finish_captured_now()
+        if ok:
+            self.log_cb("\n[DCD] Manual End-of-Tape Finish triggered -- snipping and decoding now...\n")
+            self.status_cb("Manual End-of-Tape Finish triggered -- decoding capture...")
+        else:
+            self.status_cb("No active locked tape capture to finish yet.")
+        return ok
+
+    def force_abort_squelch(self) -> None:
+        """Emergency fail-safe abort: immediately kills stream subprocesses & resets without decoding."""
+        daemon = self._dcd_daemon
+        self._dcd_daemon = None
+        if daemon is not None:
+            try:
+                daemon.force_abort()
+            except Exception:
+                pass
+        self.log_cb("\n[DCD ABORTED] Stream killed and buffers reset safely (no decode).\n")
+        self.status_cb("DCD Force Aborted -- stream reset safely.")
+
+    def stop_squelch_daemon(self, flush_locked: bool = True, blocking: bool = True) -> None:
+        """Stop the background Auto-Decode Squelch (DCD) daemon cleanly (non-blocking when blocking=False)."""
+        daemon = self._dcd_daemon
+        self._dcd_daemon = None
+        if daemon is not None:
+            try:
+                daemon.stop(flush_locked=flush_locked, wait_workers=blocking)
+            except Exception:
+                pass
+            self.status_cb("Auto-Decode Squelch (DCD) disarmed.")
+
+
+# =====================================================================
+# FRONTEND 1: STANDARD LIBRARY TKINTER (Dark-Grey Sidebar + Diagnostics)
+# =====================================================================
+
+def _run_tkinter_gui(
+    app: Any,
+    dry_run: bool = False,
+    preflight_issue: Optional[str] = None,
+) -> None:
+    """
+    Launches the dark-grey standard-library `tkinter` interface with:
+      - PNG icon loading (`tk.PhotoImage` + `root.iconphoto`) from `assets/`
+        including `cassette_icon.png` as the active processing indicator.
+      - Conditional Diagnostics & Recovery panel (`Run As-Is`, `Resolve Missing
+        Requirements`, `Quit`) and Developer Mode simulation toggles.
+    """
+    _ensure_dsp_loaded()
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    BG_DARK = "#0d0d0d"
+    BG_SIDEBAR = "#101013"
+    BG_CARD = "#141418"
+    BG_INPUT = "#0b0b0d"
+    FG_MAIN = "#f5f5f7"
+    FG_MUTED = "#9ca3af"
+    ACCENT = "#991b1b"
+    ACCENT_HOVER = "#b91c1c"
+    ACCENT_GLOW = "#f87171"
+
+    root = tk.Tk()
+    root.title("Reely — Analog Tape Data, NBSC+ Video & SID Suite")
+    root.geometry("1040x660")
+    root.configure(bg=BG_DARK)
+
+    root._icon_cache = {}
+
+    def load_tk_icon(icon_key: str, target_px: int = 18) -> Optional[Any]:
+        cfg_now = SettingsManager.load()
+        if cfg_now.get("dev_mode", False) and cfg_now.get("sim_missing_assets", False):
+            return None
+        cache_key = (icon_key, target_px)
+        if cache_key in root._icon_cache:
+            return root._icon_cache[cache_key]
+        png_path = get_asset_icon_path(icon_key, root_dir=app.root_dir, prefer_svg=False)
+        if not png_path or not png_path.lower().endswith(".png"):
+            return None
+        try:
+            raw_img = tk.PhotoImage(file=png_path)
+            root._icon_cache[(icon_key, "raw")] = raw_img
+            w = max(1, raw_img.width())
+            factor = max(1, round(w / target_px))
+            scaled = raw_img.subsample(factor, factor) if factor > 1 else raw_img
+            root._icon_cache[cache_key] = scaled
+            return scaled
+        except Exception:
+            return None
+
+    icon_path = find_icon_png(app.root_dir)
+    if icon_path:
+        try:
+            title_icon = tk.PhotoImage(file=icon_path)
+            root._icon_img = title_icon
+            root.iconphoto(True, title_icon)
+        except Exception:
+            root._icon_img = None
+    else:
+        root._icon_img = None
+
+    root.option_add("*selectBackground", "#b91c1c")
+    root.option_add("*selectForeground", "#ffffff")
+    root.option_add("*HighlightColor", "#ea580c")
+    root.option_add("*HighlightBackground", "#7f1d1d")
+    root.option_add("*activeBackground", "#b91c1c")
+    root.option_add("*activeForeground", "#ffffff")
+    root.option_add("*TCombobox*Listbox.selectBackground", "#b91c1c")
+    root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure(".", background=BG_DARK, foreground=FG_MAIN, fieldbackground=BG_CARD, font=("Sans", 10))
+    style.configure("TFrame", background=BG_DARK)
+    style.configure("Card.TFrame", background=BG_CARD)
+    style.configure("SubCard.TFrame", background="#101014")
+    style.configure("Sidebar.TFrame", background=BG_SIDEBAR)
+    style.configure("CatHdr.TFrame", background="#121216")
+    style.configure("TLabel", background=BG_DARK, foreground=FG_MAIN, font=("Sans", 10))
+    style.configure("Card.TLabel", background=BG_CARD, foreground=FG_MAIN, font=("Sans", 10))
+    style.configure("SubCard.TLabel", background="#101014", foreground="#fca5a5", font=("Sans", 9, "bold"))
+    style.configure("CatTitle.TLabel", background="#121216", foreground="#ffffff", font=("Sans", 13, "bold"))
+    style.configure("CatSub.TLabel", background="#121216", foreground=FG_MUTED, font=("Sans", 9))
+    style.configure("Header.TLabel", background=BG_CARD, foreground="#ffffff", font=("Sans", 12, "bold"))
+    style.configure("Muted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=("Sans", 9))
+    style.configure("TButton", background="#991b1b", foreground="#ffffff", padding=(10, 5), font=("Sans", 9, "bold"))
+    style.map("TButton", background=[("active", "#b91c1c"), ("pressed", "#ea580c")])
+    style.configure("Secondary.TButton", background="#1c1c22", foreground="#e4e4e7", padding=(10, 5), font=("Sans", 9, "bold"))
+    style.map("Secondary.TButton", background=[("active", "#2b161b"), ("pressed", "#991b1b")])
+    style.configure(
+        "TCheckbutton",
+        background=BG_CARD,
+        foreground=FG_MAIN,
+        indicatorcolor="#18181d",
+        focuscolor="#ea580c",
+    )
+    style.map(
+        "TCheckbutton",
+        indicatorcolor=[("selected", "#b91c1c"), ("active", "#ea580c")],
+        background=[("active", "#1d1215")],
+        foreground=[("selected", "#ffffff")],
+    )
+    style.configure(
+        "Sub.TCheckbutton",
+        background="#101014",
+        foreground=FG_MAIN,
+        indicatorcolor="#18181d",
+        focuscolor="#ea580c",
+    )
+    style.map(
+        "Sub.TCheckbutton",
+        indicatorcolor=[("selected", "#b91c1c"), ("active", "#ea580c")],
+        background=[("active", "#1d1215")],
+        foreground=[("selected", "#ffffff")],
+    )
+    style.configure(
+        "TRadiobutton",
+        background=BG_CARD,
+        foreground=FG_MAIN,
+        indicatorcolor="#18181d",
+        focuscolor="#ea580c",
+    )
+    style.map(
+        "TRadiobutton",
+        indicatorcolor=[("selected", "#b91c1c"), ("active", "#ea580c")],
+        background=[("active", "#1d1215")],
+    )
+    style.configure("TScale", background=BG_CARD, troughcolor="#121216", sliderthickness=14)
+    style.map("TScale", background=[("active", "#ea580c")])
+    style.configure("TSpinbox", fieldbackground=BG_INPUT, background="#1c1c22", foreground=FG_MAIN, arrowcolor="#f87171")
+    style.configure("TEntry", fieldbackground=BG_INPUT, foreground=FG_MAIN, insertcolor="#ea580c")
+    style.configure("TCombobox", fieldbackground=BG_INPUT, background="#1c1c22", foreground=FG_MAIN, selectbackground="#b91c1c")
+    style.configure("TSeparator", background="#38181e")
+    style.configure("Horizontal.TProgressbar", troughcolor="#18181c", background="#b91c1c", bordercolor="#2a161a")
+
+    _tk_alive = {"ok": True}
+    ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
+
+    def poll_ui_queue() -> None:
+        if not _tk_alive["ok"]:
+            return
+        processed = 0
+        try:
+            while processed < 64 and not ui_queue.empty():
+                if not _tk_alive["ok"]:
+                    return
+                try:
+                    fn = ui_queue.get_nowait()
+                    if _tk_alive["ok"] and root.winfo_exists():
+                        fn()
+                except queue.Empty:
+                    break
+                except Exception:
+                    pass
+                processed += 1
+        finally:
+            try:
+                if _tk_alive["ok"] and root.winfo_exists():
+                    root.after(40, poll_ui_queue)
+            except Exception:
+                pass
+
+    main_row = ttk.Frame(root)
+    main_row.pack(fill="both", expand=True)
+
+    sidebar = ttk.Frame(main_row, style="Sidebar.TFrame", width=235)
+    sidebar.pack(side="left", fill="y")
+    sidebar.pack_propagate(False)
+
+    # Procedural Red Aurora Background Container (bleeds leftward from right boundary)
+    center_outer = tk.Frame(main_row, bg=BG_DARK)
+    center_outer.pack(side="left", fill="both", expand=True)
+
+    aurora_canvas = tk.Canvas(center_outer, bg=BG_DARK, highlightthickness=0, bd=0)
+    aurora_canvas.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+
+    def _render_tk_aurora(event: Optional[Any] = None) -> None:
+        w = max(1, int(event.width) if event is not None else aurora_canvas.winfo_width())
+        h = max(1, int(event.height) if event is not None else aurora_canvas.winfo_height())
+        aurora_canvas.delete("aurora_strip")
+        if w < 16 or h < 16:
+            return
+        start_x = int(w * 0.50)
+        step = max(4, (w - start_x) // 48)
+        for x in range(start_x, w, step):
+            norm_x = min(1.0, (x + step * 0.5) / float(w))
+            col = compute_aurora_strip_hex(norm_x)
+            aurora_canvas.create_rectangle(x, 0, min(w, x + step + 1), h, fill=col, outline="", tags="aurora_strip")
+        aurora_canvas.lower("aurora_strip")
+
+    center_outer.bind("<Configure>", _render_tk_aurora)
+
+    center_area = tk.Frame(center_outer, bg=BG_DARK)
+    center_area.pack(fill="both", expand=True, padx=14, pady=12)
+
+    pipeline_drawer = ttk.Frame(main_row, style="Card.TFrame", width=330, padding=8)
+    pipeline_visible = {"shown": False}
+
+    def set_pipeline_visibility(show: bool) -> None:
+        if show and not pipeline_visible["shown"]:
+            pipeline_drawer.pack(side="right", fill="y")
+            pipeline_visible["shown"] = True
+        elif not show and pipeline_visible["shown"]:
+            pipeline_drawer.pack_forget()
+            pipeline_visible["shown"] = False
+
+    ttk.Label(pipeline_drawer, text="SIDE TERMINAL PIPELINE", style="Card.TLabel", font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
+    log_text = tk.Text(
+        pipeline_drawer, width=38, wrap="word", bg=BG_INPUT, fg="#e4e4e7",
+        insertbackground=FG_MAIN, relief="flat", font=("Monospace", 9)
+    )
+    log_text.pack(fill="both", expand=True)
+
+    # Bottom Status Bar with Cassette Activity Indicator & Persistent DCD Snackbar above it
+    status_frame = tk.Frame(root, bg="#0b0b0d")
+    status_frame.pack(side="bottom", fill="x")
+
+    tk_dcd_snackbar = tk.Frame(
+        root,
+        bg="#1d0b10",
+        highlightbackground="#b91c1c",
+        highlightthickness=1,
+        cursor="hand2",
+    )
+    tk_dcd_snack_badge = tk.Label(
+        tk_dcd_snackbar,
+        text=" DCD ARMED ",
+        bg="#b91c1c",
+        fg="#ffffff",
+        font=("Sans", 8, "bold"),
+        padx=6,
+        pady=3,
+        cursor="hand2",
+    )
+    tk_dcd_snack_badge.pack(side="left", padx=(8, 8), pady=4)
+    tk_dcd_snackbar_var = tk.StringVar(value="DCD Armed: Listening for pilot tone...")
+    tk_dcd_snack_lbl = tk.Label(
+        tk_dcd_snackbar,
+        textvariable=tk_dcd_snackbar_var,
+        bg="#1d0b10",
+        fg="#fecaca",
+        font=("Sans", 9, "bold"),
+        anchor="w",
+        cursor="hand2",
+    )
+    tk_dcd_snack_lbl.pack(side="left", fill="x", expand=True, pady=4)
+    tk_dcd_snack_hint = tk.Label(
+        tk_dcd_snackbar,
+        text="Open Tape Transport > Record ->",
+        bg="#1d0b10",
+        fg="#ea580c",
+        font=("Sans", 8, "bold"),
+        padx=10,
+        pady=4,
+        cursor="hand2",
+    )
+    tk_dcd_snack_hint.pack(side="right")
+
+    cassette_ico = load_tk_icon("cassette", target_px=18)
+    activity_lbl = tk.Label(
+        status_frame, text="", image=cassette_ico if cassette_ico else "",
+        compound="left", bg="#240d11", fg="#fca5a5", padx=8, pady=4, font=("Sans", 9, "bold")
+    )
+    activity_lbl._icon_ref = cassette_ico
+    tk_dcd_badge = tk.Label(
+        status_frame, text="DCD: OFF", bg="#141418", fg=FG_MUTED, padx=8, pady=4, font=("Sans", 8, "bold")
+    )
+    tk_dcd_badge.pack(side="right", padx=(0, 4))
+    status_var = tk.StringVar(value="Ready.")
+    status_bar = tk.Label(status_frame, textvariable=status_var, bg="#0b0b0d", fg=FG_MUTED, anchor="w", padx=10, pady=4, font=("Sans", 9))
+    status_bar.pack(side="left", fill="x", expand=True)
+
+    def _make_tk_ribbon(parent: Any, pad_top: int = 6) -> Any:
+        tk.Frame(parent, bg="#2c161b", height=1).pack(fill="x", pady=(pad_top, 4))
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 2))
+        return row
+
+    def set_busy_indicator(is_busy: bool, label_text: str) -> None:
+        def _do() -> None:
+            if is_busy:
+                activity_lbl.configure(text=f"  [ACTIVE: {label_text}]")
+                activity_lbl.pack(side="right", padx=8)
+            else:
+                activity_lbl.pack_forget()
+        ui_queue.put(_do)
+
+    prompt_card = ttk.Frame(center_area, style="Card.TFrame", padding=10)
+    prompt_lbl = ttk.Label(prompt_card, text="", style="Card.TLabel", wraplength=540, font=("Sans", 10, "bold"))
+    prompt_lbl.pack(anchor="w", pady=(0, 6))
+    prompt_controls = ttk.Frame(prompt_card, style="Card.TFrame")
+    prompt_controls.pack(fill="x")
+
+    prompt_reply_q: "queue.Queue[str]" = queue.Queue()
+
+    def ask_prompt(question: str, default: str) -> str:
+        def _show() -> None:
+            for child in prompt_controls.winfo_children():
+                child.destroy()
+            prompt_lbl.configure(text=question)
+            mode, btn_specs = classify_prompt(question)
+            if mode == "buttons":
+                for b_text, b_val in btn_specs:
+                    ttk.Button(
+                        prompt_controls, text=b_text, command=lambda v=b_val: prompt_reply_q.put(v)
+                    ).pack(side="left", padx=4)
+            else:
+                ent = ttk.Entry(prompt_controls, width=34)
+                ent.insert(0, default)
+                ent.pack(side="left", padx=4)
+                ttk.Button(
+                    prompt_controls, text="Submit", command=lambda: prompt_reply_q.put(ent.get().strip() or default)
+                ).pack(side="left", padx=4)
+            prompt_card.pack(fill="x", pady=(0, 8), before=pages_container)
+
+        ui_queue.put(_show)
+        ans = prompt_reply_q.get()
+        ui_queue.put(lambda: prompt_card.pack_forget())
+        return ans
+
+    def append_log(msg: str) -> None:
+        def _do() -> None:
+            log_text.insert("end", msg)
+            log_text.see("end")
+        ui_queue.put(_do)
+
+    def set_status(msg: str) -> None:
+        ui_queue.put(lambda: status_var.set(msg))
+
+    # Top Spotify/Apple-Music Category Context Header + Global Calibration Badge + Quick Sub-Tool Pills
+    cat_header_card = tk.Frame(center_area, bg="#121216", highlightbackground="#261417", highlightthickness=1, padx=12, pady=8)
+    cat_header_card.pack(fill="x", pady=(0, 8))
+    cat_hdr_title_var = tk.StringVar(value="Data & Archival")
+    cat_hdr_sub_var = tk.StringVar(value="")
+    cat_top_row = tk.Frame(cat_header_card, bg="#121216")
+    cat_top_row.pack(fill="x")
+    tk.Label(cat_top_row, textvariable=cat_hdr_title_var, bg="#121216", fg="#ffffff", font=("Sans", 13, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+    tk_live_holder: Dict[str, Any] = {"ui": None}
+    _tk_vol_cfg = SettingsManager.load()
+    _tk_init_vol = max(0, min(100, int(_tk_vol_cfg.get("live_nbsc_volume", 80))))
+    _tk_init_muted = bool(_tk_vol_cfg.get("live_nbsc_muted", False))
+    _tk_vol_state: Dict[str, Any] = {"vol": _tk_init_vol, "muted": _tk_init_muted, "ready": False}
+
+    tk_vol_frame = tk.Frame(cat_top_row, bg="#191114", highlightbackground="#3f1d24", highlightthickness=1, padx=6, pady=1)
+    tk_vol_frame.pack(side="right", padx=(8, 4))
+    tk_vol_pct_var = tk.StringVar(value=("MUTE" if _tk_init_muted else f"{_tk_init_vol}%"))
+
+    def _sync_tk_vol_ui() -> None:
+        m = bool(_tk_vol_state["muted"])
+        v = int(_tk_vol_state["vol"])
+        tk_vol_pct_var.set("MUTE" if m else f"{v}%")
+        tk_vol_mute_btn.configure(
+            text="MUTE" if m else "VOL",
+            bg="#7f1d1d" if m else "#261417",
+            fg="#fca5a5" if m else "#e4e4e7",
+        )
+
+    def _on_tk_mute_click() -> None:
+        _tk_vol_state["muted"] = not _tk_vol_state["muted"]
+        _sync_tk_vol_ui()
+        if tk_live_holder["ui"] is not None:
+            tk_live_holder["ui"]["set_muted"](_tk_vol_state["muted"])
+        else:
+            bridge.update_setting("live_nbsc_muted", _tk_vol_state["muted"])
+            bridge.set_live_audio_controls(_tk_vol_state["vol"] / 100.0, _tk_vol_state["muted"])
+
+    def _on_tk_vol_change(raw_val: str) -> None:
+        if not _tk_vol_state.get("ready"):
+            return
+        try:
+            pct = max(0, min(100, int(round(float(raw_val)))))
+        except Exception:
+            return
+        _tk_vol_state["vol"] = pct
+        _sync_tk_vol_ui()
+        if tk_live_holder["ui"] is not None:
+            tk_live_holder["ui"]["set_volume_pct"](pct)
+        else:
+            bridge.update_setting("live_nbsc_volume", pct)
+            bridge.set_live_audio_controls(pct / 100.0, _tk_vol_state["muted"])
+
+    tk_vol_mute_btn = tk.Button(
+        tk_vol_frame,
+        text="MUTE" if _tk_init_muted else "VOL",
+        bg="#7f1d1d" if _tk_init_muted else "#261417",
+        fg="#fca5a5" if _tk_init_muted else "#e4e4e7",
+        activebackground="#991b1b",
+        activeforeground="#ffffff",
+        relief="flat",
+        padx=6,
+        pady=0,
+        font=("Sans", 8, "bold"),
+        command=_on_tk_mute_click,
+    )
+    tk_vol_mute_btn.pack(side="left", padx=(0, 4))
+    tk_vol_scale = tk.Scale(
+        tk_vol_frame,
+        from_=0,
+        to=100,
+        orient="horizontal",
+        showvalue=False,
+        length=90,
+        sliderlength=12,
+        width=9,
+        troughcolor="#271419",
+        bg="#191114",
+        fg="#f4f4f5",
+        activebackground="#dc2626",
+        highlightthickness=0,
+        bd=0,
+        command=_on_tk_vol_change,
+    )
+    tk_vol_scale.set(_tk_init_vol)
+    tk_vol_scale.pack(side="left")
+    _tk_vol_state["ready"] = True
+    tk.Label(
+        tk_vol_frame,
+        textvariable=tk_vol_pct_var,
+        bg="#191114",
+        fg="#e4e4e7",
+        font=("Sans", 8, "bold"),
+        width=5,
+        anchor="e",
+    ).pack(side="left", padx=(3, 0))
+
+    tk_cal_badge_btn = tk.Button(
+        cat_top_row,
+        text="CAL: STALE - Recalibrate Recommended",
+        bg="#450a0a",
+        fg="#fca5a5",
+        activebackground="#7f1d1d",
+        activeforeground="#ffffff",
+        relief="flat",
+        padx=10,
+        pady=2,
+        font=("Sans", 8, "bold"),
+        command=lambda: show_page("calibration"),
+    )
+    tk_cal_badge_btn.pack(side="right", padx=(6, 0))
+    tk.Label(cat_header_card, textvariable=cat_hdr_sub_var, bg="#121216", fg=FG_MUTED, font=("Sans", 9), anchor="w", pady=2).pack(fill="x")
+    cat_pills_row = tk.Frame(cat_header_card, bg="#121216")
+    cat_pills_row.pack(fill="x", pady=(4, 0))
+
+    pages_container = ttk.Frame(center_area)
+    pages_container.pack(fill="both", expand=True)
+
+    pages: Dict[str, ttk.Frame] = {}
+    for key in (
+        "text_storage",
+        "sandbox",
+        "music_trans",
+        "convert",
+        "crush",
+        "video_encode",
+        "nbsc_live",
+        "export_file",
+        "play",
+        "record",
+        "decode",
+        "hardware",
+        "calibration",
+        "info",
+        "diagnostics",
+        "games",
+        "recovery",
+        "settings",
+    ):
+        pages[key] = ttk.Frame(pages_container, style="Card.TFrame", padding=14)
+
+    tk_cat_buttons: Dict[str, Any] = {}
+    tk_cat_containers: Dict[str, Any] = {}
+    tk_cat_expanded: Dict[str, bool] = {}
+    tk_cat_last_page: Dict[str, str] = {}
+    tk_nav_buttons: Dict[str, Any] = {}
+    active_tk_page = {"name": "text_storage", "cat": "cat_data"}
+
+    def _rebuild_tk_cat_pills(cat_key: str, active_page: str) -> None:
+        for ch in cat_pills_row.winfo_children():
+            ch.destroy()
+        cat_spec = next((c for c in SIDEBAR_CATEGORIES if c["key"] == cat_key), None)
+        if not cat_spec:
+            return
+        cat_hdr_title_var.set(cat_spec["label"])
+        cat_hdr_sub_var.set(cat_spec["subtitle"])
+        pills: List[Tuple[str, str]] = [(lbl, k) for lbl, k, _desc in cat_spec["items"]]
+        pills.extend(list(cat_spec.get("extra_pills", ())))
+        for p_lbl, p_key in pills:
+            is_cur = p_key == active_page
+            p_btn = tk.Button(
+                cat_pills_row,
+                text=p_lbl,
+                bg="#991b1b" if is_cur else "#1a1a20",
+                fg="#ffffff" if is_cur else FG_MUTED,
+                activebackground=ACCENT_HOVER,
+                activeforeground="#ffffff",
+                relief="flat",
+                padx=10,
+                pady=3,
+                font=("Sans", 8, "bold" if is_cur else "normal"),
+                command=lambda k=p_key: show_page(k),
+            )
+            p_btn.pack(side="left", padx=(0, 6))
+
+    def _sync_tk_sidebar_expansion(active_cat: str) -> None:
+        for c_spec in SIDEBAR_CATEGORIES:
+            ck = c_spec["key"]
+            is_open = bool(tk_cat_expanded.get(ck, False))
+            frame_w = tk_cat_containers.get(ck)
+            btn_w = tk_cat_buttons.get(ck)
+            caret = "v" if is_open else ">"
+            if btn_w is not None:
+                btn_w.configure(
+                    text=f" {caret}  {c_spec['label']}",
+                    bg="#1d1114" if ck == active_cat else "#131317",
+                    fg="#ffffff" if ck == active_cat else "#d4d4d8",
+                )
+            if frame_w is not None:
+                if is_open:
+                    frame_w.pack(fill="x", padx=(16, 6), pady=(1, 4), after=btn_w)
+                else:
+                    frame_w.pack_forget()
+
+    def show_page(name: str) -> None:
+        active_tk_page["name"] = name
+        cat_key = PAGE_TO_CATEGORY.get(name, "cat_data")
+        active_tk_page["cat"] = cat_key
+        tk_cat_last_page[cat_key] = name
+        for ck in list(tk_cat_expanded.keys()):
+            tk_cat_expanded[ck] = (ck == cat_key)
+        _sync_tk_sidebar_expansion(cat_key)
+        _rebuild_tk_cat_pills(cat_key, name)
+        for f in pages.values():
+            f.pack_forget()
+        if name in pages:
+            pages[name].pack(fill="both", expand=True)
+        for k, btn_w in tk_nav_buttons.items():
+            if k == name:
+                btn_w.configure(bg="#7f1d1d", fg="#ffffff")
+            elif k == "recovery":
+                # Keep preflight state colors managed by evaluate_diagnostics
+                pass
+            else:
+                btn_w.configure(bg="#18181d" if k == "settings" else "#141418", fg="#f5f5f7" if k == "settings" else FG_MAIN)
+
+    def on_tk_category_click(cat_key: str) -> None:
+        # Toggle expand or switch workspace to active tool in clicked category
+        currently_open = bool(tk_cat_expanded.get(cat_key, False))
+        if currently_open and active_tk_page.get("cat") == cat_key:
+            tk_cat_expanded[cat_key] = False
+            _sync_tk_sidebar_expansion(cat_key)
+            return
+        cat_spec = next((c for c in SIDEBAR_CATEGORIES if c["key"] == cat_key), None)
+        default_page = cat_spec["items"][0][1] if cat_spec and cat_spec["items"] else "text_storage"
+        target_page = tk_cat_last_page.get(cat_key, default_page)
+        show_page(target_page)
+
+    def make_tk_section_header(parent: Any, title_text: str, section_key: str) -> None:
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 6))
+        ico = load_tk_icon(SECTION_ICON_KEY.get(section_key, "system"), target_px=22)
+        if ico is not None:
+            lbl = ttk.Label(row, text="  " + title_text, image=ico, compound="left", style="Header.TLabel")
+            lbl._icon_ref = ico
+        else:
+            lbl = ttk.Label(row, text=title_text, style="Header.TLabel")
+        lbl.pack(anchor="w")
+
+    # Sidebar Brand Header
+    hdr_box = tk.Frame(sidebar, bg=BG_SIDEBAR)
+    hdr_box.pack(fill="x", padx=10, pady=(12, 4))
+    brand_ico = load_tk_icon("reely_logo", target_px=28) or load_tk_icon("system", target_px=22)
+    if brand_ico is not None:
+        logo_lbl = tk.Label(hdr_box, image=brand_ico, bg=BG_SIDEBAR)
+        logo_lbl._icon_ref = brand_ico
+        logo_lbl.pack(side="left", padx=(0, 6))
+    tk.Label(hdr_box, text="REELY", bg=BG_SIDEBAR, fg="#ffffff", font=("Sans", 11, "bold")).pack(side="left")
+    tk.Label(sidebar, text="ANALOG TAPE SUITE", bg=BG_SIDEBAR, fg="#991b1b", anchor="w", padx=10, font=("Sans", 8, "bold")).pack(fill="x", pady=(2, 6))
+
+    btn_nav_recovery: Any = None
+    for cat_spec in SIDEBAR_CATEGORIES:
+        ck = cat_spec["key"]
+        cat_ico = load_tk_icon(cat_spec["icon"], target_px=15)
+        c_btn = tk.Button(
+            sidebar,
+            text=f" >  {cat_spec['label']}",
+            image=cat_ico if cat_ico else "",
+            compound="left",
+            bg="#131317",
+            fg="#e4e4e7",
+            activebackground="#7f1d1d",
+            activeforeground="#ffffff",
+            relief="flat",
+            anchor="w",
+            padx=8,
+            pady=6,
+            font=("Sans", 9, "bold"),
+            command=lambda k=ck: on_tk_category_click(k),
+        )
+        c_btn._icon_ref = cat_ico
+        c_btn.pack(fill="x", padx=6, pady=(2, 1))
+        tk_cat_buttons[ck] = c_btn
+        tk_cat_expanded[ck] = (ck == "cat_data")
+
+        sub_frame = tk.Frame(sidebar, bg=BG_SIDEBAR)
+        tk_cat_containers[ck] = sub_frame
+        for lbl, target, _desc in cat_spec["items"]:
+            b_ico = load_tk_icon(SECTION_ICON_KEY.get(target, "system"), target_px=14)
+            s_btn = tk.Button(
+                sub_frame,
+                text=("  " + lbl if b_ico else lbl),
+                image=b_ico if b_ico else "",
+                compound="left",
+                bg="#141418",
+                fg=FG_MAIN,
+                activebackground=ACCENT,
+                activeforeground="#ffffff",
+                relief="flat",
+                anchor="w",
+                padx=8,
+                pady=4,
+                font=("Sans", 9),
+                command=lambda t=target: show_page(t),
+            )
+            s_btn._icon_ref = b_ico
+            if target == "recovery":
+                btn_nav_recovery = s_btn
+                s_btn.configure(bg="#121215", fg="#52525b", state="disabled")
+            else:
+                s_btn.bind("<Enter>", lambda _e, b=s_btn, t=target: b.configure(bg="#991b1b" if active_tk_page["name"] == t else "#1e1215"))
+                s_btn.bind("<Leave>", lambda _e, b=s_btn, t=target: b.configure(bg="#7f1d1d" if active_tk_page["name"] == t else "#141418"))
+            s_btn.pack(fill="x", pady=1)
+            tk_nav_buttons[target] = s_btn
+
+    state_files: Dict[str, List[str]] = {
+        "to_convert": [],
+        "text_files": [],
+        "text_wavs": [],
+        "modern_audio": [],
+        "sid_files": [],
+        "videos": [],
+        "images": [],
+        "retro": [],
+        "export": [],
+        "rx": [],
+    }
+    prof_var = tk.StringVar(value="standard")
+    voice_var = tk.BooleanVar(value=True)
+    out_wav_var = tk.StringVar(value="")
+    advanced_frames: List[Any] = []
+
+    # Page 1: Core Priority 1 -- Text & Data Storage (Block-Parsing)
+    p_txt = pages["text_storage"]
+    make_tk_section_header(p_txt, "Offline Text & Data Storage (Two-Way FSK Block-Parsing)", "text_storage")
+    ttk.Label(
+        p_txt,
+        text="Encode raw text or .txt/.md files into modulated FSK audio blocks (.wav), or decode a .wav back into plain text.",
+        style="Muted.TLabel",
+    ).pack(anchor="w", pady=(0, 4))
+    txt_doc_var = tk.StringVar(value="offline_note.txt")
+    txt_blk_var = tk.IntVar(value=256)
+    txt_meta_row = ttk.Frame(p_txt, style="Card.TFrame")
+    txt_meta_row.pack(fill="x", pady=2)
+    ttk.Label(txt_meta_row, text="Doc Name:", style="Card.TLabel").pack(side="left")
+    ttk.Entry(txt_meta_row, textvariable=txt_doc_var, width=20).pack(side="left", padx=4)
+    ttk.Label(txt_meta_row, text="Block Bytes:", style="Card.TLabel").pack(side="left", padx=4)
+    ttk.Spinbox(txt_meta_row, from_=64, to=2048, increment=64, textvariable=txt_blk_var, width=6).pack(side="left", padx=4)
+    txt_input_box = tk.Text(p_txt, height=6, wrap="word", bg=BG_INPUT, fg=FG_MAIN, insertbackground=FG_MAIN, relief="flat", font=("Monospace", 9))
+    txt_input_box.pack(fill="x", pady=3)
+    txt_file_list = tk.Listbox(p_txt, height=4, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    txt_file_list.pack(fill="x", pady=2)
+    txt_wav_list = tk.Listbox(p_txt, height=4, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    txt_wav_list.pack(fill="x", pady=2)
+    txt_console_out = tk.Text(p_txt, height=6, wrap="word", bg=BG_INPUT, fg="#fca5a5", relief="flat", font=("Monospace", 9))
+    txt_console_out.pack(fill="both", expand=True, pady=3)
+
+    def set_tk_text_console(val: str) -> None:
+        def _do() -> None:
+            txt_console_out.delete("1.0", "end")
+            txt_console_out.insert("end", val)
+        ui_queue.put(_do)
+
+    # Page 2: Core Priority 2 -- The "Mystery Cassette" Inspection Sandbox
+    p_sand = pages["sandbox"]
+    make_tk_section_header(p_sand, "The 'Mystery Cassette' Inspection Sandbox (Safe Header Parser)", "sandbox")
+    ttk.Label(
+        p_sand,
+        text="Auto-boot and auto-execution are disabled. Load a .wav to inspect its FSK headers first, then manually confirm an action.",
+        style="Muted.TLabel",
+    ).pack(anchor="w", pady=(0, 4))
+    sand_wav_list = tk.Listbox(p_sand, height=5, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    sand_wav_list.pack(fill="x", pady=3)
+    sand_report_box = tk.Text(p_sand, height=10, wrap="word", bg=BG_INPUT, fg="#ffd580", relief="flat", font=("Monospace", 9))
+    sand_report_box.pack(fill="both", expand=True, pady=4)
+
+    def set_tk_sandbox_report(val: str) -> None:
+        def _do() -> None:
+            sand_report_box.delete("1.0", "end")
+            sand_report_box.insert("end", val)
+        ui_queue.put(_do)
+
+    # Page 3: Core Priority 3 -- Modern Audio to Retro Music Translator (4-Stage Audio -> Filter -> MIDI -> SID)
+    p_mtrans = pages["music_trans"]
+    make_tk_section_header(p_mtrans, "Multi-Stage Filtered Audio -> MIDI -> 3-Voice C64 SID Music Translator", "music_trans")
+    ttk.Label(
+        p_mtrans,
+        text="Stages: (1) File Parsing -> (2) Bandwidth Filtering (27-4250 Hz, A0-C8) -> (3) Polyphonic MIDI Extraction -> (4) 3-Voice C64 SID Generation.",
+        style="Muted.TLabel",
+    ).pack(anchor="w", pady=(0, 4))
+    mtrans_audio_list = tk.Listbox(p_mtrans, height=4, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    mtrans_audio_list.pack(fill="x", pady=2)
+    mtrans_sid_list = tk.Listbox(p_mtrans, height=3, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    mtrans_sid_list.pack(fill="x", pady=2)
+    mtrans_title_var = tk.StringVar(value="")
+    _init_cfg = SettingsManager.load()
+    mtrans_conv_dur_var = tk.IntVar(value=int(_init_cfg.get("music_conversion_max_duration", 120)))
+    mtrans_play_dur_var = tk.IntVar(value=int(_init_cfg.get("sid_playback_duration", 60)))
+    mtrans_stress_var = tk.StringVar(value=HardwareStressMode.normalize(_init_cfg.get("sid_stress_mode", "safe")))
+    mtrans_keep_midi_var = tk.BooleanVar(value=bool(_init_cfg.get("keep_extracted_midi", True)))
+    mtrans_omni_var = tk.BooleanVar(value=bool(_init_cfg.get("omni_mode", False)))
+    mtrans_legato_gap_var = tk.IntVar(value=int(_init_cfg.get("legato_gap_ms", 80)))
+    mtrans_min_blip_var = tk.IntVar(value=int(_init_cfg.get("min_blip_duration_ms", 30)))
+
+    mtrans_row = ttk.Frame(p_mtrans, style="Card.TFrame")
+    mtrans_row.pack(fill="x", pady=2)
+    ttk.Label(mtrans_row, text="SID Title:", style="Card.TLabel").pack(side="left")
+    ttk.Entry(mtrans_row, textvariable=mtrans_title_var, width=14).pack(side="left", padx=3)
+    ttk.Label(mtrans_row, text="Max Conv (s):", style="Card.TLabel").pack(side="left", padx=(4, 2))
+    ttk.Spinbox(mtrans_row, from_=10, to=600, increment=10, textvariable=mtrans_conv_dur_var, width=5).pack(side="left", padx=2)
+    ttk.Label(mtrans_row, text="Playback (s):", style="Card.TLabel").pack(side="left", padx=(4, 2))
+    ttk.Spinbox(mtrans_row, from_=5, to=600, increment=5, textvariable=mtrans_play_dur_var, width=5).pack(side="left", padx=2)
+
+    mtrans_checks_row = ttk.Frame(p_mtrans, style="Card.TFrame")
+    mtrans_checks_row.pack(fill="x", pady=2)
+    ttk.Checkbutton(
+        mtrans_checks_row,
+        text="Omni-Transcription (Voice-to-MIDI)",
+        variable=mtrans_omni_var,
+        command=lambda: bridge.update_setting("omni_mode", mtrans_omni_var.get()),
+    ).pack(side="left", padx=(0, 4))
+
+    mtrans_legato_row = ttk.Frame(p_mtrans, style="Card.TFrame")
+    mtrans_legato_row.pack(fill="x", pady=2)
+    ttk.Label(mtrans_legato_row, text="Legato Merge Gap (ms):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    ttk.Spinbox(
+        mtrans_legato_row,
+        from_=0,
+        to=300,
+        increment=5,
+        textvariable=mtrans_legato_gap_var,
+        width=5,
+        command=lambda: bridge.update_setting("legato_gap_ms", max(0, min(300, int(mtrans_legato_gap_var.get())))),
+    ).pack(side="left", padx=2)
+    ttk.Label(mtrans_legato_row, text="Min Blip Filter (ms):", style="Card.TLabel").pack(side="left", padx=(10, 4))
+    ttk.Spinbox(
+        mtrans_legato_row,
+        from_=0,
+        to=200,
+        increment=5,
+        textvariable=mtrans_min_blip_var,
+        width=5,
+        command=lambda: bridge.update_setting("min_blip_duration_ms", max(0, min(200, int(mtrans_min_blip_var.get())))),
+    ).pack(side="left", padx=2)
+    ttk.Label(
+        mtrans_legato_row,
+        text="(Auto HDR Sweep: -40->-80 dB, smart stop <=500 loops)",
+        style="Muted.TLabel",
+    ).pack(side="left", padx=(8, 2))
+
+    # Hardware Stress Mode Toggle Bar ([Safe], [Stressful], [Damaging])
+    stress_row = ttk.Frame(p_mtrans, style="Card.TFrame")
+    stress_row.pack(fill="x", pady=3)
+    ttk.Label(stress_row, text="Hardware Stress Mode:", style="Card.TLabel", font=("Sans", 9, "bold")).pack(side="left", padx=(0, 6))
+    stress_desc_var = tk.StringVar(value=HardwareStressMode.get_profile(mtrans_stress_var.get())["description"])
+    tk_stress_btns: Dict[str, Any] = {}
+    stress_colors = {
+        "safe": ("#1f4e3d", "#27634d"),
+        "stressful": ("#5a3e1b", "#735022"),
+        "damaging": ("#6e2424", "#8a2d2d"),
+    }
+
+    def set_tk_stress_mode(mode_key: str) -> None:
+        norm_k = HardwareStressMode.normalize(mode_key)
+        mtrans_stress_var.set(norm_k)
+        prof_info = HardwareStressMode.get_profile(norm_k)
+        stress_desc_var.set(f"{prof_info['label']}: {prof_info['description']}")
+        for k, b_w in tk_stress_btns.items():
+            if k == norm_k:
+                b_w.configure(bg=stress_colors[k][0], fg="#ffffff")
+            else:
+                b_w.configure(bg="#202226", fg=FG_MUTED)
+
+    for s_key in HardwareStressMode.ALL_MODES:
+        s_prof = HardwareStressMode.get_profile(s_key)
+        s_btn = tk.Button(
+            stress_row,
+            text=s_prof["label"],
+            bg="#202226",
+            fg=FG_MAIN,
+            relief="flat",
+            padx=10,
+            pady=3,
+            font=("Sans", 9, "bold"),
+            command=lambda mk=s_key: set_tk_stress_mode(mk),
+        )
+        s_btn.bind("<Enter>", lambda _e, b=s_btn, mk=s_key: b.configure(bg=stress_colors[mk][1] if mtrans_stress_var.get() == mk else "#2e323b"))
+        s_btn.bind("<Leave>", lambda _e, b=s_btn, mk=s_key: b.configure(bg=stress_colors[mk][0] if mtrans_stress_var.get() == mk else "#202226"))
+        s_btn.pack(side="left", padx=3)
+        tk_stress_btns[s_key] = s_btn
+
+    set_tk_stress_mode(mtrans_stress_var.get())
+    ttk.Label(p_mtrans, textvariable=stress_desc_var, style="Muted.TLabel", wraplength=580).pack(anchor="w", pady=(0, 2))
+
+    # Iterative 4-Stage Conversion Progress Bar (File Parsing -> Filtering -> MIDI Extraction -> SID Generation)
+    mtrans_prog_frame = ttk.Frame(p_mtrans, style="Card.TFrame")
+    mtrans_prog_frame.pack(fill="x", pady=(2, 3))
+    mtrans_prog_var = tk.StringVar(
+        value="Conversion Stage: Idle (0%) -- Ready: File Parsing -> Filtering -> MIDI Extraction -> SID Generation"
+    )
+    ttk.Label(mtrans_prog_frame, textvariable=mtrans_prog_var, style="Card.TLabel", font=("Sans", 9, "bold")).pack(anchor="w")
+    mtrans_prog_val = tk.DoubleVar(value=0.0)
+    mtrans_prog_bar = ttk.Progressbar(
+        mtrans_prog_frame, orient="horizontal", mode="determinate", maximum=100.0, variable=mtrans_prog_val
+    )
+    mtrans_prog_bar.pack(fill="x", pady=2)
+
+    def update_tk_progress(fraction: float, stage_text: str) -> None:
+        def _do() -> None:
+            pct = max(0.0, min(100.0, float(fraction) * 100.0))
+            mtrans_prog_val.set(pct)
+            mtrans_prog_var.set(f"[{int(round(pct)):3d}%] {stage_text}")
+        ui_queue.put(_do)
+
+    mtrans_log = tk.Text(p_mtrans, height=5, wrap="word", bg=BG_INPUT, fg="#fca5a5", relief="flat", font=("Monospace", 9))
+    mtrans_log.pack(fill="both", expand=True, pady=3)
+
+    def set_tk_mtrans_log(val: str) -> None:
+        def _do() -> None:
+            mtrans_log.delete("1.0", "end")
+            mtrans_log.insert("end", val)
+        ui_queue.put(_do)
+
+    # Page 1: Convert
+    p_conv = pages["convert"]
+    make_tk_section_header(p_conv, "Convert Files to Cassette Audio (All Formats & Images)", "convert")
+    conv_list = tk.Listbox(p_conv, selectmode="extended", height=8, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    conv_list.pack(fill="x", pady=4)
+    opt_row = ttk.Frame(p_conv, style="Card.TFrame")
+    opt_row.pack(fill="x", pady=4)
+    advanced_frames.append(opt_row)
+    ttk.Label(opt_row, text="Baud Profile:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    ttk.Combobox(opt_row, textvariable=prof_var, values=list(PROFILES.keys()), state="readonly", width=12).pack(side="left", padx=4)
+    ttk.Checkbutton(opt_row, text="Spoken Voice Intro", variable=voice_var).pack(side="left", padx=8)
+    ttk.Label(opt_row, text="Output WAV:", style="Card.TLabel").pack(side="left", padx=4)
+    ttk.Entry(opt_row, textvariable=out_wav_var, width=20).pack(side="left", padx=4)
+
+    # Page 2: Video Archival (10-Stage Video Crusher & Image Format Converter)
+    p_crush = pages["crush"]
+    make_tk_section_header(p_crush, "Video Archival -- 10-Stage Crusher & Image Format Converter", "crush")
+    ttk.Label(
+        p_crush,
+        text="Videos: -50px width / -5 FPS per turn across 10 stages (KCS archival). Images: Keep Original or Convert to compact .jpg.",
+        style="Muted.TLabel",
+    ).pack(anchor="w", pady=(0, 4))
+    vid_list = tk.Listbox(p_crush, height=5, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    vid_list.pack(fill="x", pady=3)
+    img_list = tk.Listbox(p_crush, height=4, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    img_list.pack(fill="x", pady=3)
+    inc_status_var = tk.StringVar(value="Increments Taken: 0 | Active Limiter: Infinite (0)")
+    ttk.Label(p_crush, textvariable=inc_status_var, style="Card.TLabel", font=("Sans", 9, "bold")).pack(anchor="w", pady=4)
+    tk_crush_baud_row = ttk.Frame(p_crush, style="Card.TFrame")
+    tk_crush_baud_row.pack(fill="x", pady=2)
+    ttk.Label(tk_crush_baud_row, text="KCS Archival Baud Profile:", style="Card.TLabel").pack(side="left", padx=(0, 6))
+    ttk.Combobox(tk_crush_baud_row, textvariable=prof_var, values=list(PROFILES.keys()), state="readonly", width=12).pack(side="left")
+
+    # Page 3: Cassette Games & Retro Hardware Emulation
+    p_games = pages["games"]
+    make_tk_section_header(p_games, "Cassette-Originating & Retro Games Emulation", "games")
+    ttk.Label(
+        p_games,
+        text=(
+            "Examples: a_mind_is_born.prg (256B C64 Demo, Load $0801, SYS 2225) | "
+            "A_Mind_Is_Born.sid (325B C64 PSID v2, Init $101C, Play $1000). "
+            "Supports C64 (.prg/.sid/.tap), ZX Spectrum/CPC (.tzx/.tap/.z80), MSX/Atari (.cas/.rom/.xex), BBC/Apple (.uef/.bas)."
+        ),
+        style="Muted.TLabel",
+        wraplength=580,
+    ).pack(anchor="w", pady=(0, 4))
+    retro_list = tk.Listbox(p_games, height=5, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    retro_list.pack(fill="x", pady=3)
+    retro_text = tk.Text(p_games, height=9, wrap="word", bg=BG_INPUT, fg="#fca5a5", relief="flat", font=("Monospace", 9))
+    retro_text.pack(fill="both", expand=True, pady=4)
+
+    def set_tk_retro_report(txt: str) -> None:
+        def _do() -> None:
+            retro_text.delete("1.0", "end")
+            retro_text.insert("end", txt)
+        ui_queue.put(_do)
+
+    # Page 3: Play
+    p_play = pages["play"]
+    make_tk_section_header(p_play, "Play Audio to Cassette Deck", "play")
+    exp_list = tk.Listbox(p_play, height=8, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    exp_list.pack(fill="x", pady=4)
+
+    # Page 4: Record + Auto-Decode Squelch Daemon (DCD)
+    p_rec = pages["record"]
+    make_tk_section_header(p_rec, "Record Audio from Cassette Deck", "record")
+    rec_dur_var = tk.IntVar(value=15)
+    rec_name_var = tk.StringVar(value="")
+    ttk.Label(p_rec, text="Duration (seconds):", style="Card.TLabel").pack(anchor="w", pady=2)
+    ttk.Spinbox(p_rec, from_=3, to=1800, textvariable=rec_dur_var, width=10).pack(anchor="w", pady=2)
+    ttk.Label(p_rec, text="Output WAV Filename:", style="Card.TLabel").pack(anchor="w", pady=2)
+    ttk.Entry(p_rec, textvariable=rec_name_var, width=30).pack(anchor="w", pady=2)
+
+    tk_dcd_card = tk.Frame(p_rec, bg="#180e11", highlightbackground="#7f1d1d", highlightthickness=1, padx=10, pady=8)
+    tk_dcd_card.pack(fill="x", pady=(8, 4))
+    tk.Label(
+        tk_dcd_card,
+        text="AUTO-DECODE SQUELCH DAEMON (CARRIER DETECT / DCD)",
+        bg="#180e11",
+        fg="#fca5a5",
+        font=("Sans", 9, "bold"),
+        anchor="w",
+    ).pack(fill="x")
+    tk_dcd_info_var = tk.StringVar(
+        value="Monitors a rolling 5.0s FFT buffer from your selected Input device and auto-decodes when a retro tape pilot tone locks."
+    )
+    tk.Label(
+        tk_dcd_card,
+        textvariable=tk_dcd_info_var,
+        bg="#180e11",
+        fg=FG_MUTED,
+        font=("Sans", 8),
+        wraplength=540,
+        justify="left",
+        anchor="w",
+        pady=3,
+    ).pack(fill="x")
+    tk_dcd_telemetry_var = tk.StringVar(value="State: STOPPED | Rolling Buffer: 0.0s / 5.0s | Peak FFT: 0 Hz")
+    tk.Label(
+        tk_dcd_card,
+        textvariable=tk_dcd_telemetry_var,
+        bg="#0b0b0d",
+        fg="#e4e4e7",
+        font=("Monospace", 8),
+        anchor="w",
+        padx=8,
+        pady=5,
+    ).pack(fill="x", pady=(2, 6))
+    tk_dcd_warn_var = tk.StringVar(value="Standby -- Arm DCD or Live Scope to monitor incoming cassette audio.")
+    tk_dcd_warn_lbl = tk.Label(
+        tk_dcd_card,
+        textvariable=tk_dcd_warn_var,
+        bg="#141418",
+        fg=FG_MUTED,
+        font=("Sans", 8, "bold"),
+        anchor="w",
+        padx=8,
+        pady=4,
+    )
+    tk_dcd_warn_lbl.pack(fill="x", pady=(2, 4))
+
+    tk_vis_canvas = tk.Canvas(
+        tk_dcd_card,
+        height=112,
+        bg="#09090c",
+        highlightbackground="#3c181e",
+        highlightthickness=1,
+    )
+    tk_vis_canvas.pack(fill="x", pady=(0, 5))
+
+    def _redraw_tk_vis(
+        wave_pts: Sequence[float],
+        bars: Sequence[float],
+        locked: bool = False,
+        monitoring: bool = False,
+        peak_hz: float = 0.0,
+        rms_db: float = -96.0,
+    ) -> None:
+        if not _tk_alive["ok"]:
+            return
+        try:
+            w = max(240, int(tk_vis_canvas.winfo_width()))
+            h = max(90, int(tk_vis_canvas.winfo_height()))
+            tk_vis_canvas.delete("vis")
+            mid_y = int(h * 0.46)
+            bd = "#f97316" if locked else ("#b91c1c" if monitoring else "#3c181e")
+            tk_vis_canvas.configure(highlightbackground=bd)
+            tk_vis_canvas.create_line(4, mid_y, w - 4, mid_y, fill="#221216", tags="vis")
+            tk_vis_canvas.create_line(4, mid_y // 2, w - 4, mid_y // 2, fill="#191014", dash=(2, 3), tags="vis")
+
+            # Waveform oscilloscope in top half
+            n_w = len(wave_pts)
+            if n_w >= 2:
+                coords: List[float] = []
+                w_col = "#fb923c" if locked else "#ef4444"
+                amp_h = max(8.0, (mid_y - 8) * 0.45)
+                mid_top = mid_y * 0.5
+                for i, val in enumerate(wave_pts):
+                    x = 6.0 + (w - 12.0) * (i / float(n_w - 1))
+                    y = mid_top - max(-1.0, min(1.0, float(val))) * amp_h
+                    coords.extend((x, y))
+                tk_vis_canvas.create_line(*coords, fill=w_col, width=2, smooth=False, tags="vis")
+
+            # 24-band FFT Spectrum (30 Hz - 12 kHz Tape Passband) in bottom half
+            n_b = len(bars)
+            if n_b > 0:
+                slot = (w - 12.0) / float(n_b)
+                bot_h = max(14.0, (h - mid_y - 16))
+                for i, mag in enumerate(bars):
+                    m = max(0.0, min(1.0, float(mag)))
+                    x0 = 6.0 + i * slot + 1.0
+                    x1 = 6.0 + (i + 1) * slot - 1.0
+                    y1 = h - 12.0
+                    y0 = y1 - max(2.0, m * bot_h)
+                    b_col = "#fbbf24" if m > 0.72 else ("#ea580c" if m > 0.35 else "#991b1b")
+                    tk_vis_canvas.create_rectangle(x0, y0, x1, y1, fill=b_col, outline="", tags="vis")
+
+            tk_vis_canvas.create_text(
+                8, h - 5, anchor="sw", text="30 Hz .. 12 kHz (Tape Passband)",
+                fill="#71717a", font=("Monospace", 7), tags="vis"
+            )
+            tk_vis_canvas.create_text(
+                w - 8, 6, anchor="ne", text=f"{peak_hz:.0f} Hz | {rms_db:.1f} dBFS",
+                fill="#fca5a5" if locked else "#a1a1aa", font=("Monospace", 7, "bold"), tags="vis"
+            )
+        except Exception:
+            pass
+
+    _redraw_tk_vis([0.0] * 48, [0.0] * 24)
+
+    tk_mon_en_0, tk_mon_dev_0 = DeviceManager.get_monitor_config()
+    tk_hw_sync: Dict[str, Any] = {"busy": False, "apply": None}
+    tk_dcd_btn_var = tk.StringVar(value="Arm Auto-Decode Squelch (DCD)")
+    tk_dcd_loopback_var = tk.BooleanVar(value=bool(tk_mon_en_0))
+    tk_dcd_monitor_var = tk.BooleanVar(value=False)
+    tk_dcd_cue_var = tk.BooleanVar(value=True)
+    tk_dcd_retro_play_var = tk.BooleanVar(value=False)
+    tk_dcd_chk_row = tk.Frame(tk_dcd_card, bg="#180e11")
+    tk_dcd_chk_row.pack(fill="x", pady=(0, 4))
+    ttk.Checkbutton(
+        tk_dcd_chk_row, text="Monitor Scope Only (No Decode)", style="Sub.TCheckbutton", variable=tk_dcd_monitor_var,
+    ).pack(side="left", padx=(0, 8))
+    ttk.Checkbutton(
+        tk_dcd_chk_row, text="Gentle Signal Cue", style="Sub.TCheckbutton", variable=tk_dcd_cue_var,
+    ).pack(side="left", padx=(0, 8))
+    ttk.Checkbutton(
+        tk_dcd_chk_row, text="Auto-Play Retro Cassettes", style="Sub.TCheckbutton", variable=tk_dcd_retro_play_var,
+    ).pack(side="left", padx=(0, 8))
+    ttk.Checkbutton(
+        tk_dcd_card,
+        text="Monitor Audio (Reely Route)",
+        style="Sub.TCheckbutton",
+        variable=tk_dcd_loopback_var,
+        command=lambda: (
+            tk_hw_sync["apply"](True, bool(tk_dcd_loopback_var.get()))
+            if tk_hw_sync["apply"] is not None
+            else None
+        ),
+    ).pack(anchor="w", pady=(0, 4))
+
+    # Page 5: Decode
+    p_dec = pages["decode"]
+    make_tk_section_header(p_dec, "Decode & Restore Files from Tape Audio", "decode")
+    rx_list = tk.Listbox(p_dec, height=8, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
+    rx_list.pack(fill="x", pady=4)
+
+    # Page 6: Audio Hardware
+    p_hw = pages["hardware"]
+    make_tk_section_header(p_hw, "Audio Hardware Routing & Cable Signal Meter", "hardware")
+    sources, sinks = DeviceManager.get_devices()
+    active_in, active_out = DeviceManager.get_active_devices()
+    in_names = [f"{s.get('desc', s['name'])} [ID:{s['id']}]" for s in sources]
+    out_names = [f"{s.get('desc', s['name'])} [ID:{s['id']}]" for s in sinks]
+    in_var = tk.StringVar(value=f"{active_in.get('desc', active_in['name'])} [ID:{active_in.get('id', '')}]")
+    out_var = tk.StringVar(value=f"{active_out.get('desc', active_out['name'])} [ID:{active_out.get('id', '')}]")
+    ttk.Label(p_hw, text="Input Device (Record FROM Cassette Deck):", style="Card.TLabel").pack(anchor="w")
+    in_combo = ttk.Combobox(p_hw, textvariable=in_var, values=in_names, state="readonly", width=56)
+    in_combo.pack(anchor="w", pady=(2, 6))
+    ttk.Label(p_hw, text="Output Device (Play TO Cassette Deck):", style="Card.TLabel").pack(anchor="w")
+    out_combo = ttk.Combobox(p_hw, textvariable=out_var, values=out_names, state="readonly", width=56)
+    out_combo.pack(anchor="w", pady=(2, 6))
+
+    mon_names = ["None (Disabled)"] + out_names
+    mon_init_val = "None (Disabled)"
+    if tk_mon_dev_0 is not None:
+        for idx, s in enumerate(sinks):
+            if DeviceManager.is_same_device(s, tk_mon_dev_0):
+                mon_init_val = mon_names[idx + 1]
+                break
+    ttk.Label(p_hw, text="Monitor Output (Reely Route - Headphones/Speakers):", style="Card.TLabel").pack(anchor="w")
+    mon_var = tk.StringVar(value=mon_init_val)
+    mon_combo = ttk.Combobox(p_hw, textvariable=mon_var, values=mon_names, state="readonly", width=56)
+    mon_combo.pack(anchor="w", pady=(2, 4))
+
+    tk_hw_mon_var = tk.BooleanVar(value=bool(tk_mon_en_0))
+    tk_route_guard_var = tk.StringVar(value="")
+    ttk.Checkbutton(
+        p_hw,
+        text="Monitor Audio (Reely Route)",
+        style="Sub.TCheckbutton",
+        variable=tk_hw_mon_var,
+        command=lambda: (
+            tk_hw_sync["apply"](True, bool(tk_hw_mon_var.get()))
+            if tk_hw_sync["apply"] is not None
+            else None
+        ),
+    ).pack(anchor="w", pady=(2, 2))
+    ttk.Label(p_hw, textvariable=tk_route_guard_var, style="Muted.TLabel", wraplength=640).pack(anchor="w", pady=(0, 6))
+
+    def _on_tk_hw_changed(configure_live: bool = True, desired_mon: Optional[bool] = None) -> None:
+        if tk_hw_sync["busy"]:
+            return
+        i_idx = in_combo.current()
+        o_idx = out_combo.current()
+        m_idx = mon_combo.current()
+        c_in = sources[i_idx] if 0 <= i_idx < len(sources) else active_in
+        c_out = sinks[o_idx] if 0 <= o_idx < len(sinks) else active_out
+        c_mon = sinks[m_idx - 1] if 1 <= m_idx <= len(sinks) else None
+
+        req_mon = bool(tk_hw_mon_var.get() if desired_mon is None else desired_mon)
+        ok_route, guard_msg = ReelyRouteMonitor.validate_route(c_out, c_mon)
+        if req_mon and not ok_route:
+            req_mon = False
+            tk_route_guard_var.set(f"BLOCKED (Feedback Loop Guard): {guard_msg}")
+            tk_dcd_warn_var.set(guard_msg)
+            set_status(guard_msg)
+        elif not ok_route:
+            tk_route_guard_var.set(f"Monitor Guard: {guard_msg}")
+        elif req_mon:
+            tk_route_guard_var.set(f"Reely Route Active -> '{c_mon.get('desc', c_mon['name'])}' (Auto-mutes on TX)")
+        else:
+            tk_route_guard_var.set(f"Reely Route Ready -> '{c_mon.get('desc', c_mon['name'])}' (Off)")
+
+        tk_hw_sync["busy"] = True
+        try:
+            tk_hw_mon_var.set(req_mon)
+            tk_dcd_loopback_var.set(req_mon)
+        finally:
+            tk_hw_sync["busy"] = False
+
+        DeviceManager.save_config(c_in, c_out, monitor_output=c_mon, monitor_enabled=req_mon)
+        if configure_live:
+            ok_cfg, msg_cfg = ReelyRouteMonitor.instance().configure(
+                enabled=req_mon,
+                monitor_output_device=c_mon,
+                deck_output_device=c_out,
+                input_device=c_in,
+                standalone_capture=(not bridge.is_squelch_running()),
+            )
+            if ok_cfg or not req_mon:
+                set_status(
+                    f"Hardware: In='{c_in.get('desc', c_in['name'])}' | Out='{c_out.get('desc', c_out['name'])}' | {msg_cfg}"
+                )
+            else:
+                set_status(msg_cfg)
+
+    tk_hw_sync["apply"] = _on_tk_hw_changed
+    _on_tk_hw_changed(configure_live=False, desired_mon=bool(tk_mon_en_0))
+
+    in_combo.bind("<<ComboboxSelected>>", lambda _e: _on_tk_hw_changed(True, None))
+    out_combo.bind("<<ComboboxSelected>>", lambda _e: _on_tk_hw_changed(True, None))
+    mon_combo.bind("<<ComboboxSelected>>", lambda _e: _on_tk_hw_changed(True, None))
+
+    # Page 7: Self-Test & Logs
+    p_diag = pages["diagnostics"]
+    make_tk_section_header(p_diag, "Loopback Integrity Self-Test & Activity Logs", "diagnostics")
+    diag_text = tk.Text(p_diag, height=13, wrap="word", bg=BG_INPUT, fg=FG_MAIN, relief="flat", font=("Monospace", 9))
+    diag_text.pack(fill="both", expand=True, pady=4)
+
+    # Page 8: Diagnostic & Recovery Panel
+    p_recov = pages["recovery"]
+    make_tk_section_header(p_recov, "Preflight Diagnostic & Recovery Mode", "recovery")
+    ttk.Label(
+        p_recov,
+        text="Missing dependencies, missing binaries, or broken asset paths were detected:",
+        style="Muted.TLabel",
+    ).pack(anchor="w", pady=(0, 6))
+    recov_text = tk.Text(p_recov, height=11, wrap="word", bg=BG_INPUT, fg="#fca5a5", relief="flat", font=("Monospace", 9))
+    recov_text.pack(fill="both", expand=True, pady=4)
+
+    _tk_folder_snapshot: Dict[str, Any] = {"sig": None}
+    tk_video_enc_holder: Dict[str, Any] = {"ui": None}
+    tk_export_holder: Dict[str, Any] = {"ui": None}
+
+    def refresh_lists() -> None:
+        def _do() -> None:
+            def _sync_lb(lb: Any, prev_paths: List[str], new_paths: List[str], new_labels: List[str]) -> None:
+                sel_indices = lb.curselection()
+                prev_sel = {prev_paths[i] for i in sel_indices if 0 <= i < len(prev_paths)}
+                lb.delete(0, "end")
+                for lbl in new_labels:
+                    lb.insert("end", lbl)
+                restored = False
+                for idx, p in enumerate(new_paths):
+                    if p in prev_sel:
+                        lb.selection_set(idx)
+                        restored = True
+                if not restored and new_paths and len(sel_indices) > 0:
+                    lb.selection_set(0)
+
+            old_to_conv = list(state_files.get("to_convert", []))
+            new_to_conv = app.list_files_in(app.to_convert_dir)
+            state_files["to_convert"] = new_to_conv
+            _sync_lb(
+                conv_list,
+                old_to_conv,
+                new_to_conv,
+                [
+                    f"[{ImageAndFormatManager.classify_file(f)[0]}] {os.path.basename(f)} ({os.path.getsize(f):,} B)"
+                    for f in new_to_conv
+                ],
+            )
+
+            # Populate text files from cassette_data/text/ + to_convert/
+            raw_tfs = (
+                app.list_files_in(app.cassette_text_dir, extensions=(".txt", ".md", ".json", ".csv", ".log"))
+                + app.list_files_in(app.to_convert_dir, extensions=(".txt", ".md", ".json", ".csv", ".log"))
+            )
+            seen_tf = set()
+            tfs: List[str] = []
+            for tf in raw_tfs:
+                rp = os.path.realpath(tf)
+                if rp not in seen_tf:
+                    seen_tf.add(rp)
+                    tfs.append(tf)
+            old_tfs = list(state_files.get("text_files", []))
+            state_files["text_files"] = tfs
+            _sync_lb(
+                txt_file_list,
+                old_tfs,
+                tfs,
+                [
+                    f"{os.path.basename(tf)} ({os.path.getsize(tf):,} B) [{os.path.basename(os.path.dirname(tf))}/]"
+                    for tf in tfs
+                ],
+            )
+
+            # Populate WAVs for Text Storage & Mystery Sandbox
+            raw_wavs = (
+                app.list_files_in(app.cassette_text_dir, extensions=(".wav",))
+                + app.list_files_in(app.received_dir, extensions=(".wav",))
+                + app.list_files_in(app.export_dir, extensions=(".wav",))
+            )
+            seen_tw = set()
+            tws: List[str] = []
+            for w in raw_wavs:
+                rp = os.path.realpath(w)
+                if rp not in seen_tw:
+                    seen_tw.add(rp)
+                    tws.append(w)
+            old_tws = list(state_files.get("text_wavs", []))
+            state_files["text_wavs"] = tws
+            wav_lbls = [format_vault_display_label(w) for w in tws]
+            _sync_lb(txt_wav_list, old_tws, tws, wav_lbls)
+            _sync_lb(sand_wav_list, old_tws, tws, wav_lbls)
+
+            # Populate Modern Audio & SID files for Music Translator
+            old_ma = list(state_files.get("modern_audio", []))
+            new_ma = ModernToRetroMusicTranslator.discover_modern_audio_files(
+                app.root_dir, app.to_convert_dir, app.export_dir
+            )
+            state_files["modern_audio"] = new_ma
+            _sync_lb(
+                mtrans_audio_list,
+                old_ma,
+                new_ma,
+                [
+                    f"{os.path.basename(ma)} ({os.path.getsize(ma):,} B) [{os.path.basename(os.path.dirname(ma))}/]"
+                    for ma in new_ma
+                ],
+            )
+
+            old_sids = list(state_files.get("sid_files", []))
+            new_sids = app.list_files_in(app.cassette_music_dir, extensions=(".sid",))
+            state_files["sid_files"] = new_sids
+            _sync_lb(
+                mtrans_sid_list,
+                old_sids,
+                new_sids,
+                [f"{os.path.basename(sf)} ({os.path.getsize(sf):,} B)" for sf in new_sids],
+            )
+
+            old_vids = list(state_files.get("videos", []))
+            new_vids = [f for f in state_files["to_convert"] if VideoCrusher.is_video_file(f)]
+            state_files["videos"] = new_vids
+            _sync_lb(
+                vid_list,
+                old_vids,
+                new_vids,
+                [f"[VIDEO] {os.path.basename(f)} ({os.path.getsize(f):,} B)" for f in new_vids],
+            )
+
+            old_imgs = list(state_files.get("images", []))
+            new_imgs = [f for f in state_files["to_convert"] if ImageAndFormatManager.is_image_file(f)]
+            state_files["images"] = new_imgs
+            _sync_lb(
+                img_list,
+                old_imgs,
+                new_imgs,
+                [f"[IMAGE] {os.path.basename(f)} ({os.path.getsize(f):,} B)" for f in new_imgs],
+            )
+
+            old_retro = list(state_files.get("retro", []))
+            new_retro = RetroGameManager.discover_retro_files(
+                app.root_dir, app.to_convert_dir, app.converted_dir
+            )
+            state_files["retro"] = new_retro
+            retro_lbls = []
+            for rf in new_retro:
+                r_info = RetroGameManager.recognize_file(rf)
+                retro_lbls.append(
+                    f"{os.path.basename(rf)} ({r_info['size_bytes']} B) -- {r_info['platform_name']} [{r_info['entry_point']}]"
+                )
+            _sync_lb(retro_list, old_retro, new_retro, retro_lbls)
+
+            old_exp = list(state_files.get("export", []))
+            new_exp = app.list_files_in(app.export_dir, extensions=(".wav",))
+            state_files["export"] = new_exp
+            exp_lbls = []
+            for f in new_exp:
+                dur = max(0.0, (os.path.getsize(f) - 44) / (48000 * 2))
+                disp = format_vault_display_label(f, include_dir=False, include_size=False)
+                exp_lbls.append(f"{disp} ({int(dur//60)}m {int(dur%60):02d}s)")
+            _sync_lb(exp_list, old_exp, new_exp, exp_lbls)
+
+            old_rx = list(state_files.get("rx", []))
+            rx = app.list_files_in(app.received_dir, extensions=(".wav", ".mp3", ".flac", ".ogg", ".m4a"))
+            if not rx:
+                rx = list(state_files["export"])
+            state_files["rx"] = rx
+            _sync_lb(
+                rx_list,
+                old_rx,
+                rx,
+                [format_vault_display_label(f, include_size=False) for f in rx],
+            )
+
+            diag_text.delete("1.0", "end")
+            diag_text.insert("end", app.logger.get_recent_entries(40))
+            tk_live_ui["refresh_wavs"]()
+            if tk_video_enc_holder["ui"] is not None:
+                tk_video_enc_holder["ui"]["refresh_media"]()
+            if tk_export_holder["ui"] is not None:
+                tk_export_holder["ui"]["refresh_files"]()
+            tk_cal_ui["refresh_wavs"]()
+            _tk_folder_snapshot["sig"] = WorkspaceFolderWatcher.compute_snapshot(app)
+        ui_queue.put(_do)
+
+    def update_tk_increment_status(count: int, limit: int, detail: str) -> None:
+        def _do() -> None:
+            lim_str = "Infinite (0)" if limit == 0 else str(limit)
+            inc_status_var.set(f"Increments Taken: {count} / {lim_str}  --  {detail}")
+        ui_queue.put(_do)
+
+    bridge = CassetteGUIBridge(
+        app,
+        append_log,
+        ask_prompt,
+        refresh_lists,
+        set_status,
+        set_busy_indicator,
+        update_tk_increment_status,
+        update_tk_progress,
+    )
+
+    current_issues: List[str] = []
+    ext_report_holder = {"report": preflight_issue}
+
+    def evaluate_diagnostics(switch_on_issue: bool = False) -> None:
+        nonlocal current_issues
+        current_issues = PreflightAuditor.audit(
+            root_dir=app.root_dir,
+            settings=bridge.settings,
+            external_report=ext_report_holder["report"],
+        )
+        recov_text.delete("1.0", "end")
+        if current_issues:
+            btn_nav_recovery.configure(state="normal", bg="#6b161b", fg="#ffffff")
+            recov_text.insert("end", "\n".join(current_issues) + "\n")
+            if switch_on_issue:
+                show_page("recovery")
+        else:
+            btn_nav_recovery.configure(state="disabled", bg="#121215", fg="#52525b")
+            recov_text.insert("end", "[OK] No environment or asset issues detected.\n")
+
+    def on_run_as_is() -> None:
+        if PreflightAuditor.has_fatal_issues(current_issues):
+            if messagebox.askyesno(
+                "Fatal Dependencies Missing",
+                "Fatal dependencies (such as ffmpeg/ffprobe) are missing. Core execution cannot proceed safely.\n\nExit gracefully now?",
+                parent=root,
+            ):
+                root.destroy()
+        else:
+            ext_report_holder["report"] = None
+            set_status("Proceeding in Run As-Is mode (non-fatal warnings bypassed).")
+            show_page("convert")
+
+    def on_resolve_reqs() -> None:
+        ext_report_holder["report"] = None
+        remaining, log_str = PreflightAuditor.resolve_missing_requirements(app.root_dir, bridge.settings)
+        for k, v in s_vars.items():
+            v.set(bridge.settings.get(k, False))
+        evaluate_diagnostics(switch_on_issue=False)
+        recov_text.insert("end", "\n" + log_str + "\n")
+        if not remaining:
+            set_status("All requirements resolved! System is healthy.")
+
+    recov_btns = ttk.Frame(p_recov, style="Card.TFrame")
+    recov_btns.pack(fill="x", pady=6)
+    ttk.Button(recov_btns, text="Run As-Is", command=on_run_as_is).pack(side="left", padx=4)
+    ttk.Button(recov_btns, text="Resolve Missing Requirements", command=on_resolve_reqs).pack(side="left", padx=4)
+    ttk.Button(recov_btns, text="Quit", command=root.destroy).pack(side="left", padx=4)
+
+    # Page 9: Settings + Supported Games + Developer Options
+    p_set = pages["settings"]
+    make_tk_section_header(p_set, "Application, Supported Games & Workflow Settings", "settings")
+
+    s_vars: Dict[str, tk.BooleanVar] = {}
+    setting_defs = [
+        ("open_last_view_on_launch", "Open previously used subsection on launch (skip Dashboard)"),
+        ("force_automate", "Force Automate (Skip question asking whether to automate file/video compression)"),
+        ("enforce_gui", "Enforce GUI (Launch directly into this GUI when running ./main.py without flags)"),
+        ("simpler_gui", "Simpler GUI (Hide advanced baud/filename overrides for a cleaner minimal view)"),
+        ("auto_monochrome", "Auto-Allow Monochrome Fallback (Convert video to Black & White automatically if color fails to fit)"),
+        ("auto_strip_audio", "Auto-Strip Video Audio (Automatically remove audio track during video downscaling)"),
+        ("simplify_images", "Convert Images for Simplicity by Default (.bmp/.png/.tiff/.webp -> compact .jpg)"),
+        ("default_voice_intro", "Default Spoken Voice Cue (Enable spoken track announcements by default)"),
+        ("override_empirical_limits", "Override Empirical Tape Limits (Experimental) -- Unlock all restricted resolutions, FPS & sync/audio caps in Video Encoding"),
+        ("show_pipeline", "Show Side Terminal Pipeline Drawer"),
+        ("dev_mode", "Developer Options (Expose fault simulation switches for diagnostic testing)"),
+    ]
+
+    retro_game_defs = [
+        ("retro_auto_recognize", "Automated Recognition (Fine-Tuned) -- Auto-detect retro hardware via headers & load addresses"),
+        ("emu_c64", "Commodore 64 / VIC-20 / PET (.prg, .sid, .tap, .t64)"),
+        ("emu_zx_cpc", "ZX Spectrum / Amstrad CPC (.tzx, .tap, .z80, .sna, .cdt)"),
+        ("emu_msx_atari", "MSX1/MSX2 & Atari 8-Bit (.cas, .rom, .xex, .atr)"),
+        ("emu_bbc_apple", "BBC Micro / Apple II / Vintage BASIC (.uef, .ssd, .bas, .bin)"),
+    ]
+
+    dev_frame = ttk.Frame(p_set, style="Card.TFrame", padding=8)
+    dev_defs = [
+        ("sim_missing_ffmpeg", "Simulate FFmpeg Missing (Triggers Fatal Dependency Diagnostic)"),
+        ("sim_missing_assets", "Simulate Asset Failure (Triggers Broken Asset Path Diagnostic)"),
+        ("sim_missing_audio", "Simulate Audio Backend Failure (Triggers Audio Tool Warning)"),
+    ]
+
+    inc_limit_var = tk.IntVar(value=int(bridge.settings.get("increment_limit", 0)))
+
+    def apply_settings_to_ui(trigger_diag: bool = False) -> None:
+        voice_var.set(bridge.settings.get("default_voice_intro", True))
+        set_pipeline_visibility(bridge.settings.get("show_pipeline", False))
+        curr_lim = int(bridge.settings.get("increment_limit", 0))
+        lim_lbl = "Infinite (0)" if curr_lim == 0 else str(curr_lim)
+        inc_status_var.set(f"Increments Taken: {VideoCrusher.last_increment_count} | Active Limiter: {lim_lbl}")
+        is_simple = bridge.settings.get("simpler_gui", False)
+        for frame in advanced_frames:
+            if is_simple:
+                frame.pack_forget()
+            else:
+                frame.pack(fill="x", pady=4)
+        if bridge.settings.get("dev_mode", False):
+            dev_frame.pack(fill="x", pady=6)
+        else:
+            dev_frame.pack_forget()
+        if tk_video_enc_holder["ui"] is not None:
+            tk_video_enc_holder["ui"]["set_override"](
+                bool(bridge.settings.get("override_empirical_limits", False))
+            )
+        evaluate_diagnostics(switch_on_issue=trigger_diag)
+
+    for s_key, s_desc in setting_defs:
+        var = tk.BooleanVar(value=bool(bridge.settings.get(s_key, False)))
+        s_vars[s_key] = var
+
+        def _on_toggle(k: str = s_key, v: tk.BooleanVar = var) -> None:
+            bridge.update_setting(k, v.get())
+            apply_settings_to_ui(trigger_diag=False)
+            set_status(f"Updated setting '{k}' = {v.get()}")
+
+        ttk.Checkbutton(p_set, text=s_desc, variable=var, command=_on_toggle).pack(anchor="w", pady=2)
+
+    lim_row = ttk.Frame(p_set, style="Card.TFrame")
+    lim_row.pack(fill="x", pady=3)
+    ttk.Label(
+        lim_row,
+        text="Increment Limiter (0 = Infinite, 1-100 = Max Increments):",
+        style="Card.TLabel",
+    ).pack(side="left", padx=(0, 8))
+
+    def _on_tk_limit_changed(*_: Any) -> None:
+        try:
+            val = max(0, min(100, int(inc_limit_var.get())))
+        except Exception:
+            val = 0
+        bridge.update_setting("increment_limit", val)
+        apply_settings_to_ui(trigger_diag=False)
+        set_status(f"Increment Limiter set to {'Infinite (0)' if val == 0 else val}")
+
+    ttk.Spinbox(
+        lim_row, from_=0, to=100, textvariable=inc_limit_var, width=8, command=_on_tk_limit_changed
+    ).pack(side="left", padx=4)
+
+    dur_setting_row = ttk.Frame(p_set, style="Card.TFrame")
+    dur_setting_row.pack(fill="x", pady=3)
+    ttk.Label(dur_setting_row, text="Default SID Playback Length (sec):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    sid_play_dur_setting_var = tk.IntVar(value=int(bridge.settings.get("sid_playback_duration", 60)))
+    def _on_sid_dur_setting_changed(*_: Any) -> None:
+        try:
+            val = max(5, min(600, int(sid_play_dur_setting_var.get())))
+        except Exception:
+            val = 60
+        bridge.update_setting("sid_playback_duration", val)
+        set_status(f"Default SID Playback Duration set to {val}s")
+    ttk.Spinbox(dur_setting_row, from_=5, to=600, increment=5, textvariable=sid_play_dur_setting_var, width=6, command=_on_sid_dur_setting_changed).pack(side="left", padx=4)
+
+    ttk.Label(dur_setting_row, text="Max Music Conv (sec):", style="Card.TLabel").pack(side="left", padx=(10, 4))
+    music_conv_dur_setting_var = tk.IntVar(value=int(bridge.settings.get("music_conversion_max_duration", 120)))
+    def _on_music_conv_setting_changed(*_: Any) -> None:
+        try:
+            val = max(10, min(600, int(music_conv_dur_setting_var.get())))
+        except Exception:
+            val = 120
+        bridge.update_setting("music_conversion_max_duration", val)
+        set_status(f"Default Music Conversion Max set to {val}s")
+    ttk.Spinbox(dur_setting_row, from_=10, to=600, increment=10, textvariable=music_conv_dur_setting_var, width=6, command=_on_music_conv_setting_changed).pack(side="left", padx=4)
+
+    legato_setting_row = ttk.Frame(p_set, style="Card.TFrame")
+    legato_setting_row.pack(fill="x", pady=3)
+    ttk.Label(legato_setting_row, text="Legato Merge Gap (ms):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    legato_gap_setting_var = tk.IntVar(value=int(bridge.settings.get("legato_gap_ms", 80)))
+    def _on_legato_gap_setting_changed(*_: Any) -> None:
+        try:
+            val = max(0, min(300, int(legato_gap_setting_var.get())))
+        except Exception:
+            val = 80
+        mtrans_legato_gap_var.set(val)
+        bridge.update_setting("legato_gap_ms", val)
+        set_status(f"Legato Merge Gap set to {val}ms")
+    ttk.Spinbox(legato_setting_row, from_=0, to=300, increment=5, textvariable=legato_gap_setting_var, width=6, command=_on_legato_gap_setting_changed).pack(side="left", padx=4)
+
+    ttk.Label(legato_setting_row, text="Min Blip Filter (ms):", style="Card.TLabel").pack(side="left", padx=(10, 4))
+    min_blip_setting_var = tk.IntVar(value=int(bridge.settings.get("min_blip_duration_ms", 30)))
+    def _on_min_blip_setting_changed(*_: Any) -> None:
+        try:
+            val = max(0, min(200, int(min_blip_setting_var.get())))
+        except Exception:
+            val = 30
+        mtrans_min_blip_var.set(val)
+        bridge.update_setting("min_blip_duration_ms", val)
+        set_status(f"Min Blip Filter set to {val}ms")
+    ttk.Spinbox(legato_setting_row, from_=0, to=200, increment=5, textvariable=min_blip_setting_var, width=6, command=_on_min_blip_setting_changed).pack(side="left", padx=4)
+
+    retro_set_frame = ttk.Frame(p_set, style="Card.TFrame", padding=6)
+    retro_set_frame.pack(fill="x", pady=4)
+    ttk.Label(
+        retro_set_frame,
+        text="Supported Games & Retro Hardware Emulation:",
+        style="Card.TLabel",
+        font=("Sans", 9, "bold"),
+    ).pack(anchor="w", pady=(0, 3))
+    for rg_key, rg_desc in retro_game_defs:
+        rg_var = tk.BooleanVar(value=bool(bridge.settings.get(rg_key, True)))
+        s_vars[rg_key] = rg_var
+
+        def _on_rg_toggle(k: str = rg_key, v: tk.BooleanVar = rg_var) -> None:
+            bridge.update_setting(k, v.get())
+            set_status(f"Supported Games setting '{k}' = {v.get()}")
+
+        ttk.Checkbutton(retro_set_frame, text=rg_desc, variable=rg_var, command=_on_rg_toggle).pack(anchor="w", pady=1)
+
+    ttk.Label(dev_frame, text="Developer Fault Simulation Switches:", style="Card.TLabel", font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
+    for d_key, d_desc in dev_defs:
+        d_var = tk.BooleanVar(value=bridge.settings.get(d_key, False))
+        s_vars[d_key] = d_var
+
+        def _on_dev_toggle(k: str = d_key, v: tk.BooleanVar = d_var) -> None:
+            bridge.update_setting(k, v.get())
+            apply_settings_to_ui(trigger_diag=v.get())
+            set_status(f"Developer simulation '{k}' = {v.get()}")
+
+        ttk.Checkbutton(dev_frame, text=d_desc, variable=d_var, command=_on_dev_toggle).pack(anchor="w", pady=2)
+
+    # Buttons for Page 1: Text & Data Storage
+    txt_btn_ribbon = _make_tk_ribbon(p_txt)
+    ttk.Button(
+        txt_btn_ribbon, text="Encode Text Box -> FSK WAV",
+        command=lambda: bridge.encode_text_blocks(
+            txt_input_box.get("1.0", "end"),
+            "",
+            txt_doc_var.get(),
+            prof_var.get(),
+            txt_blk_var.get(),
+            voice_var.get(),
+            out_cb=set_tk_text_console,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        txt_btn_ribbon, text="Encode Selected .txt/.md -> FSK WAV",
+        style="Secondary.TButton",
+        command=lambda: bridge.encode_text_blocks(
+            "",
+            state_files["text_files"][txt_file_list.curselection()[0]]
+            if txt_file_list.curselection()
+            else (state_files["text_files"][0] if state_files["text_files"] else ""),
+            txt_doc_var.get(),
+            prof_var.get(),
+            txt_blk_var.get(),
+            voice_var.get(),
+            out_cb=set_tk_text_console,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        txt_btn_ribbon, text="Decode Selected WAV -> Console",
+        command=lambda: bridge.decode_wav_to_text_console(
+            state_files["text_wavs"][txt_wav_list.curselection()[0]]
+            if txt_wav_list.curselection()
+            else (state_files["text_wavs"][0] if state_files["text_wavs"] else ""),
+            prof_var.get(),
+            out_cb=set_tk_text_console,
+        )
+    ).pack(side="left")
+
+    # Buttons for Page 2: Mystery Cassette Inspection Sandbox
+    sand_ribbon_1 = _make_tk_ribbon(p_sand)
+    ttk.Button(
+        sand_ribbon_1, text="1. Load & Inspect Cassette WAV Header",
+        command=lambda: bridge.sandbox_inspect_wav(
+            state_files["text_wavs"][sand_wav_list.curselection()[0]]
+            if sand_wav_list.curselection()
+            else (state_files["text_wavs"][0] if state_files["text_wavs"] else ""),
+            prof_var.get(),
+            out_cb=set_tk_sandbox_report,
+        )
+    ).pack(side="left")
+    sand_ribbon_2 = _make_tk_ribbon(p_sand, pad_top=4)
+    ttk.Button(
+        sand_ribbon_2, text="Confirm: Parse Text", style="Secondary.TButton",
+        command=lambda: bridge.sandbox_confirm_action("parse_text", out_cb=set_tk_sandbox_report),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_2, text="Confirm: Play SID", style="Secondary.TButton",
+        command=lambda: bridge.sandbox_confirm_action("play_sid", out_cb=set_tk_sandbox_report),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_2, text="Confirm: Extract Files", style="Secondary.TButton",
+        command=lambda: bridge.sandbox_confirm_action("extract_files", out_cb=set_tk_sandbox_report),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_2, text="Confirm: Boot Game", style="Secondary.TButton",
+        command=lambda: bridge.sandbox_confirm_action("boot_legacy_game", out_cb=set_tk_sandbox_report),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_2, text="Confirm: Decode NBSC", style="Secondary.TButton",
+        command=lambda: bridge.sandbox_confirm_action("decode_nbsc_video", out_cb=set_tk_sandbox_report),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_2, text="Confirm: Play Retro Tape", style="Secondary.TButton",
+        command=lambda: bridge.sandbox_confirm_action("play_retro_cassette", out_cb=set_tk_sandbox_report),
+    ).pack(side="left")
+
+    # Buttons for Page 3: Music Translator (Strictly Segregated Modern MIDI vs Retro SID Blocks)
+    tk.Frame(p_mtrans, bg="#2c161b", height=1).pack(fill="x", pady=(6, 6))
+    mtrans_blocks_row = ttk.Frame(p_mtrans, style="Card.TFrame")
+    mtrans_blocks_row.pack(fill="x", pady=(0, 4))
+
+    mtrans_modern_blk = tk.Frame(
+        mtrans_blocks_row, bg="#101014", highlightbackground="#4b1d24", highlightthickness=1, padx=8, pady=6
+    )
+    mtrans_modern_blk.pack(side="left", fill="y", padx=(0, 6))
+    tk.Label(
+        mtrans_modern_blk, text="BLOCK 1: MODERN (MIDI)", bg="#101014", fg="#fca5a5", font=("Sans", 8, "bold")
+    ).pack(anchor="w", pady=(0, 4))
+    mtrans_modern_btns = tk.Frame(mtrans_modern_blk, bg="#101014")
+    mtrans_modern_btns.pack(anchor="w")
+    ttk.Button(
+        mtrans_modern_btns, text="Extract Audio -> MIDI", style="Secondary.TButton",
+        command=lambda: bridge.extract_audio_to_midi_only(
+            state_files["modern_audio"][mtrans_audio_list.curselection()[0]]
+            if mtrans_audio_list.curselection()
+            else (state_files["modern_audio"][0] if state_files["modern_audio"] else ""),
+            title=mtrans_title_var.get(),
+            max_dur_sec=float(mtrans_conv_dur_var.get()),
+            stress_mode=mtrans_stress_var.get(),
+            legato_gap_ms=float(mtrans_legato_gap_var.get()),
+            min_blip_ms=float(mtrans_min_blip_var.get()),
+            omni_mode=mtrans_omni_var.get(),
+            out_cb=set_tk_mtrans_log,
+        )
+    ).pack(side="left", padx=(0, 8))
+    ttk.Checkbutton(
+        mtrans_modern_btns,
+        text="Keep Extracted MIDI",
+        style="Sub.TCheckbutton",
+        variable=mtrans_keep_midi_var,
+        command=lambda: bridge.update_setting("keep_extracted_midi", mtrans_keep_midi_var.get()),
+    ).pack(side="left")
+
+    # Distinct Vertical Separator between Modern MIDI & Retro C64 SID
+    tk.Frame(mtrans_blocks_row, bg="#b91c1c", width=2).pack(side="left", fill="y", padx=4, pady=2)
+
+    mtrans_retro_blk = tk.Frame(
+        mtrans_blocks_row, bg="#120d10", highlightbackground="#7f1d1d", highlightthickness=1, padx=8, pady=6
+    )
+    mtrans_retro_blk.pack(side="left", fill="both", expand=True, padx=(6, 0))
+    tk.Label(
+        mtrans_retro_blk, text="BLOCK 2: RETRO (C64 3-VOICE SID)", bg="#120d10", fg="#fca5a5", font=("Sans", 8, "bold")
+    ).pack(anchor="w", pady=(0, 4))
+    mtrans_retro_btns = tk.Frame(mtrans_retro_blk, bg="#120d10")
+    mtrans_retro_btns.pack(anchor="w")
+    ttk.Button(
+        mtrans_retro_btns, text="Convert to 3-Voice .sid",
+        command=lambda: bridge.translate_modern_music_to_sid(
+            state_files["modern_audio"][mtrans_audio_list.curselection()[0]]
+            if mtrans_audio_list.curselection()
+            else (state_files["modern_audio"][0] if state_files["modern_audio"] else ""),
+            title=mtrans_title_var.get(),
+            max_dur_sec=float(mtrans_conv_dur_var.get()),
+            playback_dur_sec=float(mtrans_play_dur_var.get()),
+            play_after=True,
+            stress_mode=mtrans_stress_var.get(),
+            keep_midi=mtrans_keep_midi_var.get(),
+            legato_gap_ms=float(mtrans_legato_gap_var.get()),
+            min_blip_ms=float(mtrans_min_blip_var.get()),
+            omni_mode=mtrans_omni_var.get(),
+            out_cb=set_tk_mtrans_log,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        mtrans_retro_btns, text="Play .sid", style="Secondary.TButton",
+        command=lambda: bridge.play_sid_internally(
+            state_files["sid_files"][mtrans_sid_list.curselection()[0]]
+            if mtrans_sid_list.curselection()
+            else (state_files["sid_files"][0] if state_files["sid_files"] else ""),
+            duration_sec=float(mtrans_play_dur_var.get()),
+            stress_mode=mtrans_stress_var.get(),
+            out_cb=set_tk_mtrans_log,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        mtrans_retro_btns, text="Stop", style="Secondary.TButton",
+        command=bridge.stop_audio_playback
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        mtrans_retro_btns, text="Encode to Tape", style="Secondary.TButton",
+        command=lambda: bridge.encode_retro_game(
+            state_files["sid_files"][mtrans_sid_list.curselection()[0]]
+            if mtrans_sid_list.curselection()
+            else (state_files["sid_files"][0] if state_files["sid_files"] else ""),
+            prof_var.get(),
+            voice_var.get(),
+            report_cb=set_tk_mtrans_log,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        mtrans_retro_btns, text="Export .prg", style="Secondary.TButton",
+        command=lambda: bridge.export_sid_to_prg(
+            state_files["sid_files"][mtrans_sid_list.curselection()[0]]
+            if mtrans_sid_list.curselection()
+            else (state_files["sid_files"][0] if state_files["sid_files"] else ""),
+            out_cb=set_tk_mtrans_log,
+        )
+    ).pack(side="left")
+
+    conv_ribbon = _make_tk_ribbon(p_conv)
+    ttk.Button(
+        conv_ribbon, text="Convert Selected -> Cassette WAV",
+        command=lambda: bridge.encode_files(
+            [state_files["to_convert"][i] for i in conv_list.curselection()],
+            prof_var.get(), voice_var.get(), out_wav_var.get()
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        conv_ribbon, text="Bulk Convert ALL Files", style="Secondary.TButton",
+        command=lambda: bridge.encode_files(
+            list(state_files["to_convert"]), prof_var.get(), voice_var.get(), out_wav_var.get()
+        )
+    ).pack(side="left")
+
+    crush_ribbon = _make_tk_ribbon(p_crush)
+    ttk.Button(
+        crush_ribbon, text="Crush Video (10-Stage)",
+        command=lambda: bridge.crush_video(
+            state_files["videos"][vid_list.curselection()[0]] if vid_list.curselection() else "",
+            prof_var.get(), force_monochrome=False
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        crush_ribbon, text="Monochrome Video (B&W)", style="Secondary.TButton",
+        command=lambda: bridge.crush_video(
+            state_files["videos"][vid_list.curselection()[0]] if vid_list.curselection() else "",
+            prof_var.get(), force_monochrome=True
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        crush_ribbon, text="Simplify Image (.jpg)", style="Secondary.TButton",
+        command=lambda: bridge.convert_image_file(
+            state_files["images"][img_list.curselection()[0]] if img_list.curselection() else "",
+            prof_var.get(), force_convert=True
+        )
+    ).pack(side="left")
+
+    games_ribbon = _make_tk_ribbon(p_games)
+    ttk.Button(
+        games_ribbon, text="Inspect Hardware", style="Secondary.TButton",
+        command=lambda: bridge.inspect_retro_game(
+            state_files["retro"][retro_list.curselection()[0]]
+            if retro_list.curselection()
+            else (state_files["retro"][0] if state_files["retro"] else ""),
+            prof_var.get(),
+            report_cb=set_tk_retro_report,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        games_ribbon, text="Emulate / Play Game",
+        command=lambda: bridge.emulate_retro_game(
+            state_files["retro"][retro_list.curselection()[0]]
+            if retro_list.curselection()
+            else (state_files["retro"][0] if state_files["retro"] else ""),
+            duration_sec=8.0,
+            report_cb=set_tk_retro_report,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        games_ribbon, text="Encode Game -> WAV", style="Secondary.TButton",
+        command=lambda: bridge.encode_retro_game(
+            state_files["retro"][retro_list.curselection()[0]]
+            if retro_list.curselection()
+            else (state_files["retro"][0] if state_files["retro"] else ""),
+            prof_var.get(),
+            voice_var.get(),
+            report_cb=set_tk_retro_report,
+        )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        games_ribbon, text="Inspect Tape WAV in Sandbox", style="Secondary.TButton",
+        command=lambda: bridge.load_and_emulate_from_tape(
+            state_files["rx"][rx_list.curselection()[0]]
+            if rx_list.curselection()
+            else (state_files["rx"][0] if state_files["rx"] else ""),
+            prof_var.get(),
+            duration_sec=8.0,
+            report_cb=set_tk_retro_report,
+        )
+    ).pack(side="left")
+
+    play_ribbon = _make_tk_ribbon(p_play)
+    ttk.Button(
+        play_ribbon, text="Play Selected WAV to Deck (5s Countdown)",
+        command=lambda: bridge.play_audio(
+            state_files["export"][exp_list.curselection()[0]] if exp_list.curselection() else "", 5
+        )
+    ).pack(side="left")
+
+    _tk_snack_cache: Dict[str, Any] = {"visible": False, "locked": None, "live_nbsc": None}
+
+    def _on_tk_snack_click(_ev: Optional[Any] = None) -> None:
+        show_page("nbsc_live" if _tk_snack_cache.get("live_nbsc") else "record")
+
+    for _sw in (tk_dcd_snackbar, tk_dcd_snack_badge, tk_dcd_snack_lbl, tk_dcd_snack_hint):
+        _sw.bind("<Button-1>", _on_tk_snack_click)
+
+    def _dispatch_tk(fn: Callable[[], None]) -> None:
+        if not _tk_alive["ok"]:
+            return
+        def _guarded() -> None:
+            if not _tk_alive["ok"]:
+                return
+            try:
+                if root.winfo_exists():
+                    fn()
+            except Exception:
+                pass
+        try:
+            root.after(0, _guarded)
+        except Exception:
+            if _tk_alive["ok"]:
+                ui_queue.put(_guarded)
+
+    def _sync_tk_snackbar(visible: bool, locked: bool = False, text: str = "", live_nbsc: bool = False) -> None:
+        if not visible:
+            if _tk_snack_cache["visible"]:
+                try:
+                    tk_dcd_snackbar.pack_forget()
+                except Exception:
+                    pass
+                _tk_snack_cache["visible"] = False
+                _tk_snack_cache["locked"] = None
+                _tk_snack_cache["live_nbsc"] = None
+            return
+        if _tk_snack_cache["locked"] != locked or _tk_snack_cache["live_nbsc"] != live_nbsc or not _tk_snack_cache["visible"]:
+            bg_c = "#5f1217" if locked else "#1d0b10"
+            bd_c = "#ea580c" if locked else "#b91c1c"
+            badge_bg = "#ea580c" if locked else "#b91c1c"
+            badge_txt = " LIVE NBSC+ VIDEO " if live_nbsc else (" CARRIER LOCKED " if locked else " DCD ARMED ")
+            tk_dcd_snackbar.configure(bg=bg_c, highlightbackground=bd_c)
+            tk_dcd_snack_badge.configure(text=badge_txt, bg=badge_bg)
+            tk_dcd_snack_lbl.configure(bg=bg_c)
+            tk_dcd_snack_hint.configure(
+                bg=bg_c,
+                text="Open Media > Live NBSC+ Video ->" if live_nbsc else "Open Tape Transport > Record ->",
+            )
+            _tk_snack_cache["locked"] = locked
+            _tk_snack_cache["live_nbsc"] = bool(live_nbsc)
+        if text:
+            tk_dcd_snackbar_var.set(text)
+        if not _tk_snack_cache["visible"]:
+            try:
+                tk_dcd_snackbar.pack(side="bottom", fill="x", before=status_frame)
+                _tk_snack_cache["visible"] = True
+            except Exception:
+                pass
+
+    def _on_tk_dcd_status(snap: Dict[str, Any]) -> None:
+        def _do() -> None:
+            st = snap.get("state", "STOPPED")
+            hz = snap.get("peak_hz", 0.0)
+            db = snap.get("rms_db", -96.0)
+            buf = snap.get("buffered_sec", 0.0)
+            std = snap.get("standard", "")
+            cap = snap.get("captured_sec", 0.0)
+            sig_warn = snap.get("signal_warning", "")
+            tail_rem = snap.get("tail_countdown_sec", None)
+            live_nbsc = bool(snap.get("live_nbsc_verified", False))
+            live_lbl = str(snap.get("live_nbsc_label", ""))
+            tk_dcd_telemetry_var.set(
+                f"State: {st} | Buf: {buf:.1f}s/5.0s | Cap: {cap:.1f}s | Peak: {hz:.0f} Hz ({db:.1f} dBFS) | {std}"
+            )
+            _redraw_tk_vis(
+                snap.get("waveform_pts", [0.0] * 48),
+                snap.get("spectrum_bars", [0.0] * 24),
+                locked=(st == "CARRIER_LOCKED"),
+                monitoring=(st in ("LISTENING", "MONITORING")),
+                peak_hz=hz,
+                rms_db=db,
+            )
+            if sig_warn:
+                tk_dcd_warn_var.set(sig_warn)
+                if st == "CARRIER_LOCKED":
+                    w_bg = "#3f220e" if tail_rem is not None else "#4a1214"
+                    w_fg = "#fde68a" if tail_rem is not None else "#fed7aa"
+                else:
+                    w_bg = "#1d1216"
+                    w_fg = "#fca5a5"
+                tk_dcd_warn_lbl.configure(bg=w_bg, fg=w_fg)
+            else:
+                tk_dcd_warn_var.set("Standby -- Arm DCD or Live Scope to monitor incoming cassette audio.")
+                tk_dcd_warn_lbl.configure(bg="#141418", fg=FG_MUTED)
+
+            if st == "CARRIER_LOCKED":
+                tk_dcd_badge.configure(text=f"DCD: LOCKED {hz:.0f}Hz", bg="#b91c1c", fg="#ffffff")
+                tk_btn_dcd_finish.configure(state="normal")
+                _sync_tk_snackbar(
+                    True,
+                    locked=True,
+                    text=(
+                        f"LIVE NBSC ({live_lbl}) -- Streaming frames ({cap:.1f}s)"
+                        if live_nbsc
+                        else (sig_warn or f"CARRIER LOCKED ({hz:.0f} Hz | {std}) -- Streaming tape data ({cap:.1f}s)")
+                    ),
+                    live_nbsc=live_nbsc,
+                )
+            elif st in ("LISTENING", "DECODING", "MONITORING"):
+                tk_dcd_badge.configure(text=f"DCD: {st}", bg="#2b1216", fg="#fca5a5")
+                tk_btn_dcd_finish.configure(state="disabled")
+                if st == "MONITORING":
+                    lbl_prefix = "Live Audio Scope (Monitor Only)"
+                elif st == "DECODING":
+                    lbl_prefix = "DCD Decoding Captured Signal"
+                else:
+                    lbl_prefix = "DCD Armed: Listening for pilot tone"
+                _sync_tk_snackbar(
+                    True,
+                    locked=False,
+                    text=f"{lbl_prefix}... | Buffer {buf:.1f}s / 5.0s | Peak {hz:.0f} Hz ({db:.1f} dBFS)",
+                    live_nbsc=False,
+                )
+            else:
+                tk_dcd_badge.configure(text="DCD: OFF", bg="#141418", fg=FG_MUTED)
+                tk_btn_dcd_finish.configure(state="disabled")
+                _sync_tk_snackbar(False)
+        _dispatch_tk(_do)
+
+    def _toggle_tk_dcd() -> None:
+        if bridge.is_squelch_running():
+            bridge.stop_squelch_daemon(flush_locked=True, blocking=False)
+            tk_dcd_btn_var.set("Arm Auto-Decode Squelch (DCD)")
+            tk_live_ui["set_dcd_button_armed"](False)
+            tk_dcd_badge.configure(text="DCD: OFF", bg="#141418", fg=FG_MUTED)
+            tk_btn_dcd_finish.configure(state="disabled")
+            _sync_tk_snackbar(False)
+        else:
+            mon_only = bool(tk_dcd_monitor_var.get())
+            tk_dcd_btn_var.set("Starting Scope..." if mon_only else "Arming DCD...")
+            bridge.start_squelch_daemon(
+                profile_key=prof_var.get(),
+                dcd_status_cb=_on_tk_dcd_status,
+                dcd_result_cb=lambda r: _dispatch_tk(lambda: tk_dcd_info_var.set(r.get("summary", ""))),
+                enable_loopback=bool(tk_dcd_loopback_var.get()),
+                monitor_only=mon_only,
+                enable_audio_cue=bool(tk_dcd_cue_var.get()),
+                auto_play_retro=bool(tk_dcd_retro_play_var.get()),
+                live_video_callback=None if mon_only else tk_live_ui["on_dcd_live_event"],
+                live_buffer_mode=tk_live_ui["controller"].buffer_mode,
+                on_started_cb=lambda ok: _dispatch_tk(
+                    lambda: (
+                        tk_dcd_btn_var.set(
+                            ("Stop Live Scope" if mon_only else "Disarm Auto-Decode Squelch (DCD)")
+                            if ok
+                            else "Arm Auto-Decode Squelch (DCD)"
+                        ),
+                        tk_live_ui["set_dcd_button_armed"](bool(ok)),
+                        _sync_tk_snackbar(
+                            ok,
+                            locked=False,
+                            text=("Live Scope Active (Monitor Only)" if mon_only else "DCD Armed: Listening for pilot tone...") if ok else "",
+                        ),
+                    )
+                ),
+            )
+
+    def _abort_tk_dcd() -> None:
+        bridge.force_abort_squelch()
+        tk_dcd_btn_var.set("Arm Auto-Decode Squelch (DCD)")
+        tk_live_ui["set_dcd_button_armed"](False)
+        tk_dcd_badge.configure(text="DCD: OFF", bg="#141418", fg=FG_MUTED)
+        tk_btn_dcd_finish.configure(state="disabled")
+        tk_dcd_warn_var.set("ABORTED / RESET -- Stream closed safely (no decode).")
+        tk_dcd_warn_lbl.configure(bg="#141418", fg="#fca5a5")
+        _redraw_tk_vis([0.0] * 48, [0.0] * 24)
+        _sync_tk_snackbar(False)
+
+    tk_video_enc_ui = build_tk_video_encoding_page(
+        app=app,
+        bridge=bridge,
+        parent_page=pages["video_encode"],
+        make_tk_section_header=make_tk_section_header,
+        make_tk_ribbon=_make_tk_ribbon,
+        get_profile_key=lambda: prof_var.get(),
+        set_status=set_status,
+        initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
+        bg_input=BG_INPUT,
+        fg_main=FG_MAIN,
+        fg_muted=FG_MUTED,
+        accent=ACCENT,
+    )
+    tk_video_enc_holder["ui"] = tk_video_enc_ui
+
+    tk_export_ui = build_tk_export_page(
+        app=app,
+        parent_page=pages["export_file"],
+        make_tk_section_header=make_tk_section_header,
+        make_tk_ribbon=_make_tk_ribbon,
+        set_status=set_status,
+        append_log=append_log,
+        bg_input=BG_INPUT,
+        fg_main=FG_MAIN,
+        accent=ACCENT,
+    )
+    tk_export_holder["ui"] = tk_export_ui
+
+    build_tk_info_page(
+        parent_page=pages["info"],
+        make_tk_section_header=make_tk_section_header,
+    )
+
+    tk_live_ui = build_tk_nbsc_live_page(
+        app=app,
+        bridge=bridge,
+        parent_page=pages["nbsc_live"],
+        make_tk_section_header=make_tk_section_header,
+        make_tk_ribbon=_make_tk_ribbon,
+        show_page=show_page,
+        dispatch_tk=_dispatch_tk,
+        set_status=set_status,
+        append_log=append_log,
+        toggle_global_dcd_cb=_toggle_tk_dcd,
+        alive_flag=_tk_alive,
+        root=root,
+        bg_input=BG_INPUT,
+        fg_main=FG_MAIN,
+        fg_muted=FG_MUTED,
+        accent=ACCENT,
+    )
+    tk_live_holder["ui"] = tk_live_ui
+
+    def _update_tk_cal_badge(prof: CalibrationProfile) -> None:
+        kind, short_lbl, _detail = DeckRegistry.load().status_badge()
+        if kind == "active":
+            bg_c, fg_c = "#064e3b", "#6ee7b7"
+        elif kind == "bypassed":
+            bg_c, fg_c = "#272014", "#fbbf24"
+        else:
+            bg_c, fg_c = "#450a0a", "#fca5a5"
+        tk_cal_badge_btn.configure(text=short_lbl, bg=bg_c, fg=fg_c)
+        if tk_video_enc_holder["ui"] is not None:
+            tk_video_enc_holder["ui"]["sync_from_calibration"](prof)
+
+    tk_cal_ui = build_tk_calibration_page(
+        app=app,
+        bridge=bridge,
+        parent_page=pages["calibration"],
+        make_tk_section_header=make_tk_section_header,
+        make_tk_ribbon=_make_tk_ribbon,
+        dispatch_tk=_dispatch_tk,
+        set_status=set_status,
+        append_log=append_log,
+        on_profile_changed=_update_tk_cal_badge,
+        bg_input=BG_INPUT,
+        fg_main=FG_MAIN,
+        fg_muted=FG_MUTED,
+    )
+    _update_tk_cal_badge(DeckRegistry.load().active_profile())
+
+    tk_dcd_ribbon = tk.Frame(tk_dcd_card, bg="#180e11")
+    tk_dcd_ribbon.pack(fill="x", pady=(2, 0))
+    ttk.Button(tk_dcd_ribbon, textvariable=tk_dcd_btn_var, command=_toggle_tk_dcd).pack(side="left", padx=(0, 6))
+    tk_btn_dcd_finish = ttk.Button(
+        tk_dcd_ribbon, text="Finish & Decode Now", style="Secondary.TButton",
+        state="disabled", command=bridge.finish_squelch_capture_now,
+    )
+    tk_btn_dcd_finish.pack(side="left", padx=(0, 6))
+    tk_btn_dcd_abort = ttk.Button(
+        tk_dcd_ribbon, text="Force Abort / Reset", style="Secondary.TButton",
+        command=_abort_tk_dcd,
+    )
+    tk_btn_dcd_abort.pack(side="left")
+
+    rec_ribbon = _make_tk_ribbon(p_rec)
+    ttk.Button(
+        rec_ribbon, text="Start Recording from Deck",
+        command=lambda: bridge.record_audio(rec_name_var.get(), rec_dur_var.get())
+    ).pack(side="left")
+
+    dec_ribbon = _make_tk_ribbon(p_dec)
+    ttk.Button(
+        dec_ribbon, text="Decode & Restore Selected Recording",
+        command=lambda: bridge.decode_audio(
+            state_files["rx"][rx_list.curselection()[0]] if rx_list.curselection() else "", prof_var.get()
+        )
+    ).pack(side="left")
+
+    hw_ribbon = _make_tk_ribbon(p_hw)
+    ttk.Button(
+        hw_ribbon, text="Run Live Cable VU Signal Meter (6s)",
+        command=lambda: (set_pipeline_visibility(True), bridge.run_vu_meter(6.0))
+    ).pack(side="left")
+
+    diag_ribbon = _make_tk_ribbon(p_diag)
+    ttk.Button(diag_ribbon, text="Run Loopback Integrity Self-Test", command=bridge.run_self_test).pack(side="left", padx=(0, 6))
+    ttk.Button(diag_ribbon, text="Refresh Folders & Logs", style="Secondary.TButton", command=refresh_lists).pack(side="left")
+
+    def _on_tk_close() -> None:
+        _tk_alive["ok"] = False
+        tk_live_ui["shutdown"]()
+        ReelyRouteMonitor.instance().stop()
+        bridge.force_abort_squelch()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    def _poll_tk_workspace_folders() -> None:
+        if not _tk_alive.get("ok"):
+            return
+        try:
+            cur_sig = WorkspaceFolderWatcher.compute_snapshot(app)
+            if _tk_folder_snapshot["sig"] is not None and cur_sig != _tk_folder_snapshot["sig"]:
+                _tk_folder_snapshot["sig"] = cur_sig
+                refresh_lists()
+        except Exception:
+            pass
+        if _tk_alive.get("ok") and not dry_run:
+            root.after(900, _poll_tk_workspace_folders)
+
+    root.protocol("WM_DELETE_WINDOW", _on_tk_close)
+    show_page("text_storage")
+    apply_settings_to_ui(trigger_diag=True)
+    refresh_lists()
+    poll_ui_queue()
+    if not dry_run:
+        root.after(900, _poll_tk_workspace_folders)
+
+    if dry_run:
+        root.update_idletasks()
+        _render_tk_aurora()
+        _on_tk_close()
+        return
+
+    root.mainloop()
+
+
+# =====================================================================
+# FRONTEND 2: NATIVE GNOME GTK 4.0 (Dark-Grey Sidebar + Diagnostics)
+# =====================================================================
+
+DARK_GTK4_CSS = b"""
+@define-color accent_bg_color #E62626;
+@define-color accent_fg_color #ffffff;
+@define-color accent_color #ea580c;
+
+window, .main-window {
+    background-color: #161618;
+    color: #f4f4f6;
+    font-family: "Inter", "IBM Plex Sans", "Noto Sans", "Cantarell", "Liberation Sans", sans-serif;
+    font-size: 13px;
+}
+headerbar,
+headerbar.titlebar,
+.reely-headerbar {
+    background-color: #161618;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    border-bottom: none;
+    min-height: 38px;
+    padding: 2px 10px;
+}
+.headerbar-title {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+    color: #f5f5f7;
+}
+headerbar windowcontrols button.close,
+windowcontrols button.close {
+    background-image: none;
+    background-color: #7D1616;
+    color: #f4f4f5;
+    border: 1px solid #962222;
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    box-shadow: none;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+headerbar windowcontrols button.close:hover,
+windowcontrols button.close:hover {
+    background-color: #9E1F1F;
+    border-color: #c23030;
+    color: #ffffff;
+}
+headerbar windowcontrols button.close:active,
+windowcontrols button.close:active {
+    background-color: #641111;
+}
+.telemetry-mono {
+    font-family: "JetBrains Mono", "IBM Plex Mono", "Fira Code", "Adwaita Mono", "Liberation Mono", monospace;
+    font-feature-settings: "tnum" 1;
+}
+.aurora-workspace {
+    background-color: #161618;
+    background-image:
+        linear-gradient(
+            to left,
+            rgba(180, 18, 30, 0.24) 0%,
+            rgba(135, 12, 24, 0.13) 15%,
+            rgba(72, 6, 14, 0.05) 32%,
+            rgba(22, 22, 24, 0.0) 46%,
+            transparent 50%
+        ),
+        radial-gradient(
+            ellipse 40% 85% at 100% 35%,
+            rgba(195, 22, 38, 0.18) 0%,
+            rgba(110, 12, 22, 0.05) 45%,
+            rgba(22, 22, 24, 0.0) 80%
+        );
+    padding: 12px 14px;
+}
+.sidebar-box {
+    background-color: #121214;
+    border-right: 1px solid #261b1e;
+    padding: 10px 9px;
+}
+.sidebar-title {
+    font-weight: 800;
+    font-size: 14px;
+    letter-spacing: 0.9px;
+    color: #ffffff;
+    margin-bottom: 1px;
+}
+.sidebar-sub {
+    font-size: 9.5px;
+    font-weight: bold;
+    letter-spacing: 1.0px;
+    color: #b91c1c;
+    margin-bottom: 6px;
+}
+.nav-cat-btn {
+    background-image: none;
+    background-color: #131317;
+    color: #e4e4e7;
+    border-radius: 5px;
+    border: 1px solid #1f1f24;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: bold;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.nav-cat-btn:hover {
+    background-color: #1d1114;
+    border-color: #7f1d1d;
+    color: #ffffff;
+}
+.nav-cat-active {
+    background-image: none;
+    background-color: #211014;
+    color: #ffffff;
+    border-color: #991b1b;
+    border-left: 3px solid #dc2626;
+}
+.nav-btn {
+    background-image: none;
+    background-color: #141418;
+    color: #d4d4d8;
+    border-radius: 4px;
+    border: 1px solid #222228;
+    padding: 5px 10px;
+    font-size: 12px;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.nav-btn:hover {
+    background-color: #221216;
+    border-color: #991b1b;
+    color: #ffffff;
+}
+.nav-btn:active {
+    background-color: #991b1b;
+    color: #ffffff;
+}
+.nav-btn-active {
+    background-image: none;
+    background-color: #2c1216;
+    color: #ffffff;
+    border-color: #dc2626;
+    border-left: 4px solid #dc2626;
+    font-weight: bold;
+}
+.nav-btn-active:hover {
+    background-color: #3a171c;
+    border-color: #f87171;
+}
+.nav-btn-disabled {
+    background-image: none;
+    background-color: #111114;
+    color: #52525b;
+    border-radius: 4px;
+    border: 1px solid #1b1b20;
+    padding: 5px 10px;
+    font-size: 12px;
+}
+.nav-btn-alert {
+    background-image: none;
+    background-color: #6b161b;
+    color: #ffffff;
+    border-radius: 4px;
+    border: 1px solid #dc2626;
+    padding: 5px 10px;
+    font-weight: bold;
+    font-size: 12px;
+}
+.cat-header-card {
+    background-color: rgba(16, 16, 20, 0.90);
+    border: 1px solid #2a171b;
+    border-radius: 6px;
+    padding: 10px 14px;
+}
+.cat-title {
+    font-size: 16px;
+    font-weight: bold;
+    color: #ffffff;
+}
+.cat-pill-btn {
+    background-image: none;
+    background-color: #18181d;
+    color: #a1a1aa;
+    border-radius: 14px;
+    border: 1px solid #2b2b32;
+    padding: 4px 12px;
+    font-size: 11px;
+    font-weight: bold;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.cat-pill-btn:hover {
+    background-color: #281317;
+    border-color: #991b1b;
+    color: #ffffff;
+}
+.cat-pill-active {
+    background-image: none;
+    background-color: #991b1b;
+    color: #ffffff;
+    border-color: #dc2626;
+}
+.cal-badge-btn {
+    background-image: none;
+    border-radius: 12px;
+    padding: 3px 11px;
+    font-size: 11px;
+    font-weight: bold;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.cal-badge-active {
+    background-color: #064e3b;
+    color: #6ee7b7;
+    border: 1px solid #10b981;
+}
+.cal-badge-bypassed {
+    background-color: #272014;
+    color: #fbbf24;
+    border: 1px solid #b45309;
+}
+.cal-badge-stale {
+    background-color: #450a0a;
+    color: #fca5a5;
+    border: 1px solid #dc2626;
+}
+.vol-badge-box {
+    background-color: #161013;
+    border: 1px solid #3b1c22;
+    border-radius: 12px;
+    padding: 2px 8px;
+}
+.vol-mute-btn {
+    background-image: none;
+    background-color: #241519;
+    color: #e4e4e7;
+    border: 1px solid #4c1d24;
+    border-radius: 8px;
+    padding: 2px 7px;
+    min-height: 20px;
+    font-size: 10px;
+    font-weight: bold;
+}
+.vol-mute-muted {
+    background-color: #7f1d1d;
+    color: #fecaca;
+    border-color: #ef4444;
+}
+.vol-scale trough {
+    background-color: #27151a;
+    border-radius: 4px;
+    min-height: 5px;
+}
+.vol-scale highlight {
+    background-color: #dc2626;
+    border-radius: 4px;
+}
+.vol-scale slider {
+    background-color: #f4f4f5;
+    border: 1px solid #dc2626;
+    border-radius: 7px;
+    min-width: 12px;
+    min-height: 12px;
+    margin: 0;
+}
+.vol-pct-lbl {
+    color: #e4e4e7;
+    font-size: 10.5px;
+    font-weight: bold;
+    font-family: "JetBrains Mono", "IBM Plex Mono", "Fira Code", "Adwaita Mono", "Liberation Mono", monospace;
+    font-feature-settings: "tnum" 1;
+}
+.settings-btn {
+    background-image: none;
+    background-color: #16161b;
+    color: #e4e4e7;
+    border-radius: 4px;
+    border: 1px solid #282830;
+    padding: 7px 10px;
+    font-weight: bold;
+    font-size: 12px;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.settings-btn:hover {
+    background-color: #991b1b;
+    border-color: #dc2626;
+    color: #ffffff;
+}
+.card-panel {
+    background-color: rgba(20, 20, 24, 0.90);
+    border-radius: 7px;
+    border: 1px solid #2b2124;
+    padding: 14px;
+    transition: border-color 160ms ease;
+}
+.card-panel:hover {
+    border-color: #4b1d24;
+}
+.sub-card {
+    background-color: rgba(26, 26, 30, 0.92);
+    border: 1px solid #2e2428;
+    border-radius: 6px;
+    padding: 10px 12px;
+}
+.sub-card-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    color: #d4d4d8;
+}
+expander > title {
+    background-color: #1b1b20;
+    border: 1px solid #302428;
+    border-radius: 5px;
+    padding: 6px 10px;
+    color: #e4e4e7;
+    font-weight: 600;
+}
+expander > title:hover {
+    background-color: #24171b;
+    border-color: #991b1b;
+    color: #ffffff;
+}
+.dcd-panel {
+    background-color: rgba(24, 12, 15, 0.92);
+    border-radius: 6px;
+    border: 1px solid #7f1d1d;
+    padding: 10px 12px;
+}
+.dcd-panel-locked {
+    background-color: rgba(58, 14, 20, 0.94);
+    border-radius: 6px;
+    border: 1px solid #ef4444;
+    padding: 10px 12px;
+}
+.dev-panel {
+    background-color: #131317;
+    border-radius: 6px;
+    border: 1px solid #7f1d1d;
+    padding: 10px 12px;
+}
+.diag-banner {
+    background-color: #240f13;
+    border: 1px solid #dc2626;
+    border-radius: 6px;
+    padding: 12px;
+}
+.section-header {
+    font-size: 15px;
+    font-weight: bold;
+    color: #ffffff;
+}
+.muted-text {
+    color: #9ca3af;
+    font-size: 12px;
+}
+.action-btn {
+    background-image: none;
+    background-color: #991b1b;
+    color: #ffffff;
+    font-weight: bold;
+    border-radius: 4px;
+    border: 1px solid #dc2626;
+    padding: 6px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.action-btn:hover {
+    background-color: #b91c1c;
+    border-color: #f87171;
+}
+.action-btn:active {
+    background-color: #7f1d1d;
+}
+.danger-btn {
+    background-image: none;
+    background-color: #5f1217;
+    color: #ffffff;
+    font-weight: bold;
+    border-radius: 4px;
+    border: 1px solid #b91c1c;
+    padding: 6px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.danger-btn:hover {
+    background-color: #7f1d1d;
+    border-color: #ef4444;
+}
+.secondary-btn {
+    background-image: none;
+    background-color: #1a1a1f;
+    color: #e4e4e7;
+    border-radius: 4px;
+    border: 1px solid #2e2e36;
+    padding: 6px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.secondary-btn:hover {
+    background-color: #28171b;
+    border-color: #991b1b;
+    color: #ffffff;
+}
+.secondary-btn:active {
+    background-color: #16161a;
+}
+.stress-btn {
+    background-image: none;
+    background-color: #16161a;
+    color: #a1a1aa;
+    border-radius: 4px;
+    border: 1px solid #2a2a32;
+    padding: 5px 12px;
+    font-weight: bold;
+    font-size: 12px;
+    transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.stress-btn:hover {
+    background-color: #261418;
+    border-color: #7f1d1d;
+    color: #ffffff;
+}
+.stress-safe-active {
+    background-image: none;
+    background-color: #1f4e3d;
+    color: #ffffff;
+    border: 1px solid #3fb950;
+}
+.stress-safe-active:hover {
+    background-color: #27614c;
+    border-color: #56d364;
+}
+.stress-stressful-active {
+    background-image: none;
+    background-color: #5a3e1b;
+    color: #ffd580;
+    border: 1px solid #d29922;
+}
+.stress-stressful-active:hover {
+    background-color: #6e4c21;
+    border-color: #e3b341;
+}
+.stress-damaging-active {
+    background-image: none;
+    background-color: #7f1d1d;
+    color: #fecaca;
+    border: 1px solid #ef4444;
+}
+.stress-damaging-active:hover {
+    background-color: #991b1b;
+    border-color: #f87171;
+}
+.progress-card {
+    background-color: #121216;
+    border: 1px solid #2d181c;
+    border-radius: 5px;
+    padding: 6px 10px;
+}
+.progress-stage-label {
+    color: #fca5a5;
+    font-weight: bold;
+    font-size: 11px;
+}
+progressbar trough {
+    background-color: #0b0b0d;
+    border-radius: 4px;
+    min-height: 10px;
+}
+progressbar progress {
+    background-image: none;
+    background-color: #dc2626;
+    border-radius: 4px;
+    min-height: 10px;
+}
+dropdown > button:hover, entry:focus, spinbutton:focus {
+    border-color: #dc2626;
+}
+.prompt-card {
+    background-color: #1a1114;
+    border: 1px solid #991b1b;
+    border-radius: 6px;
+    padding: 10px 12px;
+}
+.pipeline-drawer {
+    background-color: #0c0c0f;
+    border-left: 1px solid #30161a;
+    padding: 8px;
+}
+textview, textview text {
+    background-color: #101013;
+    color: #e4e4e7;
+    font-family: "JetBrains Mono", "IBM Plex Mono", "Fira Code", "Adwaita Mono", "Liberation Mono", monospace;
+    font-feature-settings: "tnum" 1;
+}
+.status-bar {
+    background-color: #0a0a0c;
+    color: #9ca3af;
+    border-top: 1px solid #241317;
+    padding: 5px 12px;
+    font-size: 11px;
+}
+.activity-badge {
+    background-color: #240d11;
+    color: #fca5a5;
+    border-top: 1px solid #7f1d1d;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 11px;
+}
+.dcd-badge-off {
+    background-color: #111114;
+    color: #71717a;
+    border-top: 1px solid #241317;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 11px;
+}
+.dcd-badge-armed {
+    background-color: #210e12;
+    color: #fca5a5;
+    border-top: 1px solid #991b1b;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 11px;
+}
+.dcd-badge-locked {
+    background-color: #7f1d1d;
+    color: #ffffff;
+    border-top: 1px solid #ef4444;
+    padding: 4px 10px;
+    font-weight: bold;
+    font-size: 11px;
+}
+/* Global Squelch Snackbar (persistent above bottom status bar) */
+.dcd-snackbar {
+    background-color: #1c0b10;
+    border-top: 2px solid #b91c1c;
+    padding: 5px 12px;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.dcd-snackbar:hover {
+    background-color: #291016;
+    border-top-color: #ea580c;
+}
+.dcd-snackbar-locked {
+    background-color: #5f1217;
+    border-top: 2px solid #ea580c;
+    padding: 5px 12px;
+}
+.dcd-snack-badge {
+    background-color: #b91c1c;
+    color: #ffffff;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+.dcd-snack-badge-locked {
+    background-color: #ea580c;
+    color: #ffffff;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+.dcd-snack-text {
+    color: #fecaca;
+    font-size: 12px;
+    font-weight: bold;
+}
+.dcd-snack-hint {
+    color: #fb923c;
+    font-size: 11px;
+    font-weight: bold;
+}
+/* Explicit Accent Overrides: Kill OS-default blue on checks, radios, switches, sliders, selections */
+checkbutton check,
+radiobutton radio {
+    background-image: none;
+    background-color: #1c1c22;
+    border: 1px solid #52525b;
+    color: #ffffff;
+}
+checkbutton check:checked,
+radiobutton radio:checked,
+checkbutton check:indeterminate {
+    background-image: none;
+    background-color: #E62626;
+    border-color: #f87171;
+    color: #ffffff;
+}
+checkbutton:hover check,
+radiobutton:hover radio {
+    border-color: #E62626;
+}
+switch {
+    background-color: #1a1a20;
+    border: 1px solid #3f3f46;
+}
+switch:checked {
+    background-color: #E62626;
+    border-color: #f87171;
+}
+switch slider {
+    background-color: #f4f4f5;
+}
+scale trough {
+    background-color: #121216;
+    border-radius: 4px;
+    min-height: 6px;
+}
+scale highlight {
+    background-image: none;
+    background-color: #E62626;
+    border-radius: 4px;
+}
+scale slider {
+    background-image: none;
+    background-color: #E62626;
+    border: 1px solid #fca5a5;
+    border-radius: 999px;
+    min-width: 12px;
+    min-height: 12px;
+    margin: 0;
+}
+scale slider:hover {
+    background-color: #f87171;
+}
+selection,
+row:selected,
+listview > row:selected,
+modelbutton:selected {
+    background-color: #b91c1c;
+    color: #ffffff;
+}
+separator.panel-sep {
+    background-color: #2f171c;
+    min-height: 1px;
+    margin-top: 4px;
+    margin-bottom: 4px;
+}
+separator.block-sep-v {
+    background-color: #b91c1c;
+    min-width: 2px;
+    margin-left: 6px;
+    margin-right: 6px;
+}
+.mtrans-block {
+    background-color: rgba(15, 15, 19, 0.92);
+    border: 1px solid #441820;
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+.mtrans-block-title {
+    color: #fca5a5;
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 0.7px;
+}
+.dcd-warning-banner {
+    background-color: #16161b;
+    color: #9ca3af;
+    border: 1px solid #2c161b;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: bold;
+}
+.dcd-warning-active {
+    background-color: #4a1214;
+    color: #fed7aa;
+    border: 1px solid #f97316;
+}
+.dcd-warning-countdown {
+    background-color: #3f220e;
+    color: #fde68a;
+    border: 1px solid #f59e0b;
+}
+.dcd-vis-frame {
+    background-color: #09090c;
+    border: 1px solid #3c181e;
+    border-radius: 6px;
+    padding: 2px;
+}
+.nbsc-crt-frame {
+    background-color: #050507;
+    border: 2px solid #5c1721;
+    border-radius: 8px;
+    padding: 8px;
+}
+.nbsc-preview-card {
+    background-color: rgba(16, 16, 20, 0.96);
+    border: 1px solid #302428;
+    border-radius: 6px;
+    padding: 10px 11px;
+}
+.nbsc-preview-viewport {
+    background-color: #070709;
+    border: 1px solid #2e2428;
+    border-radius: 5px;
+}
+.nbsc-preview-caption {
+    color: #a1a1aa;
+    font-size: 10.5px;
+}
+.adv-field-label {
+    color: #a1a1aa;
+    font-size: 11px;
+}
+.sidebar-brand-btn {
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 6px 8px;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.sidebar-brand-btn:hover {
+    background-color: #211216;
+    border-color: #6b161b;
+}
+.sidebar-brand-btn-active {
+    background-color: #1d1215;
+    border-color: #8F1919;
+}
+.dash-page {
+    background-color: #161618;
+}
+.dash-greeting {
+    font-size: 20px;
+    font-weight: 700;
+    color: #f4f4f6;
+    letter-spacing: 0.2px;
+}
+.dash-btn {
+    background-color: #1b1b20;
+    background-image: none;
+    border: 1px solid #2d2529;
+    border-radius: 8px;
+    padding: 8px 14px;
+    color: #f4f4f6;
+    transition: border-color 150ms ease, background-color 150ms ease;
+}
+.dash-btn-left:hover {
+    background-color: #1d1619;
+    background-image: linear-gradient(
+        to left,
+        rgba(230, 38, 38, 0.24) 0%,
+        rgba(143, 25, 25, 0.11) 46%,
+        rgba(22, 22, 24, 0.0) 86%
+    );
+    border-color: #E62626;
+}
+.dash-btn-right:hover {
+    background-color: #1d1619;
+    background-image: linear-gradient(
+        to right,
+        rgba(230, 38, 38, 0.24) 0%,
+        rgba(143, 25, 25, 0.11) 46%,
+        rgba(22, 22, 24, 0.0) 86%
+    );
+    border-color: #E62626;
+}
+.dash-btn-cal {
+    background-color: #1c1618;
+    background-image: linear-gradient(
+        to bottom,
+        rgba(184, 32, 32, 0.13) 0%,
+        rgba(22, 22, 24, 0.0) 76%
+    );
+    border: 1px solid #B82020;
+}
+.dash-btn-cal:hover {
+    background-color: #211518;
+    background-image: linear-gradient(
+        to bottom,
+        rgba(230, 38, 38, 0.28) 0%,
+        rgba(184, 32, 32, 0.13) 50%,
+        rgba(22, 22, 24, 0.0) 88%
+    );
+    border-color: #E62626;
+}
+.dash-btn-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #f4f4f6;
+}
+.dash-btn-sub {
+    font-size: 10.5px;
+    color: #9ca3af;
+}
+.nbsc-standby-text {
+    color: #fca5a5;
+    font-size: 13px;
+    font-weight: bold;
+}
+.nbsc-badge-idle {
+    background-color: #1c1c22;
+    color: #a1a1aa;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+.nbsc-badge-verifying {
+    background-color: #7c2d12;
+    color: #fed7aa;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+.nbsc-badge-playing {
+    background-color: #991b1b;
+    color: #ffffff;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+.nbsc-badge-rebuf {
+    background-color: #92400e;
+    color: #fef3c7;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+.nbsc-badge-error {
+    background-color: #7f1d1d;
+    color: #fecaca;
+    border: 1px solid #ef4444;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+"""
+
+
+def _run_gtk4_gui(
+    app: Any,
+    dry_run: bool = False,
+    preflight_issue: Optional[str] = None,
+) -> None:
+    """
+    Launches the refined dark-grey GTK 4.0 window featuring:
+      - All 6 registered asset icons (`system_icon`, `file_icon`, `video_icon`,
+        `audio_icon`, `settings_icon`, `cassette_icon`) anchored to widgets.
+      - `cassette_icon` wired as a live processing/activity indicator badge.
+      - Sidebar header updated to "Navigation".
+      - Conditional Diagnostics & Recovery drawer/panel (`Run As-Is`,
+        `Resolve Missing Requirements`, `Quit`) that stays muted/disabled
+        during healthy operation and activates on preflight issues or
+        Developer Mode fault simulations.
+    """
+    import gi
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    if dry_run:
+        dummy_bridge = CassetteGUIBridge(
+            app,
+            log_callback=lambda s: None,
+            prompt_callback=lambda q, d: d,
+            refresh_callback=lambda: None,
+            status_callback=lambda s: None,
+            busy_callback=lambda b, lbl: None,
+        )
+        for key in ICON_BASENAMES:
+            p = get_asset_icon_path(key, root_dir=app.root_dir)
+            assert p is not None and os.path.isfile(p), f"Missing icon for {key}"
+
+        # Verify clean audit vs simulated fault audit
+        clean_issues = PreflightAuditor.audit(
+            root_dir=app.root_dir,
+            settings={k: False for k in SettingsManager.DEFAULTS},
+            external_report=None,
+        )
+        assert len(clean_issues) == 0, f"Unexpected issues on clean system: {clean_issues}"
+
+        sim_issues = PreflightAuditor.audit(
+            root_dir=app.root_dir,
+            settings={"dev_mode": True, "sim_missing_ffmpeg": True, "sim_missing_assets": True},
+            external_report=preflight_issue,
+        )
+        assert PreflightAuditor.has_fatal_issues(sim_issues)
+        assert "calibration" in SECTION_ICON_KEY and PAGE_TO_CATEGORY.get("calibration") == "cat_calibration"
+        has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and (
+            Gdk.Display.get_default() is not None
+        )
+        if not has_display:
+            print("GTK 4.0 Dark-Grey Sidebar GUI, Calibration Category, Asset Icons & PreflightAuditor verified cleanly (dry-run).")
+            return
+
+    gtk_app = Gtk.Application(
+        application_id=(
+            "org.antigravity.Reely.DryRun"
+            if dry_run
+            else "org.antigravity.Reely"
+        ),
+        flags=Gio.ApplicationFlags.NON_UNIQUE if dry_run else Gio.ApplicationFlags.FLAGS_NONE,
+    )
+    _ensure_dsp_loaded()
+    _activate_error: List[BaseException] = []
+    _win_ref: List[Any] = []
+
+    def _activate_impl(application: Any) -> None:
+        settings_gtk = Gtk.Settings.get_default()
+        if settings_gtk:
+            if (
+                hasattr(Gtk, "InterfaceColorScheme")
+                and settings_gtk.find_property("gtk-interface-color-scheme") is not None
+            ):
+                settings_gtk.set_property("gtk-interface-color-scheme", Gtk.InterfaceColorScheme.DARK)
+            else:
+                settings_gtk.set_property("gtk-application-prefer-dark-theme", True)
+
+        css_provider = Gtk.CssProvider()
+        css_provider.load_from_data(DARK_GTK4_CSS)
+        display = Gdk.Display.get_default()
+        if display:
+            Gtk.StyleContext.add_provider_for_display(
+                display, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        win = Gtk.ApplicationWindow(application=application)
+        _win_ref.append(win)
+        video_enc_holder: Dict[str, Any] = {"ui": None}
+        export_holder: Dict[str, Any] = {"ui": None}
+        win.set_title("Reely")
+        win.set_default_size(1040, 660)
+        win.add_css_class("main-window")
+
+        win._icon_textures = {}
+        _gtk_alive = {"ok": True}
+
+        def _dispatch_gtk(fn: Callable[[], None]) -> None:
+            if not _gtk_alive["ok"]:
+                return
+            def _guarded() -> bool:
+                if _gtk_alive["ok"]:
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                return False
+            GLib.idle_add(_guarded)
+
+        def get_gtk_texture(icon_key: str) -> Optional[Any]:
+            curr_cfg = SettingsManager.load()
+            sim_fail = curr_cfg.get("dev_mode", False) and curr_cfg.get("sim_missing_assets", False)
+            if sim_fail:
+                return None
+            if icon_key in win._icon_textures:
+                return win._icon_textures[icon_key]
+            path = get_asset_icon_path(icon_key, root_dir=app.root_dir, prefer_svg=False)
+            if not path:
+                return None
+            try:
+                tex = Gdk.Texture.new_from_filename(path)
+                win._icon_textures[icon_key] = tex
+                return tex
+            except Exception:
+                return None
+
+        header_bar = Gtk.HeaderBar()
+        header_bar.add_css_class("reely-headerbar")
+        header_bar.set_show_title_buttons(True)
+        hb_title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hb_title_box.set_valign(Gtk.Align.CENTER)
+        hb_logo_tex = get_gtk_texture("reely_logo") or get_gtk_texture("system")
+        if hb_logo_tex is not None:
+            hb_logo_pic = Gtk.Image.new_from_paintable(hb_logo_tex)
+            hb_logo_pic.set_pixel_size(24)
+            hb_title_box._logo_tex = hb_logo_tex
+            hb_title_box.append(hb_logo_pic)
+        hb_title_lbl = Gtk.Label(label="Reely")
+        hb_title_lbl.add_css_class("headerbar-title")
+        hb_title_box.append(hb_title_lbl)
+        header_bar.set_title_widget(hb_title_box)
+        win.set_titlebar(header_bar)
+
+        def make_gtk_section_header(title_text: str, section_key: str) -> Any:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            ico_key = SECTION_ICON_KEY.get(section_key, "system")
+            tex = get_gtk_texture(ico_key)
+            if tex is not None:
+                img = Gtk.Image.new_from_paintable(tex)
+                img.set_pixel_size(22)
+                row._icon_texture = tex
+                row._icon_image = img
+                row.append(img)
+            lbl = Gtk.Label(label=title_text, xalign=0)
+            lbl.add_css_class("section-header")
+            row.append(lbl)
+            return row
+
+        def make_gtk_subcard(title_text: str = "") -> Any:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.add_css_class("sub-card")
+            if title_text:
+                t_lbl = Gtk.Label(label=title_text, xalign=0)
+                t_lbl.add_css_class("sub-card-title")
+                card.append(t_lbl)
+            return card
+
+        def make_gtk_sidebar_button(
+            label_text: str,
+            icon_key: str,
+            css_class: str,
+            expand: bool = True,
+        ) -> Any:
+            btn = Gtk.Button()
+            btn.add_css_class(css_class)
+            if not expand:
+                btn.set_hexpand(False)
+                btn.set_halign(Gtk.Align.START)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            tex = get_gtk_texture(icon_key)
+            if tex is not None:
+                img = Gtk.Image.new_from_paintable(tex)
+                img.set_pixel_size(16)
+                btn._icon_texture = tex
+                btn._icon_image = img
+                box.append(img)
+            lbl = Gtk.Label(label=label_text, xalign=0)
+            lbl.set_hexpand(expand)
+            box.append(lbl)
+            btn._lbl = lbl
+            btn.set_child(box)
+            return btn
+
+        def make_gtk_action_button(
+            label_text: str,
+            icon_key: str,
+            css_class: str = "action-btn",
+        ) -> Any:
+            return make_gtk_sidebar_button(label_text, icon_key, css_class, expand=False)
+
+        def append_gtk_ribbon(parent: Any, *buttons: Any, sep: bool = True) -> Any:
+            if sep:
+                divider = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+                divider.add_css_class("panel-sep")
+                parent.append(divider)
+            ribbon = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            ribbon.set_halign(Gtk.Align.START)
+            for b in buttons:
+                b.set_hexpand(False)
+                ribbon.append(b)
+            parent.append(ribbon)
+            return ribbon
+
+        outer_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        win.set_child(outer_vbox)
+
+        main_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        main_hbox.set_vexpand(True)
+        outer_vbox.append(main_hbox)
+
+        # -------------------------------------------------------------
+        # 1. LEFT SIDEBAR (Hierarchical Category Navigation)
+        # -------------------------------------------------------------
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sidebar.set_size_request(235, -1)
+        sidebar.add_css_class("sidebar-box")
+        main_hbox.append(sidebar)
+
+        brand_home_btn = Gtk.Button()
+        brand_home_btn.add_css_class("sidebar-brand-btn")
+        brand_home_btn.set_tooltip_text("Return to Reely Dashboard")
+        brand_home_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sys_tex = get_gtk_texture("reely_logo") or get_gtk_texture("system")
+        if sys_tex is not None:
+            logo_img = Gtk.Image.new_from_paintable(sys_tex)
+            logo_img.set_pixel_size(28)
+            win._icon_texture = sys_tex
+            sidebar._logo_img = logo_img
+            hdr_row.append(logo_img)
+
+        title_lbl = Gtk.Label(label="REELY", xalign=0)
+        title_lbl.add_css_class("sidebar-title")
+        hdr_row.append(title_lbl)
+        brand_home_vbox.append(hdr_row)
+
+        sub_lbl = Gtk.Label(label="ANALOG TAPE SUITE", xalign=0)
+        sub_lbl.add_css_class("sidebar-sub")
+        brand_home_vbox.append(sub_lbl)
+        brand_home_btn.set_child(brand_home_vbox)
+        brand_home_btn.connect("clicked", lambda *_: switch_section("dashboard"))
+        sidebar.append(brand_home_btn)
+
+        # -------------------------------------------------------------
+        # 2. CENTER WORKSPACE AREA (Deep Red Aurora + Category Header + Stack)
+        # -------------------------------------------------------------
+        center_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        center_box.add_css_class("aurora-workspace")
+        center_box.set_hexpand(True)
+        center_box.set_vexpand(True)
+        main_hbox.append(center_box)
+
+        # Top Category Context Banner + Live NBSC+ Volume + Clickable Global Calibration Badge + Horizontal Sub-Tool Pills
+        nbsc_live_holder: Dict[str, Any] = {"ui": None}
+        cat_hdr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        cat_hdr_box.add_css_class("cat-header-card")
+        cat_top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cat_hdr_title = Gtk.Label(label="Data & Archival", xalign=0)
+        cat_hdr_title.set_hexpand(True)
+        cat_hdr_title.add_css_class("cat-title")
+
+        _gtk_vol_cfg = SettingsManager.load()
+        _gtk_init_vol = max(0, min(100, int(_gtk_vol_cfg.get("live_nbsc_volume", 80))))
+        _gtk_init_muted = bool(_gtk_vol_cfg.get("live_nbsc_muted", False))
+        _gtk_vol_state: Dict[str, Any] = {"vol": _gtk_init_vol, "muted": _gtk_init_muted, "guard": False}
+
+        gtk_vol_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        gtk_vol_box.add_css_class("vol-badge-box")
+        gtk_vol_box.set_valign(Gtk.Align.CENTER)
+        gtk_vol_box.set_halign(Gtk.Align.END)
+
+        gtk_vol_mute_btn = Gtk.Button()
+        gtk_vol_mute_btn.add_css_class("vol-mute-btn")
+        if _gtk_init_muted:
+            gtk_vol_mute_btn.add_css_class("vol-mute-muted")
+        gtk_vol_mute_btn.set_tooltip_text("Mute / Unmute Live NBSC+ Stream Audio")
+        _gtk_vol_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        _gtk_vol_btn_box.set_valign(Gtk.Align.CENTER)
+        _init_vol_ico_key = (
+            "volume_none"
+            if (_gtk_init_muted or int(_gtk_init_vol) == 0)
+            else ("volume_low" if int(_gtk_init_vol) <= 45 else "volume_high")
+        )
+        _gtk_vol_ico_img = Gtk.Image()
+        _gtk_vol_ico_img.set_pixel_size(14)
+        _init_vol_tex = get_gtk_texture(_init_vol_ico_key)
+        if _init_vol_tex is not None:
+            _gtk_vol_ico_img.set_from_paintable(_init_vol_tex)
+            _gtk_vol_ico_img.set_visible(True)
+        else:
+            _gtk_vol_ico_img.set_visible(False)
+        _gtk_vol_btn_lbl = Gtk.Label(label=("MUTE" if _gtk_init_muted else "VOL"))
+        _gtk_vol_btn_box.append(_gtk_vol_ico_img)
+        _gtk_vol_btn_box.append(_gtk_vol_btn_lbl)
+        gtk_vol_mute_btn.set_child(_gtk_vol_btn_box)
+
+        gtk_vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 100.0, 1.0)
+        gtk_vol_scale.add_css_class("vol-scale")
+        gtk_vol_scale.set_draw_value(False)
+        gtk_vol_scale.set_digits(0)
+        gtk_vol_scale.set_size_request(96, -1)
+        gtk_vol_scale.set_valign(Gtk.Align.CENTER)
+        gtk_vol_scale.set_tooltip_text("Live NBSC+ Stream Volume (0-100%)")
+        _gtk_vol_state["guard"] = True
+        gtk_vol_scale.set_value(float(_gtk_init_vol))
+        _gtk_vol_state["guard"] = False
+
+        gtk_vol_pct_lbl = Gtk.Label(label=("MUTE" if _gtk_init_muted else f"{_gtk_init_vol}%"), xalign=1.0)
+        gtk_vol_pct_lbl.add_css_class("vol-pct-lbl")
+        gtk_vol_pct_lbl.add_css_class("telemetry-mono")
+        gtk_vol_pct_lbl.set_width_chars(4)
+
+        def _sync_gtk_vol_widgets() -> None:
+            m = bool(_gtk_vol_state["muted"])
+            v = int(_gtk_vol_state["vol"])
+            _gtk_vol_btn_lbl.set_text("MUTE" if m else "VOL")
+            _ico_k = "volume_none" if (m or v == 0) else ("volume_low" if v <= 45 else "volume_high")
+            _tex = get_gtk_texture(_ico_k)
+            if _tex is not None:
+                gtk_vol_mute_btn._vol_tex = _tex
+                _gtk_vol_ico_img.set_from_paintable(_tex)
+                _gtk_vol_ico_img.set_visible(True)
+            if m:
+                gtk_vol_mute_btn.add_css_class("vol-mute-muted")
+            else:
+                gtk_vol_mute_btn.remove_css_class("vol-mute-muted")
+            gtk_vol_pct_lbl.set_text("MUTE" if m else f"{v}%")
+
+        def _on_gtk_vol_changed(*_args: Any) -> None:
+            if _gtk_vol_state["guard"]:
+                return
+            pct = max(0, min(100, int(round(float(gtk_vol_scale.get_value())))))
+            _gtk_vol_state["vol"] = pct
+            _sync_gtk_vol_widgets()
+            if nbsc_live_holder["ui"] is not None:
+                nbsc_live_holder["ui"]["set_volume_pct"](pct)
+            else:
+                bridge.update_setting("live_nbsc_volume", pct)
+                bridge.set_live_audio_controls(pct / 100.0, _gtk_vol_state["muted"])
+
+        def _on_gtk_mute_clicked(*_args: Any) -> None:
+            _gtk_vol_state["muted"] = not _gtk_vol_state["muted"]
+            _sync_gtk_vol_widgets()
+            if nbsc_live_holder["ui"] is not None:
+                nbsc_live_holder["ui"]["set_muted"](_gtk_vol_state["muted"])
+            else:
+                bridge.update_setting("live_nbsc_muted", _gtk_vol_state["muted"])
+                bridge.set_live_audio_controls(_gtk_vol_state["vol"] / 100.0, _gtk_vol_state["muted"])
+
+        gtk_vol_scale.connect("value-changed", _on_gtk_vol_changed)
+        gtk_vol_mute_btn.connect("clicked", _on_gtk_mute_clicked)
+        gtk_vol_box.append(gtk_vol_mute_btn)
+        gtk_vol_box.append(gtk_vol_scale)
+        gtk_vol_box.append(gtk_vol_pct_lbl)
+
+        gtk_cal_badge_btn = Gtk.Button(label="CAL: STALE - Recalibrate Recommended")
+        gtk_cal_badge_btn.add_css_class("cal-badge-btn")
+        gtk_cal_badge_btn.add_css_class("cal-badge-stale")
+        gtk_cal_badge_btn.add_css_class("telemetry-mono")
+        gtk_cal_badge_btn.set_halign(Gtk.Align.END)
+        gtk_cal_badge_btn.connect("clicked", lambda *_: switch_section("calibration"))
+        cat_top_row.append(cat_hdr_title)
+        cat_top_row.append(gtk_vol_box)
+        cat_top_row.append(gtk_cal_badge_btn)
+        cat_hdr_sub = Gtk.Label(label="", xalign=0)
+        cat_hdr_sub.add_css_class("muted-text")
+        cat_pills_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        cat_hdr_box.append(cat_top_row)
+        cat_hdr_box.append(cat_hdr_sub)
+        cat_hdr_box.append(cat_pills_box)
+        center_box.append(cat_hdr_box)
+
+        # Scrollable Top Diagnostic & Recovery Panel (Revealed when issues exist)
+        diag_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        diag_panel.add_css_class("diag-banner")
+        diag_panel.set_visible(False)
+
+        diag_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        diag_hdr_lbl = Gtk.Label(
+            label="Diagnostic & Recovery Mode -- Environment Issues Detected", xalign=0
+        )
+        diag_hdr_lbl.add_css_class("section-header")
+        diag_hdr_row.append(diag_hdr_lbl)
+        diag_panel.append(diag_hdr_row)
+
+        diag_sub_lbl = Gtk.Label(
+            label="Review the detected missing dependencies, binaries, or broken asset paths below:",
+            xalign=0,
+        )
+        diag_sub_lbl.add_css_class("muted-text")
+        diag_panel.append(diag_sub_lbl)
+
+        diag_issue_scroll = Gtk.ScrolledWindow()
+        diag_issue_scroll.set_min_content_height(110)
+        diag_issue_scroll.set_max_content_height(160)
+        diag_issue_tv = Gtk.TextView()
+        diag_issue_tv.set_editable(False)
+        diag_issue_tv.set_monospace(True)
+        diag_issue_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        diag_issue_buf = diag_issue_tv.get_buffer()
+        diag_issue_scroll.set_child(diag_issue_tv)
+        diag_panel.append(diag_issue_scroll)
+
+        diag_action_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_diag_run_as_is = Gtk.Button(label="Run As-Is")
+        btn_diag_run_as_is.add_css_class("secondary-btn")
+        btn_diag_resolve = Gtk.Button(label="Resolve Missing Requirements")
+        btn_diag_resolve.add_css_class("action-btn")
+        btn_diag_quit = Gtk.Button(label="Quit")
+        btn_diag_quit.add_css_class("danger-btn")
+        diag_action_row.append(btn_diag_run_as_is)
+        diag_action_row.append(btn_diag_resolve)
+        diag_action_row.append(btn_diag_quit)
+        diag_panel.append(diag_action_row)
+
+        center_box.append(diag_panel)
+
+        # Mode-Exclusive Prompt Card
+        prompt_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        prompt_card.add_css_class("prompt-card")
+        prompt_card.set_visible(False)
+
+        prompt_lbl = Gtk.Label(label="", xalign=0)
+        prompt_lbl.set_wrap(True)
+        prompt_card.append(prompt_lbl)
+
+        prompt_btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        prompt_card.append(prompt_btn_row)
+
+        prompt_text_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        prompt_entry = Gtk.Entry()
+        prompt_entry.set_hexpand(True)
+        prompt_submit_btn = Gtk.Button(label="Submit")
+        prompt_submit_btn.add_css_class("action-btn")
+        prompt_text_row.append(prompt_entry)
+        prompt_text_row.append(prompt_submit_btn)
+        prompt_card.append(prompt_text_row)
+
+        center_box.append(prompt_card)
+
+        stack = Gtk.Stack()
+        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        stack.set_transition_duration(90)
+        stack.set_vexpand(True)
+        stack.set_hexpand(True)
+        center_box.append(stack)
+
+        # -------------------------------------------------------------
+        # 3. RIGHT-SIDE COLLAPSIBLE TERMINAL PIPELINE DRAWER
+        # -------------------------------------------------------------
+        pipeline_drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pipeline_drawer.set_size_request(330, -1)
+        pipeline_drawer.add_css_class("pipeline-drawer")
+        pipeline_drawer.set_visible(False)
+        main_hbox.append(pipeline_drawer)
+
+        pipe_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pipe_title = Gtk.Label(label="SIDE TERMINAL PIPELINE", xalign=0)
+        pipe_title.set_hexpand(True)
+        pipe_close_btn = Gtk.Button(label="[x] Hide")
+        pipe_close_btn.add_css_class("secondary-btn")
+        pipe_hdr.append(pipe_title)
+        pipe_hdr.append(pipe_close_btn)
+        pipeline_drawer.append(pipe_hdr)
+
+        pipe_scroll = Gtk.ScrolledWindow()
+        pipe_scroll.set_vexpand(True)
+        pipe_tv = Gtk.TextView()
+        pipe_tv.set_editable(False)
+        pipe_tv.set_monospace(True)
+        pipe_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        pipe_buf = pipe_tv.get_buffer()
+        pipe_scroll.set_child(pipe_tv)
+        pipeline_drawer.append(pipe_scroll)
+
+        # -------------------------------------------------------------
+        # 4. GLOBAL SQUELCH SNACKBAR + BOTTOM STATUS BAR
+        # -------------------------------------------------------------
+        dcd_snackbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        dcd_snackbar.add_css_class("dcd-snackbar")
+        dcd_snackbar.set_cursor_from_name("pointer")
+        dcd_snackbar.set_visible(False)
+
+        dcd_snack_badge = Gtk.Label(label="DCD ARMED")
+        dcd_snack_badge.add_css_class("dcd-snack-badge")
+        dcd_snackbar.append(dcd_snack_badge)
+
+        dcd_snack_lbl = Gtk.Label(label="DCD Armed: Listening for pilot tone...", xalign=0)
+        dcd_snack_lbl.set_hexpand(True)
+        dcd_snack_lbl.add_css_class("dcd-snack-text")
+        dcd_snack_lbl.add_css_class("telemetry-mono")
+        dcd_snackbar.append(dcd_snack_lbl)
+
+        dcd_snack_hint = Gtk.Label(label="Open Tape Transport > Record ->", xalign=1)
+        dcd_snack_hint.add_css_class("dcd-snack-hint")
+        dcd_snackbar.append(dcd_snack_hint)
+        outer_vbox.append(dcd_snackbar)
+
+        bottom_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        outer_vbox.append(bottom_bar)
+
+        status_lbl = Gtk.Label(label="Ready. Select a category from the left sidebar.", xalign=0)
+        status_lbl.set_hexpand(True)
+        status_lbl.add_css_class("status-bar")
+        bottom_bar.append(status_lbl)
+
+        dcd_badge = Gtk.Label(label="DCD: OFF")
+        dcd_badge.add_css_class("dcd-badge-off")
+        dcd_badge.add_css_class("telemetry-mono")
+        bottom_bar.append(dcd_badge)
+
+        # Cassette Activity Indicator Badge (wired to cassette_icon.png/.svg)
+        activity_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        activity_box.add_css_class("activity-badge")
+        activity_box.set_visible(False)
+        cas_tex = get_gtk_texture("cassette")
+        if cas_tex is not None:
+            cas_img = Gtk.Image.new_from_paintable(cas_tex)
+            cas_img.set_pixel_size(18)
+            activity_box._icon_texture = cas_tex  # Anchor on widget
+            activity_box._icon_image = cas_img
+            activity_box.append(cas_img)
+        activity_txt_lbl = Gtk.Label(label="ACTIVE: Processing...")
+        activity_box.append(activity_txt_lbl)
+        bottom_bar.append(activity_box)
+
+        def set_busy_indicator(is_busy: bool, label_text: str) -> None:
+            def _do() -> bool:
+                if not _gtk_alive["ok"]:
+                    return False
+                if is_busy:
+                    activity_txt_lbl.set_text(f"ACTIVE: {label_text}")
+                    activity_box.set_visible(True)
+                else:
+                    activity_box.set_visible(False)
+                return False
+            GLib.idle_add(_do)
+
+        def append_log(msg: str) -> None:
+            def _do() -> bool:
+                if not _gtk_alive["ok"]:
+                    return False
+                end_iter = pipe_buf.get_end_iter()
+                pipe_buf.insert(end_iter, msg)
+                return False
+            GLib.idle_add(_do)
+
+        def set_status(msg: str) -> None:
+            def _do() -> bool:
+                if not _gtk_alive["ok"]:
+                    return False
+                status_lbl.set_text(msg)
+                return False
+            GLib.idle_add(_do)
+
+        prompt_reply_q: "queue.Queue[str]" = queue.Queue()
+        dynamic_btns: List[Any] = []
+
+        def ask_prompt(question: str, default: str) -> str:
+            def _show() -> bool:
+                prompt_lbl.set_text(question)
+                for b in list(dynamic_btns):
+                    prompt_btn_row.remove(b)
+                dynamic_btns.clear()
+
+                mode, btn_specs = classify_prompt(question)
+                if mode == "buttons":
+                    prompt_text_row.set_visible(False)
+                    prompt_btn_row.set_visible(True)
+                    for idx_b, (b_label, b_val) in enumerate(btn_specs):
+                        btn = Gtk.Button(label=b_label)
+                        btn.add_css_class("action-btn" if idx_b == 0 else "secondary-btn")
+                        btn.connect("clicked", lambda _b, v=b_val: prompt_reply_q.put(v))
+                        prompt_btn_row.append(btn)
+                        dynamic_btns.append(btn)
+                else:
+                    prompt_btn_row.set_visible(False)
+                    prompt_text_row.set_visible(True)
+                    prompt_entry.set_text(default)
+
+                prompt_card.set_visible(True)
+                return False
+
+            GLib.idle_add(_show)
+            ans = prompt_reply_q.get()
+            GLib.idle_add(lambda: (prompt_card.set_visible(False), False)[1])
+            return ans
+
+        def _submit_text_prompt(*_: Any) -> None:
+            val = prompt_entry.get_text().strip()
+            prompt_reply_q.put(val if val else "y")
+
+        prompt_submit_btn.connect("clicked", _submit_text_prompt)
+        prompt_entry.connect("activate", _submit_text_prompt)
+
+        state_files: Dict[str, List[str]] = {
+            "to_convert": [],
+            "text_files": [],
+            "text_wavs": [],
+            "modern_audio": [],
+            "sid_files": [],
+            "videos": [],
+            "images": [],
+            "retro": [],
+            "export": [],
+            "rx": [],
+        }
+        prof_keys = list(PROFILES.keys())
+        prof_labels = [PROFILES[k]["name"] for k in prof_keys]
+        advanced_widgets: List[Any] = []
+
+        # VIEW 1 (CORE PRIORITY 1): Offline Text & Data Storage (Block-Parsing)
+        v_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        v_txt.add_css_class("card-panel")
+        v_txt.append(make_gtk_section_header("Offline Text & Data Storage (Two-Way FSK Block-Parsing)", "text_storage"))
+        d_txt = Gtk.Label(
+            label=(
+                "Primary Feature: Encode raw text (via the text box below or a .txt/.md file from 'Formatted/Loop_folder/') "
+                "into modulated FSK audio blocks (.wav), or decode a modulated .wav back into plain text in the console."
+            ),
+            xalign=0,
+        )
+        d_txt.add_css_class("muted-text")
+        d_txt.set_wrap(True)
+        v_txt.append(d_txt)
+
+        txt_src_card = make_gtk_subcard("TEXT / MARKDOWN SOURCE & BLOCK SIZE")
+        txt_meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        txt_meta_row.append(Gtk.Label(label="Doc Name:"))
+        txt_doc_entry = Gtk.Entry()
+        txt_doc_entry.set_text("offline_note.txt")
+        txt_doc_entry.set_hexpand(True)
+        txt_meta_row.append(txt_doc_entry)
+        txt_meta_row.append(Gtk.Label(label="Block Size (Bytes):"))
+        txt_blk_spin = Gtk.SpinButton.new_with_range(64, 2048, 64)
+        txt_blk_spin.set_value(256)
+        txt_blk_spin.add_css_class("telemetry-mono")
+        txt_meta_row.append(txt_blk_spin)
+        txt_src_card.append(txt_meta_row)
+
+        txt_in_scroll = Gtk.ScrolledWindow()
+        txt_in_scroll.set_min_content_height(85)
+        txt_in_tv = Gtk.TextView()
+        txt_in_tv.set_monospace(True)
+        txt_in_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        txt_in_buf = txt_in_tv.get_buffer()
+        txt_in_scroll.set_child(txt_in_tv)
+        txt_src_card.append(txt_in_scroll)
+        v_txt.append(txt_src_card)
+
+        txt_wav_card = make_gtk_subcard("MODULATED FSK WAV DECODER & FILE SOURCE")
+        txt_dd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        txt_dd_row.append(Gtk.Label(label=".txt/.md File:", xalign=0))
+        txt_file_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        txt_file_dd.set_hexpand(True)
+        txt_dd_row.append(txt_file_dd)
+        txt_dd_row.append(Gtk.Label(label="Modulated WAV:", xalign=0))
+        txt_wav_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        txt_wav_dd.set_hexpand(True)
+        txt_dd_row.append(txt_wav_dd)
+        txt_wav_card.append(txt_dd_row)
+        v_txt.append(txt_wav_card)
+
+        btn_txt_enc_box = make_gtk_action_button("Encode Text Box -> FSK WAV", "code_block", "action-btn")
+        btn_txt_enc_file = make_gtk_action_button("Encode Selected .txt/.md -> FSK WAV", "circle_dots", "secondary-btn")
+        btn_txt_dec_wav = make_gtk_action_button("Decode Selected WAV -> Plain Text Console", "checkmark", "action-btn")
+        append_gtk_ribbon(v_txt, btn_txt_enc_box, btn_txt_enc_file, btn_txt_dec_wav)
+
+        txt_out_scroll = Gtk.ScrolledWindow()
+        txt_out_scroll.set_vexpand(True)
+        txt_out_tv = Gtk.TextView()
+        txt_out_tv.set_editable(False)
+        txt_out_tv.set_monospace(True)
+        txt_out_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        txt_out_buf = txt_out_tv.get_buffer()
+        txt_out_scroll.set_child(txt_out_tv)
+        v_txt.append(txt_out_scroll)
+        stack.add_named(v_txt, "text_storage")
+
+        def set_gtk_text_console(val: str) -> None:
+            def _do() -> bool:
+                txt_out_buf.set_text(val)
+                return False
+            GLib.idle_add(_do)
+
+        # VIEW 2 (CORE PRIORITY 2): The "Mystery Cassette" Inspection Sandbox
+        v_sand = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        v_sand.add_css_class("card-panel")
+        v_sand.append(make_gtk_section_header("The 'Mystery Cassette' Inspection Sandbox (Safe Header Parser)", "sandbox"))
+        d_sand = Gtk.Label(
+            label=(
+                "Safe Header Parsing: Auto-boot and auto-execution are strictly disabled when loading a cassette .wav. "
+                "Click '1. Load & Inspect Cassette WAV Header' to identify the payload (Type: Raw Text, Type: SID Audio, "
+                "or Type: C64 Game Executable), then manually confirm an action below."
+            ),
+            xalign=0,
+        )
+        d_sand.add_css_class("muted-text")
+        d_sand.set_wrap(True)
+        v_sand.append(d_sand)
+
+        sand_card = make_gtk_subcard("HEADER INSPECTION & MANUAL PAYLOAD CONFIRMATION")
+        sand_wav_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        sand_card.append(sand_wav_dd)
+
+        btn_sand_inspect = make_gtk_action_button(
+            "1. Load & Inspect Cassette WAV Header", "shield", "action-btn"
+        )
+        append_gtk_ribbon(sand_card, btn_sand_inspect)
+
+        btn_sand_parse_txt = make_gtk_action_button("Confirm: Parse Text", "code_block", "secondary-btn")
+        btn_sand_play_sid = make_gtk_action_button("Confirm: Play SID", "music", "secondary-btn")
+        btn_sand_extract = make_gtk_action_button("Confirm: Extract Files", "checkmark", "secondary-btn")
+        btn_sand_boot_game = make_gtk_action_button("Confirm: Boot Game", "joystick_alt", "secondary-btn")
+        btn_sand_decode_nbsc = make_gtk_action_button("Confirm: Decode NBSC", "video", "secondary-btn")
+        btn_sand_play_retro = make_gtk_action_button("Confirm: Play Retro Tape", "play_icon", "secondary-btn")
+        append_gtk_ribbon(
+            sand_card,
+            btn_sand_parse_txt,
+            btn_sand_play_sid,
+            btn_sand_extract,
+            btn_sand_boot_game,
+            btn_sand_decode_nbsc,
+            btn_sand_play_retro,
+            sep=False,
+        )
+        v_sand.append(sand_card)
+
+        sand_scroll = Gtk.ScrolledWindow()
+        sand_scroll.set_vexpand(True)
+        sand_tv = Gtk.TextView()
+        sand_tv.set_editable(False)
+        sand_tv.set_monospace(True)
+        sand_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sand_buf = sand_tv.get_buffer()
+        sand_scroll.set_child(sand_tv)
+        v_sand.append(sand_scroll)
+        stack.add_named(v_sand, "sandbox")
+
+        def set_gtk_sandbox_report(val: str) -> None:
+            def _do() -> bool:
+                sand_buf.set_text(val)
+                return False
+            GLib.idle_add(_do)
+
+        # VIEW 3 (CORE PRIORITY 3): 4-Stage Filtered Audio -> MIDI -> Retro 3-Voice C64 SID Translator
+        v_mtrans = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        v_mtrans.add_css_class("card-panel")
+        v_mtrans.append(make_gtk_section_header("Multi-Stage Filtered Audio -> MIDI -> 3-Voice C64 SID Music Translator", "music_trans"))
+        d_mtrans = Gtk.Label(
+            label=(
+                "4-Stage Pipeline: (1) File Parsing -> (2) Multi-Stage Bandwidth Filtering (27-4250 Hz, "
+                "full A0-C8 acoustic spectrum) -> (3) Polyphonic MIDI Extraction -> (4) 3-Voice MOS 6581 SID Generation."
+            ),
+            xalign=0,
+        )
+        d_mtrans.add_css_class("muted-text")
+        d_mtrans.set_wrap(True)
+        v_mtrans.append(d_mtrans)
+
+        mtrans_src_card = make_gtk_subcard("SOURCE AUDIO / MIDI & HARDWARE STRESS MODE")
+        mtrans_src_card.append(Gtk.Label(label="Select Modern Audio or MIDI File (.wav, .mp3, .flac, .ogg, .mp4, .mid):", xalign=0))
+        mtrans_audio_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        mtrans_src_card.append(mtrans_audio_dd)
+
+        _gtk_init_cfg = SettingsManager.load()
+        mtrans_exp = Gtk.Expander(label="Advanced SID & MIDI Transcription Options")
+        mtrans_exp.set_expanded(False)
+        mtrans_exp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        mtrans_title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mtrans_title_row.append(Gtk.Label(label="SID Track Title:"))
+        mtrans_title_entry = Gtk.Entry()
+        mtrans_title_entry.set_placeholder_text("Custom C64 3-Voice SID Title")
+        mtrans_title_entry.set_hexpand(True)
+        mtrans_title_row.append(mtrans_title_entry)
+
+        mtrans_title_row.append(Gtk.Label(label="Max Conv (s):"))
+        mtrans_conv_adj = Gtk.Adjustment(value=float(_gtk_init_cfg.get("music_conversion_max_duration", 120)), lower=10, upper=600, step_increment=10, page_increment=30)
+        mtrans_conv_spin = Gtk.SpinButton(adjustment=mtrans_conv_adj, climb_rate=1, digits=0)
+        mtrans_conv_spin.add_css_class("telemetry-mono")
+        mtrans_title_row.append(mtrans_conv_spin)
+
+        mtrans_title_row.append(Gtk.Label(label="Playback (s):"))
+        mtrans_play_adj = Gtk.Adjustment(value=float(_gtk_init_cfg.get("sid_playback_duration", 60)), lower=5, upper=600, step_increment=5, page_increment=15)
+        mtrans_play_spin = Gtk.SpinButton(adjustment=mtrans_play_adj, climb_rate=1, digits=0)
+        mtrans_play_spin.add_css_class("telemetry-mono")
+        mtrans_title_row.append(mtrans_play_spin)
+        mtrans_exp_box.append(mtrans_title_row)
+
+        mtrans_checks_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        mtrans_omni_chk = Gtk.CheckButton(label="Omni-Transcription (Voice-to-MIDI)")
+        mtrans_omni_chk.set_active(bool(_gtk_init_cfg.get("omni_mode", False)))
+        mtrans_omni_chk.set_tooltip_text("Bypass HPSS drum separation and feed 100% of raw mixed audio (including vocals & drums) directly into the CQT pitch-tracker")
+        mtrans_checks_row.append(mtrans_omni_chk)
+        mtrans_exp_box.append(mtrans_checks_row)
+
+        # Legato Note Smoothing & Transient Blip Filter Row (Tweakable in GUI & Settings)
+        mtrans_legato_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mtrans_legato_row.append(Gtk.Label(label="Legato Merge Gap (ms):"))
+        mtrans_legato_adj = Gtk.Adjustment(
+            value=float(_gtk_init_cfg.get("legato_gap_ms", 80)),
+            lower=0,
+            upper=300,
+            step_increment=5,
+            page_increment=20,
+        )
+        mtrans_legato_spin = Gtk.SpinButton(adjustment=mtrans_legato_adj, climb_rate=1, digits=0)
+        mtrans_legato_spin.add_css_class("telemetry-mono")
+        mtrans_legato_row.append(mtrans_legato_spin)
+
+        mtrans_legato_row.append(Gtk.Label(label="Min Blip Filter (ms):"))
+        mtrans_blip_adj = Gtk.Adjustment(
+            value=float(_gtk_init_cfg.get("min_blip_duration_ms", 30)),
+            lower=0,
+            upper=200,
+            step_increment=5,
+            page_increment=10,
+        )
+        mtrans_blip_spin = Gtk.SpinButton(adjustment=mtrans_blip_adj, climb_rate=1, digits=0)
+        mtrans_blip_spin.add_css_class("telemetry-mono")
+        mtrans_legato_row.append(mtrans_blip_spin)
+
+        mtrans_legato_hint = Gtk.Label(
+            label="(Merges same-pitch gaps <= gap ms; drops transient blips < min ms; Auto HDR Sweep <=500 loops)",
+            xalign=0,
+        )
+        mtrans_legato_hint.add_css_class("muted-text")
+        mtrans_legato_row.append(mtrans_legato_hint)
+        mtrans_exp_box.append(mtrans_legato_row)
+        mtrans_exp.set_child(mtrans_exp_box)
+        mtrans_src_card.append(mtrans_exp)
+
+        # Hardware Stress Mode Selector Row ([Safe], [Stressful], [Damaging])
+        gtk_stress_state = {"mode": HardwareStressMode.normalize(_gtk_init_cfg.get("sid_stress_mode", "safe"))}
+        stress_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        stress_hdr_lbl = Gtk.Label(label="Hardware Stress Mode:", xalign=0)
+        stress_hdr_lbl.add_css_class("sidebar-title")
+        stress_bar.append(stress_hdr_lbl)
+
+        gtk_stress_btns: Dict[str, Any] = {}
+        stress_icon_map = {
+            "safe": "shield",
+            "stressful": "volume_knob",
+            "damaging": "skull_alt",
+        }
+        stress_active_css = {
+            "safe": "stress-safe-active",
+            "stressful": "stress-stressful-active",
+            "damaging": "stress-damaging-active",
+        }
+
+        stress_desc_lbl = Gtk.Label(label="", xalign=0)
+        stress_desc_lbl.add_css_class("muted-text")
+        stress_desc_lbl.set_wrap(True)
+
+        def set_gtk_stress_mode(mode_key: str) -> None:
+            norm_k = HardwareStressMode.normalize(mode_key)
+            gtk_stress_state["mode"] = norm_k
+            prof_d = HardwareStressMode.get_profile(norm_k)
+            stress_desc_lbl.set_text(f"{prof_d['label']} Mode: {prof_d['description']}")
+            for k, btn_w in gtk_stress_btns.items():
+                for cls_name in stress_active_css.values():
+                    btn_w.remove_css_class(cls_name)
+                if k == norm_k:
+                    btn_w.add_css_class(stress_active_css[k])
+
+        for s_key in HardwareStressMode.ALL_MODES:
+            s_prof = HardwareStressMode.get_profile(s_key)
+            s_btn = make_gtk_action_button(s_prof["label"], stress_icon_map[s_key], "stress-btn")
+            s_btn.connect("clicked", lambda _b, mk=s_key: set_gtk_stress_mode(mk))
+            stress_bar.append(s_btn)
+            gtk_stress_btns[s_key] = s_btn
+
+        set_gtk_stress_mode(gtk_stress_state["mode"])
+        mtrans_src_card.append(stress_bar)
+        mtrans_src_card.append(stress_desc_lbl)
+        v_mtrans.append(mtrans_src_card)
+
+        # Iterative 4-Stage Conversion Progress Bar Card (File Parsing -> Filtering -> MIDI Extraction -> SID Generation)
+        mtrans_prog_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        mtrans_prog_card.add_css_class("progress-card")
+        mtrans_prog_lbl = Gtk.Label(
+            label="Conversion Stage: Idle (0%) -- Ready: File Parsing -> Filtering -> MIDI Extraction -> SID Generation",
+            xalign=0,
+        )
+        mtrans_prog_lbl.add_css_class("progress-stage-label")
+        mtrans_prog_lbl.add_css_class("telemetry-mono")
+        mtrans_prog_lbl.set_wrap(True)
+        mtrans_prog_bar = Gtk.ProgressBar()
+        mtrans_prog_bar.set_fraction(0.0)
+        mtrans_prog_bar.set_show_text(False)
+        mtrans_prog_card.append(mtrans_prog_lbl)
+        mtrans_prog_card.append(mtrans_prog_bar)
+        v_mtrans.append(mtrans_prog_card)
+
+        def update_gtk_progress(fraction: float, stage_text: str) -> None:
+            def _do() -> bool:
+                clamped = max(0.0, min(1.0, float(fraction)))
+                pct = int(round(clamped * 100.0))
+                mtrans_prog_bar.set_fraction(clamped)
+                mtrans_prog_lbl.set_text(f"[{pct:3d}%] {stage_text}")
+                return False
+            GLib.idle_add(_do)
+
+        mtrans_pipe_card = make_gtk_subcard("EXTRACTION & 3-VOICE C64 SID PIPELINE")
+        mtrans_pipe_card.append(Gtk.Label(label="Playable .sid Files in 'Formatted/Music/':", xalign=0))
+        mtrans_sid_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        mtrans_pipe_card.append(mtrans_sid_dd)
+
+        mtrans_blocks_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mtrans_blocks_row.set_halign(Gtk.Align.START)
+
+        # Block 1 (Modern): Extract Audio -> MIDI + Keep Extracted MIDI
+        mtrans_modern_block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        mtrans_modern_block.add_css_class("mtrans-block")
+        modern_blk_hdr = Gtk.Label(label="BLOCK 1: MODERN (MIDI EXTRACTION)", xalign=0)
+        modern_blk_hdr.add_css_class("mtrans-block-title")
+        mtrans_modern_block.append(modern_blk_hdr)
+
+        modern_ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        modern_ctrl_row.set_halign(Gtk.Align.START)
+        btn_mtrans_midi_only = make_gtk_action_button("Extract Audio -> MIDI", "code_block", "secondary-btn")
+        mtrans_keep_midi_chk = Gtk.CheckButton(label="Keep Extracted MIDI")
+        mtrans_keep_midi_chk.set_active(bool(_gtk_init_cfg.get("keep_extracted_midi", True)))
+        modern_ctrl_row.append(btn_mtrans_midi_only)
+        modern_ctrl_row.append(mtrans_keep_midi_chk)
+        mtrans_modern_block.append(modern_ctrl_row)
+        mtrans_blocks_row.append(mtrans_modern_block)
+
+        mtrans_vsep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        mtrans_vsep.add_css_class("block-sep-v")
+        mtrans_blocks_row.append(mtrans_vsep)
+
+        # Block 2 (Retro): Convert -> .sid, Play .sid, Stop, Encode to Tape, Export .prg
+        mtrans_retro_block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        mtrans_retro_block.add_css_class("mtrans-block")
+        retro_blk_hdr = Gtk.Label(label="BLOCK 2: RETRO (COMMODORE 64 3-VOICE SID)", xalign=0)
+        retro_blk_hdr.add_css_class("mtrans-block-title")
+        mtrans_retro_block.append(retro_blk_hdr)
+
+        retro_ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        retro_ctrl_row.set_halign(Gtk.Align.START)
+        btn_mtrans_run = make_gtk_action_button("Convert to 3-Voice .sid", "music", "action-btn")
+        btn_mtrans_play = make_gtk_action_button("Play .sid", "volume_high", "secondary-btn")
+        btn_mtrans_stop = make_gtk_action_button("Stop", "volume_none", "secondary-btn")
+        btn_mtrans_enc = make_gtk_action_button("Encode to Tape", "cassette", "secondary-btn")
+        btn_mtrans_prg = make_gtk_action_button("Export .prg", "joystick", "secondary-btn")
+        retro_ctrl_row.append(btn_mtrans_run)
+        retro_ctrl_row.append(btn_mtrans_play)
+        retro_ctrl_row.append(btn_mtrans_stop)
+        retro_ctrl_row.append(btn_mtrans_enc)
+        retro_ctrl_row.append(btn_mtrans_prg)
+        mtrans_retro_block.append(retro_ctrl_row)
+        mtrans_blocks_row.append(mtrans_retro_block)
+
+        mtrans_pipe_card.append(mtrans_blocks_row)
+        v_mtrans.append(mtrans_pipe_card)
+
+        mtrans_scroll = Gtk.ScrolledWindow()
+        mtrans_scroll.set_vexpand(True)
+        mtrans_tv = Gtk.TextView()
+        mtrans_tv.set_editable(False)
+        mtrans_tv.set_monospace(True)
+        mtrans_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        mtrans_buf = mtrans_tv.get_buffer()
+        mtrans_scroll.set_child(mtrans_tv)
+        v_mtrans.append(mtrans_scroll)
+        stack.add_named(v_mtrans, "music_trans")
+
+        def set_gtk_mtrans_log(val: str) -> None:
+            def _do() -> bool:
+                mtrans_buf.set_text(val)
+                return False
+            GLib.idle_add(_do)
+
+        # VIEW 1: Convert to Tape
+        v_conv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_conv.add_css_class("card-panel")
+        v_conv.append(make_gtk_section_header("Convert Files to Cassette Audio (All Formats & Images)", "convert"))
+        d1 = Gtk.Label(
+            label=(
+                "Select any file from 'Convert/' (documents, archives, images, videos, or retro binaries) "
+                "or convert the entire folder into a sequential bulk tape album."
+            ),
+            xalign=0,
+        )
+        d1.add_css_class("muted-text")
+        d1.set_wrap(True)
+        v_conv.append(d1)
+
+        conv_card = make_gtk_subcard("SOURCE FILE & BAUD PROFILE")
+        conv_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        conv_card.append(conv_dd)
+
+        conv_adv_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        conv_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        conv_opts.append(Gtk.Label(label="Baud Profile:"))
+        conv_prof_dd = Gtk.DropDown(model=Gtk.StringList.new(prof_labels))
+        conv_prof_dd.set_selected(1)
+        conv_opts.append(conv_prof_dd)
+        conv_voice_chk = Gtk.CheckButton(label="Spoken Voice Announcement")
+        conv_voice_chk.set_active(True)
+        conv_opts.append(conv_voice_chk)
+        conv_adv_box.append(conv_opts)
+
+        conv_name_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        conv_name_row.append(Gtk.Label(label="Output WAV Name (optional):"))
+        conv_out_entry = Gtk.Entry()
+        conv_out_entry.set_placeholder_text("tape_output.wav")
+        conv_out_entry.set_hexpand(True)
+        conv_name_row.append(conv_out_entry)
+        conv_adv_box.append(conv_name_row)
+        conv_card.append(conv_adv_box)
+        advanced_widgets.append(conv_adv_box)
+        v_conv.append(conv_card)
+
+        btn_conv_one = make_gtk_action_button("Convert Selected File", "checkmark", "action-btn")
+        btn_conv_all = make_gtk_action_button("Bulk Convert ALL Files in 'Convert/'", "circle_dots", "secondary-btn")
+        append_gtk_ribbon(v_conv, btn_conv_one, btn_conv_all)
+        stack.add_named(v_conv, "convert")
+
+        # VIEW 2: Video Archival (10-Stage Video Crusher & Image Format Converter)
+        v_crush = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_crush.add_css_class("card-panel")
+        v_crush.append(make_gtk_section_header("Video Archival -- 10-Stage Crusher & Image Format Converter", "crush"))
+        d2 = Gtk.Label(
+            label=(
+                "Videos: 10-Stage progressive incremental pipeline (-50px width, -5 FPS, or both per turn for KCS archival). "
+                "Images: Keep as original bit-exact format or convert for simplicity to compact .jpg."
+            ),
+            xalign=0,
+        )
+        d2.add_css_class("muted-text")
+        d2.set_wrap(True)
+        v_crush.append(d2)
+
+        crush_vid_card = make_gtk_subcard("10-STAGE VIDEO CRUSHER & KCS ARCHIVAL")
+        crush_vid_card.append(Gtk.Label(label="Video Files in 'Convert/':", xalign=0))
+        crush_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        crush_vid_card.append(crush_dd)
+
+        inc_counter_lbl = Gtk.Label(
+            label="Increments Taken: 0 | Active Limiter: Infinite (0)",
+            xalign=0,
+        )
+        inc_counter_lbl.add_css_class("sidebar-title")
+        inc_counter_lbl.add_css_class("telemetry-mono")
+        crush_vid_card.append(inc_counter_lbl)
+
+        crush_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        crush_opts.append(Gtk.Label(label="Target KCS Baud Profile:"))
+        crush_prof_dd = Gtk.DropDown(model=Gtk.StringList.new(prof_labels))
+        crush_prof_dd.set_selected(1)
+        crush_opts.append(crush_prof_dd)
+        crush_vid_card.append(crush_opts)
+        advanced_widgets.append(crush_opts)
+
+        btn_crush_run = make_gtk_action_button("Downscale Video (10-Stage Incremental)", "dots_h", "action-btn")
+        btn_crush_mono = make_gtk_action_button("Convert Video to Monochrome (B&W)", "cog", "secondary-btn")
+        append_gtk_ribbon(crush_vid_card, btn_crush_run, btn_crush_mono, sep=False)
+        v_crush.append(crush_vid_card)
+
+        crush_img_card = make_gtk_subcard("IMAGE FORMAT CONVERTER")
+        crush_img_card.append(Gtk.Label(label="Image Files in 'Convert/' (.png, .jpg, .bmp, .webp, .tiff, .svg):", xalign=0))
+        img_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        crush_img_card.append(img_dd)
+        btn_img_convert = make_gtk_action_button("Simplify / Convert Selected Image (.jpg)", "video", "secondary-btn")
+        append_gtk_ribbon(crush_img_card, btn_img_convert, sep=False)
+        v_crush.append(crush_img_card)
+        stack.add_named(v_crush, "crush")
+
+        # SECONDARY / OPTIONAL VIEW: Legacy / Games Emulation
+        v_games = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_games.add_css_class("card-panel")
+        v_games.append(make_gtk_section_header("Legacy / Games (Optional Retro Emulation -- Export/Retro/)", "games"))
+        d_games = Gtk.Label(
+            label=(
+                "Secondary Optional Feature: Staged in 'Export/Retro/' (e.g. 'a_mind_is_born.prg'). "
+                "Auto-boot on cassette .wav load is disabled; loading a tape recording inspects headers in the Sandbox "
+                "and requires explicit manual confirmation before booting."
+            ),
+            xalign=0,
+        )
+        d_games.add_css_class("muted-text")
+        d_games.set_wrap(True)
+        v_games.append(d_games)
+
+        games_card = make_gtk_subcard("LEGACY BINARY & TAPE HARDWARE SELECTOR")
+        games_card.append(Gtk.Label(label="Select Legacy Binary (Export/Retro/, Convert/, or root):", xalign=0))
+        retro_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        games_card.append(retro_dd)
+
+        games_card.append(Gtk.Label(label="Or Select Cassette WAV Recording to Inspect in Sandbox (Manual Confirm):", xalign=0))
+        retro_tape_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        games_card.append(retro_tape_dd)
+        v_games.append(games_card)
+
+        btn_retro_inspect = make_gtk_action_button("Inspect Hardware", "shield", "secondary-btn")
+        btn_retro_emulate = make_gtk_action_button("Boot / Emulate Legacy Binary", "joystick_alt", "action-btn")
+        btn_retro_encode = make_gtk_action_button("Encode -> Cassette WAV", "cassette", "secondary-btn")
+        btn_retro_load_tape = make_gtk_action_button("Inspect Tape WAV in Sandbox", "games", "secondary-btn")
+        append_gtk_ribbon(v_games, btn_retro_inspect, btn_retro_emulate, btn_retro_encode, btn_retro_load_tape)
+
+        retro_scroll = Gtk.ScrolledWindow()
+        retro_scroll.set_vexpand(True)
+        retro_tv = Gtk.TextView()
+        retro_tv.set_editable(False)
+        retro_tv.set_monospace(True)
+        retro_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        retro_buf = retro_tv.get_buffer()
+        retro_scroll.set_child(retro_tv)
+        v_games.append(retro_scroll)
+        stack.add_named(v_games, "games")
+
+        def set_gtk_retro_report(txt: str) -> None:
+            def _do() -> bool:
+                if _gtk_alive["ok"]:
+                    retro_buf.set_text(txt)
+                return False
+            GLib.idle_add(_do)
+
+        # VIEW 3: Play to Deck
+        v_play = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_play.add_css_class("card-panel")
+        v_play.append(make_gtk_section_header("Play Audio to Physical Cassette Deck", "play"))
+        d3 = Gtk.Label(
+            label="Streams a generated .wav file from 'Export/' out of your configured Output jack after a countdown.",
+            xalign=0,
+        )
+        d3.add_css_class("muted-text")
+        v_play.append(d3)
+
+        play_card = make_gtk_subcard("EXPORT WAV STREAM & COUNTDOWN")
+        play_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        play_card.append(play_dd)
+
+        play_cd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        play_cd_row.append(Gtk.Label(label="Countdown Seconds:"))
+        play_cd_spin = Gtk.SpinButton.new_with_range(1, 30, 1)
+        play_cd_spin.set_value(5)
+        play_cd_spin.add_css_class("telemetry-mono")
+        play_cd_row.append(play_cd_spin)
+        play_card.append(play_cd_row)
+        advanced_widgets.append(play_cd_row)
+        v_play.append(play_card)
+
+        btn_play_run = make_gtk_action_button("Start Countdown & Stream to Tape Deck", "volume_high", "action-btn")
+        append_gtk_ribbon(v_play, btn_play_run)
+        stack.add_named(v_play, "play")
+
+        # VIEW 4: Record from Deck
+        v_rec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_rec.add_css_class("card-panel")
+        v_rec.append(make_gtk_section_header("Record Audio from Physical Cassette Deck", "record"))
+        d4 = Gtk.Label(
+            label="Captures 48 kHz 16-bit mono PCM audio from your configured Input jack into 'Convert/Loop_folder/'.",
+            xalign=0,
+        )
+        d4.add_css_class("muted-text")
+        v_rec.append(d4)
+
+        rec_card = make_gtk_subcard("MANUAL TIMED RECORDING")
+        rec_name_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        rec_name_row.append(Gtk.Label(label="Output WAV Name:"))
+        rec_name_entry = Gtk.Entry()
+        rec_name_entry.set_placeholder_text("tape_recording.wav (optional)")
+        rec_name_entry.set_hexpand(True)
+        rec_name_row.append(rec_name_entry)
+        rec_card.append(rec_name_row)
+        advanced_widgets.append(rec_name_row)
+
+        rec_dur_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        rec_dur_row.append(Gtk.Label(label="Recording Duration (seconds):"))
+        rec_dur_spin = Gtk.SpinButton.new_with_range(3, 1800, 5)
+        rec_dur_spin.set_value(15)
+        rec_dur_spin.add_css_class("telemetry-mono")
+        rec_dur_row.append(rec_dur_spin)
+        rec_card.append(rec_dur_row)
+
+        btn_rec_run = make_gtk_action_button("Start Recording from Tape Deck", "microphone", "action-btn")
+        append_gtk_ribbon(rec_card, btn_rec_run, sep=False)
+        v_rec.append(rec_card)
+
+        # Auto-Decode Squelch Daemon (DCD) Card inside Record View
+        dcd_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        dcd_panel.add_css_class("dcd-panel")
+        dcd_title_lbl = Gtk.Label(
+            label="Auto-Decode Squelch Daemon (Carrier Detect / DCD)",
+            xalign=0,
+        )
+        dcd_title_lbl.add_css_class("section-header")
+        dcd_panel.append(dcd_title_lbl)
+
+        dcd_desc_lbl = Gtk.Label(
+            label=(
+                "Maintains a 5.0-second rolling FFT buffer from the active input device. "
+                "When a sustained retro tape pilot leader locks, it automatically captures and decodes incoming data."
+            ),
+            xalign=0,
+        )
+        dcd_desc_lbl.add_css_class("muted-text")
+        dcd_desc_lbl.set_wrap(True)
+        dcd_panel.append(dcd_desc_lbl)
+
+        dcd_telemetry_lbl = Gtk.Label(
+            label="State: STOPPED | Rolling Buffer: 0.0s / 5.0s | Peak FFT: 0 Hz",
+            xalign=0,
+        )
+        dcd_telemetry_lbl.add_css_class("progress-stage-label")
+        dcd_telemetry_lbl.add_css_class("telemetry-mono")
+        dcd_panel.append(dcd_telemetry_lbl)
+
+        dcd_buf_bar = Gtk.ProgressBar()
+        dcd_buf_bar.set_fraction(0.0)
+        dcd_panel.append(dcd_buf_bar)
+
+        dcd_result_lbl = Gtk.Label(label="Waiting for pilot carrier...", xalign=0)
+        dcd_result_lbl.add_css_class("muted-text")
+        dcd_result_lbl.add_css_class("telemetry-mono")
+        dcd_result_lbl.set_wrap(True)
+        dcd_panel.append(dcd_result_lbl)
+
+        dcd_signal_warn_lbl = Gtk.Label(
+            label="Standby -- Arm DCD or Live Scope to monitor incoming cassette audio.",
+            xalign=0,
+        )
+        dcd_signal_warn_lbl.add_css_class("dcd-warning-banner")
+        dcd_signal_warn_lbl.add_css_class("telemetry-mono")
+        dcd_signal_warn_lbl.set_wrap(True)
+        dcd_panel.append(dcd_signal_warn_lbl)
+
+        gtk_vis_state: Dict[str, Any] = {
+            "waveform": [0.0] * 48,
+            "bars": [0.0] * 24,
+            "locked": False,
+            "monitoring": False,
+            "peak_hz": 0.0,
+            "rms_db": -96.0,
+        }
+
+        def _draw_gtk_vis(_area: Any, cr: Any, w: int, h: int) -> None:
+            cr.set_source_rgb(0.035, 0.035, 0.047)
+            cr.rectangle(0, 0, w, h)
+            cr.fill()
+            mid_y = max(40.0, h * 0.46)
+            cr.set_source_rgb(0.16, 0.08, 0.10)
+            cr.set_line_width(1.0)
+            cr.move_to(4, mid_y)
+            cr.line_to(max(4, w - 4), mid_y)
+            cr.stroke()
+
+            locked = bool(gtk_vis_state["locked"])
+            w_pts = gtk_vis_state["waveform"]
+            n_w = len(w_pts)
+            if n_w >= 2:
+                if locked:
+                    cr.set_source_rgb(0.98, 0.57, 0.24)
+                else:
+                    cr.set_source_rgb(0.93, 0.26, 0.26)
+                cr.set_line_width(1.8)
+                amp_h = max(8.0, (mid_y - 10.0) * 0.45)
+                mid_top = mid_y * 0.5
+                for i, val in enumerate(w_pts):
+                    x = 6.0 + max(1.0, w - 12.0) * (i / float(n_w - 1))
+                    y = mid_top - max(-1.0, min(1.0, float(val))) * amp_h
+                    if i == 0:
+                        cr.move_to(x, y)
+                    else:
+                        cr.line_to(x, y)
+                cr.stroke()
+
+            bars = gtk_vis_state["bars"]
+            n_b = len(bars)
+            if n_b > 0:
+                slot = max(4.0, w - 12.0) / float(n_b)
+                bot_h = max(12.0, h - mid_y - 18.0)
+                y1 = h - 12.0
+                for i, mag in enumerate(bars):
+                    m = max(0.0, min(1.0, float(mag)))
+                    bar_h = max(2.0, m * bot_h)
+                    x0 = 6.0 + i * slot + 1.0
+                    bw = max(2.0, slot - 2.0)
+                    if m > 0.72:
+                        cr.set_source_rgb(0.98, 0.75, 0.14)
+                    elif m > 0.35:
+                        cr.set_source_rgb(0.92, 0.34, 0.05)
+                    else:
+                        cr.set_source_rgb(0.60, 0.11, 0.11)
+                    cr.rectangle(x0, y1 - bar_h, bw, bar_h)
+                    cr.fill()
+
+            cr.set_source_rgb(0.65, 0.65, 0.70)
+            cr.set_font_size(9.5)
+            cr.move_to(8, h - 3)
+            cr.show_text("30 Hz .. 12 kHz (Tape Passband)")
+            cr.move_to(max(12.0, w - 135.0), 12)
+            cr.show_text(f"{gtk_vis_state['peak_hz']:.0f} Hz | {gtk_vis_state['rms_db']:.1f} dBFS")
+
+        dcd_vis_area = Gtk.DrawingArea()
+        dcd_vis_area.set_content_height(118)
+        dcd_vis_area.set_hexpand(True)
+        dcd_vis_area.add_css_class("dcd-vis-frame")
+        dcd_vis_area.set_draw_func(_draw_gtk_vis)
+        dcd_panel.append(dcd_vis_area)
+
+        dcd_opt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        dcd_monitor_chk = Gtk.CheckButton(label="Monitor Scope Only (No Decode)")
+        dcd_monitor_chk.set_active(False)
+        dcd_opt_row.append(dcd_monitor_chk)
+        dcd_cue_chk = Gtk.CheckButton(label="Gentle Signal Cue")
+        dcd_cue_chk.set_active(True)
+        dcd_opt_row.append(dcd_cue_chk)
+        dcd_retro_play_chk = Gtk.CheckButton(label="Auto-Play Retro Cassettes")
+        dcd_retro_play_chk.set_active(False)
+        dcd_opt_row.append(dcd_retro_play_chk)
+        dcd_panel.append(dcd_opt_row)
+
+        gtk_mon_en_0, gtk_mon_dev_0 = DeviceManager.get_monitor_config()
+        gtk_hw_sync: Dict[str, Any] = {"busy": False, "apply": None}
+        dcd_loopback_chk = Gtk.CheckButton(label="Monitor Audio (Reely Route)")
+        dcd_loopback_chk.set_active(bool(gtk_mon_en_0))
+        dcd_loopback_chk.connect(
+            "toggled",
+            lambda chk: (
+                None
+                if gtk_hw_sync["busy"]
+                else (
+                    gtk_hw_sync["apply"](True, bool(chk.get_active()))
+                    if gtk_hw_sync["apply"] is not None
+                    else None
+                )
+            ),
+        )
+        dcd_panel.append(dcd_loopback_chk)
+
+        btn_dcd_toggle = make_gtk_action_button(
+            "Arm Auto-Decode Squelch (5s Rolling DCD)", "microphone_alt", "action-btn"
+        )
+        btn_dcd_finish = make_gtk_action_button(
+            "Finish & Decode Now", "checkmark", "secondary-btn"
+        )
+        btn_dcd_finish.set_sensitive(False)
+        btn_dcd_abort = make_gtk_action_button(
+            "Force Abort / Reset", "skull", "danger-btn"
+        )
+        append_gtk_ribbon(dcd_panel, btn_dcd_toggle, btn_dcd_finish, btn_dcd_abort, sep=False)
+        v_rec.append(dcd_panel)
+        stack.add_named(v_rec, "record")
+
+        # VIEW 5: Decode & Restore
+        v_dec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_dec.add_css_class("card-panel")
+        v_dec.append(make_gtk_section_header("Decode & Restore Files from Tape Audio", "decode"))
+        d5 = Gtk.Label(
+            label="Scans recordings in 'Convert/Loop_folder/' (or 'Export/'), verifies CRC32 & SHA-256 hashes, and extracts files into 'Formatted/'.",
+            xalign=0,
+        )
+        d5.add_css_class("muted-text")
+        d5.set_wrap(True)
+        v_dec.append(d5)
+
+        dec_card = make_gtk_subcard("MODULATED WAV SOURCE & BAUD PROFILE")
+        dec_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
+        dec_card.append(dec_dd)
+
+        dec_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dec_opts.append(Gtk.Label(label="Baud Profile:"))
+        dec_prof_dd = Gtk.DropDown(model=Gtk.StringList.new(prof_labels))
+        dec_prof_dd.set_selected(1)
+        dec_opts.append(dec_prof_dd)
+        dec_card.append(dec_opts)
+        advanced_widgets.append(dec_opts)
+        v_dec.append(dec_card)
+
+        btn_dec_run = make_gtk_action_button("Demodulate & Restore Files", "checkmark", "action-btn")
+        append_gtk_ribbon(v_dec, btn_dec_run)
+        stack.add_named(v_dec, "decode")
+
+        # VIEW 6: Audio Hardware
+        v_hw = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_hw.add_css_class("card-panel")
+        v_hw.append(make_gtk_section_header("Audio Hardware Selection & Cable VU Meter", "hardware"))
+
+        sources, sinks = DeviceManager.get_devices()
+        active_in, active_out = DeviceManager.get_active_devices()
+
+        hw_io_card = make_gtk_subcard("TAPE DECK AUDIO I/O")
+        hw_io_card.append(Gtk.Label(label="Input Device (Record FROM Cassette Deck):", xalign=0))
+        in_dd = Gtk.DropDown(
+            model=Gtk.StringList.new([f"{s.get('desc', s['name'])} [ID:{s['id']}]" for s in sources])
+        )
+        for idx, s in enumerate(sources):
+            if s["name"] == active_in.get("name"):
+                in_dd.set_selected(idx)
+                break
+        hw_io_card.append(in_dd)
+
+        hw_io_card.append(Gtk.Label(label="Output Device (Play TO Cassette Deck):", xalign=0))
+        out_dd = Gtk.DropDown(
+            model=Gtk.StringList.new([f"{s.get('desc', s['name'])} [ID:{s['id']}]" for s in sinks])
+        )
+        for idx, s in enumerate(sinks):
+            if s["name"] == active_out.get("name"):
+                out_dd.set_selected(idx)
+                break
+        hw_io_card.append(out_dd)
+        v_hw.append(hw_io_card)
+
+        hw_mon_card = make_gtk_subcard("REELY ROUTE MONITORING & FEEDBACK LOOP GUARD")
+        mon_sink_labels = ["None (Disabled)"] + [f"{s.get('desc', s['name'])} [ID:{s['id']}]" for s in sinks]
+        hw_mon_card.append(Gtk.Label(label="Monitor Output (Reely Route - Headphones/Speakers):", xalign=0))
+        mon_dd = Gtk.DropDown(model=Gtk.StringList.new(mon_sink_labels))
+        mon_sel_idx = 0
+        if gtk_mon_dev_0 is not None:
+            for idx, s in enumerate(sinks):
+                if DeviceManager.is_same_device(s, gtk_mon_dev_0):
+                    mon_sel_idx = idx + 1
+                    break
+        mon_dd.set_selected(mon_sel_idx)
+        hw_mon_card.append(mon_dd)
+
+        hw_mon_chk = Gtk.CheckButton(label="Monitor Audio (Reely Route)")
+        hw_mon_chk.set_active(bool(gtk_mon_en_0))
+        hw_mon_card.append(hw_mon_chk)
+
+        mon_guard_lbl = Gtk.Label(label="", xalign=0)
+        mon_guard_lbl.add_css_class("muted-text")
+        mon_guard_lbl.add_css_class("telemetry-mono")
+        mon_guard_lbl.set_wrap(True)
+        hw_mon_card.append(mon_guard_lbl)
+        v_hw.append(hw_mon_card)
+
+        def on_hw_changed(configure_live: bool = True, desired_mon: Optional[bool] = None) -> None:
+            if gtk_hw_sync["busy"]:
+                return
+            i_idx = in_dd.get_selected()
+            o_idx = out_dd.get_selected()
+            m_idx = mon_dd.get_selected()
+            c_in = sources[i_idx] if 0 <= i_idx < len(sources) else active_in
+            c_out = sinks[o_idx] if 0 <= o_idx < len(sinks) else active_out
+            c_mon = sinks[m_idx - 1] if 1 <= m_idx <= len(sinks) else None
+
+            req_mon = bool(hw_mon_chk.get_active() if desired_mon is None else desired_mon)
+            ok_route, guard_msg = ReelyRouteMonitor.validate_route(c_out, c_mon)
+            if req_mon and not ok_route:
+                req_mon = False
+                mon_guard_lbl.set_text(f"BLOCKED (Feedback Loop Guard): {guard_msg}")
+                set_status(guard_msg)
+            elif not ok_route:
+                mon_guard_lbl.set_text(f"Monitor Guard: {guard_msg}")
+            elif req_mon:
+                mon_guard_lbl.set_text(f"Reely Route Active -> '{c_mon.get('desc', c_mon['name'])}' (Auto-mutes on TX)")
+            else:
+                mon_guard_lbl.set_text(f"Reely Route Ready -> '{c_mon.get('desc', c_mon['name'])}' (Off)")
+
+            gtk_hw_sync["busy"] = True
+            try:
+                hw_mon_chk.set_active(req_mon)
+                dcd_loopback_chk.set_active(req_mon)
+            finally:
+                gtk_hw_sync["busy"] = False
+
+            DeviceManager.save_config(c_in, c_out, monitor_output=c_mon, monitor_enabled=req_mon)
+            if configure_live:
+                ok_cfg, msg_cfg = ReelyRouteMonitor.instance().configure(
+                    enabled=req_mon,
+                    monitor_output_device=c_mon,
+                    deck_output_device=c_out,
+                    input_device=c_in,
+                    standalone_capture=(not bridge.is_squelch_running()),
+                )
+                if ok_cfg or not req_mon:
+                    set_status(
+                        f"Hardware: In='{c_in.get('desc', c_in['name'])}' | Out='{c_out.get('desc', c_out['name'])}' | {msg_cfg}"
+                    )
+                else:
+                    set_status(msg_cfg)
+
+        gtk_hw_sync["apply"] = on_hw_changed
+        on_hw_changed(configure_live=False, desired_mon=bool(gtk_mon_en_0))
+
+        in_dd.connect("notify::selected", lambda *_a: on_hw_changed(True, None))
+        out_dd.connect("notify::selected", lambda *_a: on_hw_changed(True, None))
+        mon_dd.connect("notify::selected", lambda *_a: on_hw_changed(True, None))
+        hw_mon_chk.connect("toggled", lambda chk: on_hw_changed(True, bool(chk.get_active())))
+
+        btn_vu_run = make_gtk_action_button("Test Cable Connection (6s Live VU Signal Meter)", "volume_knob", "action-btn")
+        append_gtk_ribbon(v_hw, btn_vu_run)
+        stack.add_named(v_hw, "hardware")
+
+        # VIEW 7: Self-Test & Logs
+        v_diag = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_diag.add_css_class("card-panel")
+        v_diag.append(make_gtk_section_header("Loopback Integrity Self-Test & Activity Logs", "diagnostics"))
+
+        btn_test_run = Gtk.Button(label="Run Loopback Integrity Self-Test")
+        btn_test_run.add_css_class("action-btn")
+        btn_refresh_all = Gtk.Button(label="Refresh Folders & Logs")
+        btn_refresh_all.add_css_class("secondary-btn")
+        append_gtk_ribbon(v_diag, btn_test_run, btn_refresh_all)
+
+        diag_scroll = Gtk.ScrolledWindow()
+        diag_scroll.set_vexpand(True)
+        diag_tv = Gtk.TextView()
+        diag_tv.set_editable(False)
+        diag_tv.set_monospace(True)
+        diag_buf = diag_tv.get_buffer()
+        diag_scroll.set_child(diag_tv)
+        v_diag.append(diag_scroll)
+        stack.add_named(v_diag, "diagnostics")
+
+        # VIEW 8: System Recovery / Diagnostics Stack Page
+        v_recov = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_recov.add_css_class("card-panel")
+        v_recov.append(make_gtk_section_header("Environment Diagnostics & Safe Recovery", "recovery"))
+        recov_card = make_gtk_subcard("RECOVERY & DEPENDENCY STATUS")
+        recov_sub = Gtk.Label(
+            label="Inspect startup checks or click 'Open Recovery Actions Banner' to resolve missing dependencies.",
+            xalign=0,
+        )
+        recov_sub.add_css_class("muted-text")
+        recov_sub.set_wrap(True)
+        recov_card.append(recov_sub)
+        v_recov.append(recov_card)
+        btn_open_diag_banner = make_gtk_action_button("Open Recovery Actions Banner", "skull_alt", "secondary-btn")
+        btn_open_diag_banner.connect("clicked", lambda *_: diag_panel.set_visible(True))
+        append_gtk_ribbon(v_recov, btn_open_diag_banner)
+        stack.add_named(v_recov, "recovery")
+
+        _gtk_folder_snapshot: Dict[str, Any] = {"sig": None, "debounce_pending": False}
+        _gtk_folder_monitors: Dict[str, Any] = {}
+
+        def refresh_lists() -> None:
+            def _do() -> bool:
+                def _sync_dd(dd: Any, prev_paths: List[str], new_paths: List[str], new_labels: List[str]) -> None:
+                    old_idx = dd.get_selected()
+                    prev_p = prev_paths[old_idx] if (0 <= old_idx < len(prev_paths)) else ""
+                    dd.set_model(Gtk.StringList.new(new_labels))
+                    if prev_p and prev_p in new_paths:
+                        dd.set_selected(new_paths.index(prev_p))
+                    elif new_paths:
+                        dd.set_selected(0)
+
+                old_to_conv = list(state_files.get("to_convert", []))
+                new_to_conv = app.list_files_in(app.to_convert_dir)
+                state_files["to_convert"] = new_to_conv
+                _sync_dd(
+                    conv_dd,
+                    old_to_conv,
+                    new_to_conv,
+                    [
+                        f"[{ImageAndFormatManager.classify_file(f)[0]}] {os.path.basename(f)} ({os.path.getsize(f):,} B)"
+                        for f in new_to_conv
+                    ],
+                )
+
+                raw_tfs = (
+                    app.list_files_in(app.cassette_text_dir, extensions=(".txt", ".md", ".json", ".csv", ".log"))
+                    + app.list_files_in(app.to_convert_dir, extensions=(".txt", ".md", ".json", ".csv", ".log"))
+                )
+                seen_tf = set()
+                tfs: List[str] = []
+                for tf in raw_tfs:
+                    rp = os.path.realpath(tf)
+                    if rp not in seen_tf:
+                        seen_tf.add(rp)
+                        tfs.append(tf)
+                old_tfs = list(state_files.get("text_files", []))
+                state_files["text_files"] = tfs
+                _sync_dd(
+                    txt_file_dd,
+                    old_tfs,
+                    tfs,
+                    [
+                        f"{os.path.basename(tf)} ({os.path.getsize(tf):,} B) [{os.path.basename(os.path.dirname(tf))}/]"
+                        for tf in tfs
+                    ],
+                )
+
+                raw_wavs = (
+                    app.list_files_in(app.cassette_text_dir, extensions=(".wav",))
+                    + app.list_files_in(app.received_dir, extensions=(".wav",))
+                    + app.list_files_in(app.export_dir, extensions=(".wav",))
+                )
+                seen_tw = set()
+                tws: List[str] = []
+                for w in raw_wavs:
+                    rp = os.path.realpath(w)
+                    if rp not in seen_tw:
+                        seen_tw.add(rp)
+                        tws.append(w)
+                old_tws = list(state_files.get("text_wavs", []))
+                state_files["text_wavs"] = tws
+                wav_labels = [format_vault_display_label(w) for w in tws]
+                _sync_dd(txt_wav_dd, old_tws, tws, wav_labels)
+                _sync_dd(sand_wav_dd, old_tws, tws, wav_labels)
+
+                old_ma = list(state_files.get("modern_audio", []))
+                new_ma = ModernToRetroMusicTranslator.discover_modern_audio_files(
+                    app.root_dir, app.to_convert_dir, app.export_dir
+                )
+                state_files["modern_audio"] = new_ma
+                _sync_dd(
+                    mtrans_audio_dd,
+                    old_ma,
+                    new_ma,
+                    [
+                        f"{os.path.basename(ma)} ({os.path.getsize(ma):,} B) [{os.path.basename(os.path.dirname(ma))}/]"
+                        for ma in new_ma
+                    ],
+                )
+
+                old_sids = list(state_files.get("sid_files", []))
+                new_sids = app.list_files_in(app.cassette_music_dir, extensions=(".sid",))
+                state_files["sid_files"] = new_sids
+                _sync_dd(
+                    mtrans_sid_dd,
+                    old_sids,
+                    new_sids,
+                    [f"{os.path.basename(sf)} ({os.path.getsize(sf):,} B)" for sf in new_sids],
+                )
+
+                old_vids = list(state_files.get("videos", []))
+                new_vids = [f for f in state_files["to_convert"] if VideoCrusher.is_video_file(f)]
+                state_files["videos"] = new_vids
+                _sync_dd(
+                    crush_dd,
+                    old_vids,
+                    new_vids,
+                    [f"[VIDEO] {os.path.basename(f)} ({os.path.getsize(f):,} B)" for f in new_vids],
+                )
+
+                old_imgs = list(state_files.get("images", []))
+                new_imgs = [f for f in state_files["to_convert"] if ImageAndFormatManager.is_image_file(f)]
+                state_files["images"] = new_imgs
+                _sync_dd(
+                    img_dd,
+                    old_imgs,
+                    new_imgs,
+                    [f"[IMAGE] {os.path.basename(f)} ({os.path.getsize(f):,} B)" for f in new_imgs],
+                )
+
+                old_retro = list(state_files.get("retro", []))
+                new_retro = RetroGameManager.discover_retro_files(
+                    app.root_dir, app.to_convert_dir, app.converted_dir
+                )
+                state_files["retro"] = new_retro
+                retro_labels: List[str] = []
+                for rf in new_retro:
+                    r_info = RetroGameManager.recognize_file(rf)
+                    retro_labels.append(
+                        f"{os.path.basename(rf)} ({r_info['size_bytes']} B) -- {r_info['platform_name']} [{r_info['entry_point']}]"
+                    )
+                _sync_dd(retro_dd, old_retro, new_retro, retro_labels)
+                if state_files["retro"] and retro_buf.get_char_count() == 0:
+                    first_info = RetroGameManager.recognize_file(state_files["retro"][0])
+                    retro_buf.set_text(RetroGameManager.format_recognition_report(first_info))
+
+                old_exp = list(state_files.get("export", []))
+                new_exp = app.list_files_in(app.export_dir, extensions=(".wav",))
+                state_files["export"] = new_exp
+                _sync_dd(
+                    play_dd,
+                    old_exp,
+                    new_exp,
+                    [
+                        f"{format_vault_display_label(f, include_dir=False, include_size=False)} "
+                        f"({int(max(0, (os.path.getsize(f)-44)//96000)//60)}m "
+                        f"{int(max(0, (os.path.getsize(f)-44)//96000)%60):02d}s)"
+                        for f in new_exp
+                    ],
+                )
+
+                old_rx = list(state_files.get("rx", []))
+                rx = app.list_files_in(
+                    app.received_dir, extensions=(".wav", ".mp3", ".flac", ".ogg", ".m4a")
+                )
+                if not rx:
+                    rx = [w for w in state_files["export"] if not os.path.basename(w).startswith("emulated_")]
+                state_files["rx"] = rx
+                rx_model_items = [
+                    format_vault_display_label(f, include_size=False)
+                    for f in state_files["rx"]
+                ]
+                _sync_dd(dec_dd, old_rx, rx, rx_model_items)
+                _sync_dd(retro_tape_dd, old_rx, rx, rx_model_items)
+
+                diag_buf.set_text(app.logger.get_recent_entries(40))
+                if video_enc_holder["ui"] is not None:
+                    video_enc_holder["ui"]["refresh_media"]()
+                if export_holder["ui"] is not None:
+                    export_holder["ui"]["refresh_files"]()
+                nbsc_live_ui["refresh_wavs"]()
+                cal_ui["refresh_wavs"]()
+                _gtk_folder_snapshot["sig"] = WorkspaceFolderWatcher.compute_snapshot(app)
+                return False
+
+            GLib.idle_add(_do)
+
+        def update_gtk_increment_status(count: int, limit: int, detail: str) -> None:
+            def _do() -> bool:
+                lim_str = "Infinite (0)" if limit == 0 else str(limit)
+                inc_counter_lbl.set_text(f"Increments Taken: {count} / {lim_str}  --  {detail}")
+                return False
+
+            GLib.idle_add(_do)
+
+        bridge = CassetteGUIBridge(
+            app,
+            append_log,
+            ask_prompt,
+            refresh_lists,
+            set_status,
+            set_busy_indicator,
+            update_gtk_increment_status,
+            update_gtk_progress,
+        )
+
+        # -------------------------------------------------------------
+        # Populate Hierarchical Spotify / Apple Music Sidebar
+        # -------------------------------------------------------------
+        nav_buttons: Dict[str, Any] = {}
+        cat_buttons: Dict[str, Any] = {}
+        cat_sub_boxes: Dict[str, Any] = {}
+        cat_expanded: Dict[str, bool] = {}
+        cat_last_page: Dict[str, str] = {}
+        cat_pill_widgets: List[Any] = []
+        active_gtk_state: Dict[str, str] = {"page": "text_storage", "cat": "cat_data"}
+
+        def _rebuild_gtk_cat_pills(cat_key: str, active_page: str) -> None:
+            for pw in cat_pill_widgets:
+                cat_pills_box.remove(pw)
+            cat_pill_widgets.clear()
+            cat_spec = next((c for c in SIDEBAR_CATEGORIES if c["key"] == cat_key), None)
+            if not cat_spec:
+                return
+            cat_hdr_title.set_text(cat_spec["label"])
+            cat_hdr_sub.set_text(cat_spec["subtitle"])
+            pills: List[Tuple[str, str]] = [(lbl, k) for lbl, k, _d in cat_spec["items"]]
+            pills.extend(list(cat_spec.get("extra_pills", ())))
+            for p_lbl, p_key in pills:
+                pb = Gtk.Button(label=p_lbl)
+                pb.add_css_class("cat-pill-active" if p_key == active_page else "cat-pill-btn")
+                pb.connect("clicked", lambda _b, k=p_key: switch_section(k))
+                cat_pills_box.append(pb)
+                cat_pill_widgets.append(pb)
+
+        def _sync_gtk_categories(active_cat: str) -> None:
+            for c_spec in SIDEBAR_CATEGORIES:
+                ck = c_spec["key"]
+                is_open = bool(cat_expanded.get(ck, False))
+                sub_box = cat_sub_boxes.get(ck)
+                c_btn = cat_buttons.get(ck)
+                if sub_box is not None:
+                    sub_box.set_visible(is_open)
+                if c_btn is not None:
+                    if hasattr(c_btn, "_cat_lbl"):
+                        caret = "v" if is_open else ">"
+                        c_btn._cat_lbl.set_text(f"{caret}  {c_spec['label']}")
+                    if ck == active_cat:
+                        c_btn.add_css_class("nav-cat-active")
+                    else:
+                        c_btn.remove_css_class("nav-cat-active")
+
+        def switch_section(target_key: str, persist_last: bool = True) -> None:
+            if target_key == "dashboard":
+                active_gtk_state["page"] = "dashboard"
+                active_gtk_state["cat"] = ""
+                for ck in list(cat_expanded.keys()):
+                    cat_expanded[ck] = False
+                _sync_gtk_categories("")
+                for b in nav_buttons.values():
+                    b.remove_css_class("nav-btn-active")
+                brand_home_btn.add_css_class("sidebar-brand-btn-active")
+                for pw in cat_pill_widgets:
+                    cat_pills_box.remove(pw)
+                cat_pill_widgets.clear()
+                cat_pills_box.set_visible(False)
+                cat_hdr_title.set_text("Dashboard")
+                cat_hdr_sub.set_text("Quick-launch tape-spool hub -- pick a workspace or calibrate your deck.")
+                stack.set_visible_child_name("dashboard")
+                return
+
+            brand_home_btn.remove_css_class("sidebar-brand-btn-active")
+            cat_pills_box.set_visible(True)
+            active_gtk_state["page"] = target_key
+            cat_key = PAGE_TO_CATEGORY.get(target_key, "cat_data")
+            active_gtk_state["cat"] = cat_key
+            cat_last_page[cat_key] = target_key
+            for ck in list(cat_expanded.keys()):
+                cat_expanded[ck] = (ck == cat_key)
+            _sync_gtk_categories(cat_key)
+            _rebuild_gtk_cat_pills(cat_key, target_key)
+            stack.set_visible_child_name(target_key)
+            for k, b in nav_buttons.items():
+                if k == target_key:
+                    b.add_css_class("nav-btn-active")
+                else:
+                    b.remove_css_class("nav-btn-active")
+            if persist_last and not dry_run and target_key in PAGE_TO_CATEGORY:
+                if bridge.settings.get("last_active_view") != target_key:
+                    bridge.update_setting("last_active_view", target_key)
+            try:
+                if _gtk_folder_snapshot["sig"] is not None:
+                    cur_sig = WorkspaceFolderWatcher.compute_snapshot(app)
+                    if cur_sig != _gtk_folder_snapshot["sig"]:
+                        _gtk_folder_snapshot["sig"] = cur_sig
+                        refresh_lists()
+            except Exception:
+                pass
+
+        def on_gtk_category_clicked(cat_key: str) -> None:
+            is_open = bool(cat_expanded.get(cat_key, False))
+            if is_open and active_gtk_state.get("cat") == cat_key:
+                cat_expanded[cat_key] = False
+                _sync_gtk_categories(cat_key)
+                return
+            cat_spec = next((c for c in SIDEBAR_CATEGORIES if c["key"] == cat_key), None)
+            default_page = cat_spec["items"][0][1] if cat_spec and cat_spec["items"] else "text_storage"
+            switch_section(cat_last_page.get(cat_key, default_page))
+
+        btn_nav_diag_mode: Any = None
+        for c_spec in SIDEBAR_CATEGORIES:
+            ck = c_spec["key"]
+            c_btn = Gtk.Button()
+            c_btn.add_css_class("nav-cat-btn")
+            c_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            c_tex = get_gtk_texture(c_spec["icon"])
+            if c_tex is not None:
+                c_img = Gtk.Image.new_from_paintable(c_tex)
+                c_img.set_pixel_size(15)
+                c_btn._icon_texture = c_tex
+                c_row.append(c_img)
+            c_lbl = Gtk.Label(label=f">  {c_spec['label']}", xalign=0)
+            c_lbl.set_hexpand(True)
+            c_btn._cat_lbl = c_lbl
+            c_row.append(c_lbl)
+            c_btn.set_child(c_row)
+            c_btn.connect("clicked", lambda _b, k=ck: on_gtk_category_clicked(k))
+            sidebar.append(c_btn)
+            cat_buttons[ck] = c_btn
+            cat_expanded[ck] = (ck == "cat_data")
+
+            sub_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            sub_box.set_margin_start(14)
+            cat_sub_boxes[ck] = sub_box
+            sidebar.append(sub_box)
+
+            for lbl, key, _desc in c_spec["items"]:
+                if key == "recovery":
+                    b = make_gtk_sidebar_button(lbl, "system", "nav-btn-disabled")
+                    b.set_sensitive(False)
+                    b.connect("clicked", lambda *_: (switch_section("recovery"), diag_panel.set_visible(True)))
+                    btn_nav_diag_mode = b
+                else:
+                    b = make_gtk_sidebar_button(lbl, SECTION_ICON_KEY[key], "nav-btn")
+                    b.connect("clicked", lambda _b, k=key: switch_section(k))
+                sub_box.append(b)
+                nav_buttons[key] = b
+
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        sidebar.append(spacer)
+
+        # -------------------------------------------------------------
+        # Diagnostic & Recovery Evaluation and Action Handlers
+        # -------------------------------------------------------------
+        current_issues: List[str] = []
+        ext_report_holder = {"report": preflight_issue}
+
+        def evaluate_diagnostics(reveal_banner: bool = False) -> None:
+            nonlocal current_issues
+            current_issues = PreflightAuditor.audit(
+                root_dir=app.root_dir,
+                settings=bridge.settings,
+                external_report=ext_report_holder["report"],
+            )
+            if current_issues:
+                btn_nav_diag_mode.set_sensitive(True)
+                btn_nav_diag_mode.remove_css_class("nav-btn-disabled")
+                btn_nav_diag_mode.add_css_class("nav-btn-alert")
+                diag_issue_buf.set_text("\n".join(current_issues))
+                if reveal_banner:
+                    diag_panel.set_visible(True)
+            else:
+                btn_nav_diag_mode.set_sensitive(False)
+                btn_nav_diag_mode.remove_css_class("nav-btn-alert")
+                btn_nav_diag_mode.add_css_class("nav-btn-disabled")
+                diag_issue_buf.set_text("[OK] Environment is healthy. No missing dependencies or broken assets.")
+                diag_panel.set_visible(False)
+
+        def on_diag_run_as_is(*_: Any) -> None:
+            if PreflightAuditor.has_fatal_issues(current_issues):
+                # Alert user that fatal dependencies are missing and prompt to exit gracefully
+                def _fatal_prompt_flow() -> None:
+                    ans = ask_prompt(
+                        "Fatal dependencies (such as ffmpeg/ffprobe) are missing. Core execution cannot proceed safely. Exit gracefully now? [Y/n]: ",
+                        "y",
+                    )
+                    if ans.strip().lower() != "n":
+                        GLib.idle_add(lambda: (win.close(), application.quit(), False)[2])
+
+                threading.Thread(target=_fatal_prompt_flow, daemon=True).start()
+            else:
+                ext_report_holder["report"] = None
+                diag_panel.set_visible(False)
+                set_status("Running As-Is: non-fatal warnings acknowledged.")
+
+        def on_diag_resolve(*_: Any) -> None:
+            ext_report_holder["report"] = None
+            remaining, resolution_log = PreflightAuditor.resolve_missing_requirements(
+                root_dir=app.root_dir, settings=bridge.settings
+            )
+            updating_checks["active"] = True
+            try:
+                for s_key, chk_w in setting_checks.items():
+                    chk_w.set_active(bool(bridge.settings.get(s_key, False)))
+            finally:
+                updating_checks["active"] = False
+            evaluate_diagnostics(reveal_banner=bool(remaining))
+            if remaining:
+                diag_issue_buf.set_text("\n".join(remaining) + "\n\n" + resolution_log)
+                diag_panel.set_visible(True)
+                set_status("Re-scanned environment: see remediation commands in Diagnostic Panel.")
+            else:
+                set_status("Resolved all requirements! System health verified 100%.")
+
+        btn_diag_run_as_is.connect("clicked", on_diag_run_as_is)
+        btn_diag_resolve.connect("clicked", on_diag_resolve)
+        btn_diag_quit.connect("clicked", lambda *_: (win.close(), application.quit()))
+
+        # -------------------------------------------------------------
+        # VIEW 9: Settings + Supported Games + Developer Mode Controls
+        # -------------------------------------------------------------
+        v_set_scroll = Gtk.ScrolledWindow()
+        v_set_scroll.set_vexpand(True)
+        v_set = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_set.add_css_class("card-panel")
+        v_set_scroll.set_child(v_set)
+        v_set.append(make_gtk_section_header("Settings, Supported Games & Automation Preferences", "settings"))
+        d8 = Gtk.Label(
+            label="Changes take effect immediately and are persisted in 'Reely_Core/User_data/Settings and affiliate/gui_settings.json'.",
+            xalign=0,
+        )
+        d8.add_css_class("muted-text")
+        v_set.append(d8)
+
+        setting_defs = [
+            ("open_last_view_on_launch", "Open previously used subsection on launch (skip Dashboard)"),
+            ("force_automate", "Force Automate -- Remove the question asking whether to automate file/video compression"),
+            ("enforce_gui", "Enforce GUI -- Launch directly into this GUI when running ./main.py without flags"),
+            ("simpler_gui", "Simpler GUI -- Hide advanced baud/filename overrides for a streamlined minimal layout"),
+            ("auto_monochrome", "Auto-Allow Monochrome Fallback -- Convert video to Black & White automatically if color fails to fit"),
+            ("auto_strip_audio", "Auto-Strip Video Audio -- Remove audio track automatically during video downscaling"),
+            ("simplify_images", "Convert Images for Simplicity by Default -- Convert .bmp/.png/.tiff/.webp to compact .jpg"),
+            ("default_voice_intro", "Default Spoken Voice Cue -- Enable spoken track announcements before data tones by default"),
+            ("override_empirical_limits", "Override Empirical Tape Limits (Experimental) -- Unlock all restricted resolutions, FPS & sync/audio caps in Video Encoding"),
+            ("show_pipeline", "Show Side Terminal Pipeline -- Dock the live terminal output panel on the right side"),
+            ("dev_mode", "Developer Options -- Expose fault simulation switches to test Diagnostic & Recovery Mode"),
+        ]
+
+        retro_game_defs = [
+            ("retro_auto_recognize", "Automated Recognition (Fine-Tuned) -- Auto-detect retro hardware via binary magic headers, 16-bit load addresses & BASIC SYS tokens"),
+            ("emu_c64", "Commodore 64 / VIC-20 / PET (.prg, .sid, .tap, .t64)"),
+            ("emu_zx_cpc", "ZX Spectrum / Amstrad CPC (.tzx, .tap, .z80, .sna, .cdt)"),
+            ("emu_msx_atari", "MSX1/MSX2 & Atari 8-Bit (.cas, .rom, .xex, .atr)"),
+            ("emu_bbc_apple", "BBC Micro / Apple II / Vintage BASIC (.uef, .ssd, .bas, .bin)"),
+        ]
+
+        retro_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        retro_box.add_css_class("dev-panel")
+        retro_hdr = Gtk.Label(
+            label="Supported Games & Retro Hardware Emulation:",
+            xalign=0,
+        )
+        retro_hdr.add_css_class("sidebar-title")
+        retro_box.append(retro_hdr)
+        retro_sub = Gtk.Label(
+            label="Choose specific hardware platforms to enable or keep Automated Recognition active for fine-tuned header detection:",
+            xalign=0,
+        )
+        retro_sub.add_css_class("muted-text")
+        retro_sub.set_wrap(True)
+        retro_box.append(retro_sub)
+
+        dev_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        dev_box.add_css_class("dev-panel")
+        dev_hdr = Gtk.Label(
+            label="Developer Fault Simulation Switches (Dynamically triggers Diagnostic Panel):",
+            xalign=0,
+        )
+        dev_hdr.add_css_class("sidebar-title")
+        dev_box.append(dev_hdr)
+
+        dev_defs = [
+            ("sim_missing_ffmpeg", "Simulate FFmpeg Missing (Triggers [FATAL] missing binary check)"),
+            ("sim_missing_assets", "Simulate Asset Failure (Triggers [WARNING] broken asset paths check)"),
+            ("sim_missing_audio", "Simulate Audio Backend Failure (Triggers [WARNING] missing pactl/audio check)"),
+        ]
+
+        setting_checks: Dict[str, Any] = {}
+        updating_checks = {"active": False}
+
+        def apply_settings_to_ui(reveal_diag: bool = False) -> None:
+            conv_voice_chk.set_active(bool(bridge.settings.get("default_voice_intro", True)))
+            pipeline_drawer.set_visible(bool(bridge.settings.get("show_pipeline", False)))
+            curr_lim = int(bridge.settings.get("increment_limit", 0))
+            lim_str = "Infinite (0)" if curr_lim == 0 else str(curr_lim)
+            inc_counter_lbl.set_text(
+                f"Increments Taken: {VideoCrusher.last_increment_count} | Active Limiter: {lim_str}"
+            )
+            is_simple = bool(bridge.settings.get("simpler_gui", False))
+            for w in advanced_widgets:
+                w.set_visible(not is_simple)
+            dev_box.set_visible(bool(bridge.settings.get("dev_mode", False)))
+            if video_enc_holder["ui"] is not None:
+                video_enc_holder["ui"]["set_override"](
+                    bool(bridge.settings.get("override_empirical_limits", False))
+                )
+            evaluate_diagnostics(reveal_banner=reveal_diag)
+
+        set_pref_card = make_gtk_subcard("AUTOMATION & WORKFLOW PREFERENCES")
+        for s_key, s_label in setting_defs:
+            chk = Gtk.CheckButton(label=s_label)
+            chk.set_active(bool(bridge.settings.get(s_key, False)))
+            setting_checks[s_key] = chk
+
+            def _on_chk_toggled(btn: Any, k: str = s_key) -> None:
+                if updating_checks["active"]:
+                    return
+                bridge.update_setting(k, btn.get_active())
+                apply_settings_to_ui(reveal_diag=False)
+                set_status(f"Setting updated: {k} = {btn.get_active()}")
+
+            chk.connect("toggled", _on_chk_toggled)
+            set_pref_card.append(chk)
+
+        # Increment Limiter Control in Settings (0 = Infinite, 1..100 = Max Increments)
+        inc_lim_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        inc_lim_lbl = Gtk.Label(
+            label="Increment Limiter (0 = Infinite, 1-100 = Max Increments allowed per video):",
+            xalign=0,
+        )
+        inc_lim_spin = Gtk.SpinButton.new_with_range(0, 100, 1)
+        inc_lim_spin.set_value(int(bridge.settings.get("increment_limit", 0)))
+        inc_lim_spin.add_css_class("telemetry-mono")
+        inc_lim_status = Gtk.Label(
+            label=(
+                "[Infinite]"
+                if int(bridge.settings.get("increment_limit", 0)) == 0
+                else f"[Max {int(bridge.settings.get('increment_limit', 0))} increments]"
+            ),
+            xalign=0,
+        )
+        inc_lim_status.add_css_class("muted-text")
+        inc_lim_status.add_css_class("telemetry-mono")
+
+        def _on_inc_limit_changed(spin_btn: Any) -> None:
+            val = max(0, min(100, int(spin_btn.get_value())))
+            bridge.update_setting("increment_limit", val)
+            inc_lim_status.set_text("[Infinite]" if val == 0 else f"[Max {val} increments]")
+            apply_settings_to_ui(reveal_diag=False)
+            set_status(
+                f"Setting updated: increment_limit = {'Infinite (0)' if val == 0 else val}"
+            )
+
+        inc_lim_spin.connect("value-changed", _on_inc_limit_changed)
+        inc_lim_row.append(inc_lim_lbl)
+        inc_lim_row.append(inc_lim_spin)
+        inc_lim_row.append(inc_lim_status)
+        set_pref_card.append(inc_lim_row)
+
+        # Legato Note Smoothing & Transient Blip Filter Controls in Settings
+        legato_set_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        legato_set_row.append(Gtk.Label(label="Legato Merge Gap (ms, 0-300):", xalign=0))
+        legato_set_spin = Gtk.SpinButton.new_with_range(0, 300, 5)
+        legato_set_spin.set_value(int(bridge.settings.get("legato_gap_ms", 80)))
+        legato_set_spin.add_css_class("telemetry-mono")
+        legato_set_row.append(legato_set_spin)
+
+        legato_set_row.append(Gtk.Label(label="Min Blip Filter (ms, 0-200):", xalign=0))
+        blip_set_spin = Gtk.SpinButton.new_with_range(0, 200, 5)
+        blip_set_spin.set_value(int(bridge.settings.get("min_blip_duration_ms", 30)))
+        blip_set_spin.add_css_class("telemetry-mono")
+        legato_set_row.append(blip_set_spin)
+
+        def _on_gtk_legato_gap_changed(spin_btn: Any) -> None:
+            val = max(0, min(300, int(spin_btn.get_value())))
+            bridge.update_setting("legato_gap_ms", val)
+            if int(mtrans_legato_spin.get_value()) != val:
+                mtrans_legato_spin.set_value(val)
+            if int(legato_set_spin.get_value()) != val:
+                legato_set_spin.set_value(val)
+            set_status(f"Setting updated: legato_gap_ms = {val}ms")
+
+        def _on_gtk_min_blip_changed(spin_btn: Any) -> None:
+            val = max(0, min(200, int(spin_btn.get_value())))
+            bridge.update_setting("min_blip_duration_ms", val)
+            if int(mtrans_blip_spin.get_value()) != val:
+                mtrans_blip_spin.set_value(val)
+            if int(blip_set_spin.get_value()) != val:
+                blip_set_spin.set_value(val)
+            set_status(f"Setting updated: min_blip_duration_ms = {val}ms")
+
+        legato_set_spin.connect("value-changed", _on_gtk_legato_gap_changed)
+        blip_set_spin.connect("value-changed", _on_gtk_min_blip_changed)
+        mtrans_legato_spin.connect("value-changed", _on_gtk_legato_gap_changed)
+        mtrans_blip_spin.connect("value-changed", _on_gtk_min_blip_changed)
+        set_pref_card.append(legato_set_row)
+        v_set.append(set_pref_card)
+
+        for rg_key, rg_label in retro_game_defs:
+            rg_chk = Gtk.CheckButton(label=rg_label)
+            rg_chk.set_active(bool(bridge.settings.get(rg_key, True)))
+            setting_checks[rg_key] = rg_chk
+
+            def _on_rg_chk_toggled(btn: Any, k: str = rg_key) -> None:
+                if updating_checks["active"]:
+                    return
+                bridge.update_setting(k, btn.get_active())
+                set_status(f"Supported Games setting '{k}' = {btn.get_active()}")
+
+            rg_chk.connect("toggled", _on_rg_chk_toggled)
+            retro_box.append(rg_chk)
+
+        retro_exp = Gtk.Expander(label="Supported Games & Retro Hardware Emulation")
+        retro_exp.set_expanded(False)
+        retro_exp.set_child(retro_box)
+        v_set.append(retro_exp)
+
+        for d_key, d_label in dev_defs:
+            d_chk = Gtk.CheckButton(label=d_label)
+            d_chk.set_active(bridge.settings.get(d_key, False))
+            setting_checks[d_key] = d_chk
+
+            def _on_dev_chk_toggled(btn: Any, k: str = d_key) -> None:
+                if updating_checks["active"]:
+                    return
+                bridge.update_setting(k, btn.get_active())
+                apply_settings_to_ui(reveal_diag=btn.get_active())
+                set_status(f"Developer simulation '{k}' = {btn.get_active()}")
+
+            d_chk.connect("toggled", _on_dev_chk_toggled)
+            dev_box.append(d_chk)
+
+        v_set.append(dev_box)
+        stack.add_named(v_set_scroll, "settings")
+
+        def _hide_pipeline(*_: Any) -> None:
+            pipeline_drawer.set_visible(False)
+            bridge.update_setting("show_pipeline", False)
+            if "show_pipeline" in setting_checks:
+                setting_checks["show_pipeline"].set_active(False)
+
+        pipe_close_btn.connect("clicked", _hide_pipeline)
+
+        def get_sel(key: str, dd: Any) -> str:
+            idx = dd.get_selected()
+            items = state_files[key]
+            return items[idx] if 0 <= idx < len(items) else ""
+
+        def get_gtk_text_box_str() -> str:
+            start_it = txt_in_buf.get_start_iter()
+            end_it = txt_in_buf.get_end_iter()
+            return txt_in_buf.get_text(start_it, end_it, False)
+
+        # Signal Connections for VIEW 1: Text & Data Storage
+        btn_txt_enc_box.connect(
+            "clicked",
+            lambda *_: bridge.encode_text_blocks(
+                get_gtk_text_box_str(),
+                "",
+                txt_doc_entry.get_text(),
+                prof_keys[conv_prof_dd.get_selected()],
+                int(txt_blk_spin.get_value()),
+                conv_voice_chk.get_active(),
+                out_cb=set_gtk_text_console,
+            ),
+        )
+        btn_txt_enc_file.connect(
+            "clicked",
+            lambda *_: bridge.encode_text_blocks(
+                "",
+                get_sel("text_files", txt_file_dd),
+                txt_doc_entry.get_text(),
+                prof_keys[conv_prof_dd.get_selected()],
+                int(txt_blk_spin.get_value()),
+                conv_voice_chk.get_active(),
+                out_cb=set_gtk_text_console,
+            ),
+        )
+        btn_txt_dec_wav.connect(
+            "clicked",
+            lambda *_: bridge.decode_wav_to_text_console(
+                get_sel("text_wavs", txt_wav_dd),
+                prof_keys[conv_prof_dd.get_selected()],
+                out_cb=set_gtk_text_console,
+            ),
+        )
+
+        # Signal Connections for VIEW 2: Mystery Cassette Inspection Sandbox
+        btn_sand_inspect.connect(
+            "clicked",
+            lambda *_: bridge.sandbox_inspect_wav(
+                get_sel("text_wavs", sand_wav_dd),
+                prof_keys[conv_prof_dd.get_selected()],
+                out_cb=set_gtk_sandbox_report,
+            ),
+        )
+        btn_sand_parse_txt.connect(
+            "clicked",
+            lambda *_: bridge.sandbox_confirm_action("parse_text", out_cb=set_gtk_sandbox_report),
+        )
+        btn_sand_play_sid.connect(
+            "clicked",
+            lambda *_: bridge.sandbox_confirm_action("play_sid", out_cb=set_gtk_sandbox_report),
+        )
+        btn_sand_extract.connect(
+            "clicked",
+            lambda *_: bridge.sandbox_confirm_action("extract_files", out_cb=set_gtk_sandbox_report),
+        )
+        btn_sand_boot_game.connect(
+            "clicked",
+            lambda *_: bridge.sandbox_confirm_action("boot_legacy_game", out_cb=set_gtk_sandbox_report),
+        )
+        btn_sand_decode_nbsc.connect(
+            "clicked",
+            lambda *_: bridge.sandbox_confirm_action("decode_nbsc_video", out_cb=set_gtk_sandbox_report),
+        )
+        btn_sand_play_retro.connect(
+            "clicked",
+            lambda *_: bridge.sandbox_confirm_action("play_retro_cassette", out_cb=set_gtk_sandbox_report),
+        )
+
+        # Signal Connections for VIEW 3: Two-Step Audio -> MIDI -> Retro 3-Voice C64 SID Translator
+        mtrans_keep_midi_chk.connect(
+            "toggled",
+            lambda b: (
+                bridge.update_setting("keep_extracted_midi", b.get_active()),
+                set_status(f"Keep Extracted MIDI = {b.get_active()}"),
+            ),
+        )
+        mtrans_omni_chk.connect(
+            "toggled",
+            lambda b: (
+                bridge.update_setting("omni_mode", b.get_active()),
+                set_status(f"Omni-Transcription (Voice-to-MIDI) = {b.get_active()}"),
+            ),
+        )
+        btn_mtrans_midi_only.connect(
+            "clicked",
+            lambda *_: bridge.extract_audio_to_midi_only(
+                get_sel("modern_audio", mtrans_audio_dd),
+                title=mtrans_title_entry.get_text(),
+                max_dur_sec=float(mtrans_conv_spin.get_value()),
+                stress_mode=gtk_stress_state["mode"],
+                legato_gap_ms=float(mtrans_legato_spin.get_value()),
+                min_blip_ms=float(mtrans_blip_spin.get_value()),
+                omni_mode=mtrans_omni_chk.get_active(),
+                out_cb=set_gtk_mtrans_log,
+            ),
+        )
+        btn_mtrans_run.connect(
+            "clicked",
+            lambda *_: bridge.translate_modern_music_to_sid(
+                get_sel("modern_audio", mtrans_audio_dd),
+                title=mtrans_title_entry.get_text(),
+                max_dur_sec=float(mtrans_conv_spin.get_value()),
+                playback_dur_sec=float(mtrans_play_spin.get_value()),
+                play_after=True,
+                stress_mode=gtk_stress_state["mode"],
+                keep_midi=mtrans_keep_midi_chk.get_active(),
+                legato_gap_ms=float(mtrans_legato_spin.get_value()),
+                min_blip_ms=float(mtrans_blip_spin.get_value()),
+                omni_mode=mtrans_omni_chk.get_active(),
+                out_cb=set_gtk_mtrans_log,
+            ),
+        )
+        btn_mtrans_play.connect(
+            "clicked",
+            lambda *_: bridge.play_sid_internally(
+                get_sel("sid_files", mtrans_sid_dd),
+                duration_sec=float(mtrans_play_spin.get_value()),
+                stress_mode=gtk_stress_state["mode"],
+                out_cb=set_gtk_mtrans_log,
+            ),
+        )
+        btn_mtrans_stop.connect(
+            "clicked",
+            lambda *_: bridge.stop_audio_playback(),
+        )
+        btn_mtrans_enc.connect(
+            "clicked",
+            lambda *_: bridge.encode_retro_game(
+                get_sel("sid_files", mtrans_sid_dd),
+                prof_keys[conv_prof_dd.get_selected()],
+                conv_voice_chk.get_active(),
+                report_cb=set_gtk_mtrans_log,
+            ),
+        )
+        btn_mtrans_prg.connect(
+            "clicked",
+            lambda *_: bridge.export_sid_to_prg(
+                get_sel("sid_files", mtrans_sid_dd),
+                out_cb=set_gtk_mtrans_log,
+            ),
+        )
+
+        btn_conv_one.connect(
+            "clicked",
+            lambda *_: bridge.encode_files(
+                [get_sel("to_convert", conv_dd)] if get_sel("to_convert", conv_dd) else [],
+                prof_keys[conv_prof_dd.get_selected()],
+                conv_voice_chk.get_active(),
+                conv_out_entry.get_text(),
+            ),
+        )
+        btn_conv_all.connect(
+            "clicked",
+            lambda *_: bridge.encode_files(
+                list(state_files["to_convert"]),
+                prof_keys[conv_prof_dd.get_selected()],
+                conv_voice_chk.get_active(),
+                conv_out_entry.get_text(),
+            ),
+        )
+        btn_crush_run.connect(
+            "clicked",
+            lambda *_: bridge.crush_video(
+                get_sel("videos", crush_dd),
+                prof_keys[crush_prof_dd.get_selected()],
+                force_monochrome=False,
+            ),
+        )
+        btn_crush_mono.connect(
+            "clicked",
+            lambda *_: bridge.crush_video(
+                get_sel("videos", crush_dd),
+                prof_keys[crush_prof_dd.get_selected()],
+                force_monochrome=True,
+            ),
+        )
+        btn_img_convert.connect(
+            "clicked",
+            lambda *_: bridge.convert_image_file(
+                get_sel("images", img_dd),
+                prof_keys[crush_prof_dd.get_selected()],
+                force_convert=True,
+            ),
+        )
+        btn_retro_inspect.connect(
+            "clicked",
+            lambda *_: bridge.inspect_retro_game(
+                get_sel("retro", retro_dd),
+                prof_keys[conv_prof_dd.get_selected()],
+                report_cb=set_gtk_retro_report,
+            ),
+        )
+        btn_retro_emulate.connect(
+            "clicked",
+            lambda *_: bridge.emulate_retro_game(
+                get_sel("retro", retro_dd),
+                duration_sec=8.0,
+                report_cb=set_gtk_retro_report,
+            ),
+        )
+        btn_retro_encode.connect(
+            "clicked",
+            lambda *_: bridge.encode_retro_game(
+                get_sel("retro", retro_dd),
+                prof_keys[conv_prof_dd.get_selected()],
+                conv_voice_chk.get_active(),
+                report_cb=set_gtk_retro_report,
+            ),
+        )
+        btn_retro_load_tape.connect(
+            "clicked",
+            lambda *_: bridge.load_and_emulate_from_tape(
+                get_sel("rx", retro_tape_dd),
+                prof_keys[conv_prof_dd.get_selected()],
+                duration_sec=8.0,
+                report_cb=set_gtk_retro_report,
+            ),
+        )
+        btn_play_run.connect(
+            "clicked",
+            lambda *_: bridge.play_audio(
+                get_sel("export", play_dd),
+                int(play_cd_spin.get_value()),
+            ),
+        )
+        _gtk_snack_cache: Dict[str, Any] = {"visible": False, "locked": None, "state": None, "live_nbsc": None}
+
+        dcd_snack_click = Gtk.GestureClick()
+        dcd_snack_click.connect(
+            "pressed",
+            lambda *_a: switch_section("nbsc_live" if _gtk_snack_cache.get("live_nbsc") else "record"),
+        )
+        dcd_snackbar.add_controller(dcd_snack_click)
+
+        def _sync_gtk_snackbar(
+            visible: bool,
+            locked: bool = False,
+            text: str = "",
+            live_nbsc: bool = False,
+        ) -> None:
+            if not visible:
+                if _gtk_snack_cache["visible"]:
+                    dcd_snackbar.set_visible(False)
+                    _gtk_snack_cache["visible"] = False
+                    _gtk_snack_cache["locked"] = None
+                    _gtk_snack_cache["live_nbsc"] = None
+                return
+            if _gtk_snack_cache["locked"] != locked or _gtk_snack_cache["live_nbsc"] != live_nbsc or not _gtk_snack_cache["visible"]:
+                dcd_snackbar.remove_css_class("dcd-snackbar")
+                dcd_snackbar.remove_css_class("dcd-snackbar-locked")
+                dcd_snack_badge.remove_css_class("dcd-snack-badge")
+                dcd_snack_badge.remove_css_class("dcd-snack-badge-locked")
+                if locked:
+                    dcd_snackbar.add_css_class("dcd-snackbar-locked")
+                    dcd_snack_badge.add_css_class("dcd-snack-badge-locked")
+                    dcd_snack_badge.set_text("LIVE NBSC+ VIDEO" if live_nbsc else "CARRIER LOCKED")
+                else:
+                    dcd_snackbar.add_css_class("dcd-snackbar")
+                    dcd_snack_badge.add_css_class("dcd-snack-badge")
+                    dcd_snack_badge.set_text("DCD ARMED")
+                dcd_snack_hint.set_text(
+                    "Open Media > Live NBSC+ Video ->" if live_nbsc else "Open Tape Transport > Record ->"
+                )
+                _gtk_snack_cache["locked"] = locked
+                _gtk_snack_cache["live_nbsc"] = bool(live_nbsc)
+            if text:
+                dcd_snack_lbl.set_text(text)
+            if not _gtk_snack_cache["visible"]:
+                dcd_snackbar.set_visible(True)
+                _gtk_snack_cache["visible"] = True
+
+        def _on_gtk_dcd_status(snap: Dict[str, Any]) -> None:
+            def _do() -> None:
+                st = snap.get("state", "STOPPED")
+                hz = snap.get("peak_hz", 0.0)
+                db = snap.get("rms_db", -96.0)
+                buf = snap.get("buffered_sec", 0.0)
+                std = snap.get("standard", "")
+                cap = snap.get("captured_sec", 0.0)
+                sig_warn = snap.get("signal_warning", "")
+                tail_rem = snap.get("tail_countdown_sec", None)
+                live_nbsc = bool(snap.get("live_nbsc_verified", False))
+                live_lbl = str(snap.get("live_nbsc_label", ""))
+                dcd_telemetry_lbl.set_text(
+                    f"State: {st} | Buf: {buf:.1f}s/5.0s | Cap: {cap:.1f}s | Peak: {hz:.0f} Hz ({db:.1f} dBFS) | {std}"
+                )
+                dcd_buf_bar.set_fraction(max(0.0, min(1.0, buf / 5.0)))
+
+                gtk_vis_state["waveform"] = snap.get("waveform_pts", [0.0] * 48)
+                gtk_vis_state["bars"] = snap.get("spectrum_bars", [0.0] * 24)
+                gtk_vis_state["locked"] = (st == "CARRIER_LOCKED")
+                gtk_vis_state["monitoring"] = st in ("LISTENING", "MONITORING")
+                gtk_vis_state["peak_hz"] = hz
+                gtk_vis_state["rms_db"] = db
+                dcd_vis_area.queue_draw()
+
+                dcd_signal_warn_lbl.remove_css_class("dcd-warning-active")
+                dcd_signal_warn_lbl.remove_css_class("dcd-warning-countdown")
+                if sig_warn:
+                    dcd_signal_warn_lbl.set_text(sig_warn)
+                    if st == "CARRIER_LOCKED":
+                        dcd_signal_warn_lbl.add_css_class(
+                            "dcd-warning-countdown" if tail_rem is not None else "dcd-warning-active"
+                        )
+                else:
+                    dcd_signal_warn_lbl.set_text(
+                        "Standby -- Arm DCD or Live Scope to monitor incoming cassette audio."
+                    )
+
+                state_changed = _gtk_snack_cache["state"] != st
+                if state_changed:
+                    _gtk_snack_cache["state"] = st
+                    for cls_old in ("dcd-badge-off", "dcd-badge-armed", "dcd-badge-locked"):
+                        dcd_badge.remove_css_class(cls_old)
+
+                if st == "CARRIER_LOCKED":
+                    dcd_badge.set_text(f"DCD: LOCKED {hz:.0f}Hz")
+                    btn_dcd_finish.set_sensitive(True)
+                    if state_changed:
+                        dcd_badge.add_css_class("dcd-badge-locked")
+                        dcd_panel.remove_css_class("dcd-panel")
+                        dcd_panel.add_css_class("dcd-panel-locked")
+                    _sync_gtk_snackbar(
+                        True,
+                        locked=True,
+                        text=(
+                            f"LIVE NBSC ({live_lbl}) -- Streaming frames ({cap:.1f}s)"
+                            if live_nbsc
+                            else (sig_warn or f"CARRIER LOCKED ({hz:.0f} Hz | {std}) -- Streaming tape data ({cap:.1f}s)")
+                        ),
+                        live_nbsc=live_nbsc,
+                    )
+                elif st in ("LISTENING", "DECODING", "MONITORING"):
+                    btn_dcd_finish.set_sensitive(False)
+                    if state_changed:
+                        dcd_badge.set_text(f"DCD: {st}")
+                        dcd_badge.add_css_class("dcd-badge-armed")
+                        dcd_panel.remove_css_class("dcd-panel-locked")
+                        dcd_panel.add_css_class("dcd-panel")
+                    if st == "MONITORING":
+                        lbl_prefix = "Live Audio Scope (Monitor Only)"
+                    elif st == "DECODING":
+                        lbl_prefix = "DCD Decoding Captured Signal"
+                    else:
+                        lbl_prefix = "DCD Armed: Listening for pilot tone"
+                    _sync_gtk_snackbar(
+                        True,
+                        locked=False,
+                        text=f"{lbl_prefix}... | Buffer {buf:.1f}s / 5.0s | Peak {hz:.0f} Hz ({db:.1f} dBFS)",
+                        live_nbsc=False,
+                    )
+                else:
+                    btn_dcd_finish.set_sensitive(False)
+                    if state_changed:
+                        dcd_badge.set_text("DCD: OFF")
+                        dcd_badge.add_css_class("dcd-badge-off")
+                        dcd_panel.remove_css_class("dcd-panel-locked")
+                        dcd_panel.add_css_class("dcd-panel")
+                    _sync_gtk_snackbar(False)
+
+            _dispatch_gtk(_do)
+
+        def _toggle_gtk_dcd(*_: Any) -> None:
+            if bridge.is_squelch_running():
+                bridge.stop_squelch_daemon(flush_locked=True, blocking=False)
+                if hasattr(btn_dcd_toggle, "_lbl"):
+                    btn_dcd_toggle._lbl.set_text("Arm Auto-Decode Squelch (5s Rolling DCD)")
+                nbsc_live_ui["set_dcd_button_armed"](False)
+                _on_gtk_dcd_status({"state": "STOPPED", "buffered_sec": 0.0, "standard": "Stopped"})
+            else:
+                prof_k = prof_keys[dec_prof_dd.get_selected()] if dec_prof_dd.get_selected() < len(prof_keys) else "standard"
+                mon_only = bool(dcd_monitor_chk.get_active())
+                btn_dcd_toggle.set_sensitive(False)
+                if hasattr(btn_dcd_toggle, "_lbl"):
+                    btn_dcd_toggle._lbl.set_text("Starting Scope..." if mon_only else "Arming Auto-Decode Squelch...")
+                bridge.start_squelch_daemon(
+                    profile_key=prof_k,
+                    dcd_status_cb=_on_gtk_dcd_status,
+                    dcd_result_cb=lambda r: _dispatch_gtk(lambda: dcd_result_lbl.set_text(r.get("summary", ""))),
+                    enable_loopback=bool(dcd_loopback_chk.get_active()),
+                    monitor_only=mon_only,
+                    enable_audio_cue=bool(dcd_cue_chk.get_active()),
+                    auto_play_retro=bool(dcd_retro_play_chk.get_active()),
+                    live_video_callback=None if mon_only else nbsc_live_ui["on_dcd_live_event"],
+                    live_buffer_mode=nbsc_live_ui["controller"].buffer_mode,
+                    on_started_cb=lambda ok: _dispatch_gtk(
+                        lambda: (
+                            btn_dcd_toggle.set_sensitive(True),
+                            btn_dcd_toggle._lbl.set_text(
+                                ("Stop Live Scope" if mon_only else "Disarm Auto-Decode Squelch (DCD)")
+                                if ok
+                                else "Arm Auto-Decode Squelch (5s Rolling DCD)"
+                            ) if hasattr(btn_dcd_toggle, "_lbl") else None,
+                            nbsc_live_ui["set_dcd_button_armed"](bool(ok)),
+                            _sync_gtk_snackbar(
+                                ok,
+                                locked=False,
+                                text=("Live Scope Active (Monitor Only)" if mon_only else "DCD Armed: Listening for pilot tone...") if ok else "",
+                            ),
+                        )
+                    ),
+                )
+
+        def _abort_gtk_dcd(*_: Any) -> None:
+            bridge.force_abort_squelch()
+            if hasattr(btn_dcd_toggle, "_lbl"):
+                btn_dcd_toggle._lbl.set_text("Arm Auto-Decode Squelch (5s Rolling DCD)")
+            nbsc_live_ui["set_dcd_button_armed"](False)
+            btn_dcd_toggle.set_sensitive(True)
+            btn_dcd_finish.set_sensitive(False)
+            dcd_result_lbl.set_text("ABORTED / RESET -- Stream closed safely (no decode).")
+            _on_gtk_dcd_status({
+                "state": "STOPPED",
+                "buffered_sec": 0.0,
+                "standard": "Aborted / Reset",
+                "signal_warning": "ABORTED / RESET -- Stream closed safely (no decode).",
+            })
+
+        video_enc_ui = build_gtk4_video_encoding_page(
+            app=app,
+            bridge=bridge,
+            stack=stack,
+            make_gtk_section_header=make_gtk_section_header,
+            make_gtk_action_button=make_gtk_action_button,
+            append_gtk_ribbon=append_gtk_ribbon,
+            get_profile_key=lambda: prof_keys[crush_prof_dd.get_selected()],
+            set_status=set_status,
+            initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
+        )
+        video_enc_holder["ui"] = video_enc_ui
+
+        export_ui = build_gtk4_export_page(
+            app=app,
+            stack=stack,
+            parent_window=win,
+            make_gtk_section_header=make_gtk_section_header,
+            make_gtk_action_button=make_gtk_action_button,
+            append_gtk_ribbon=append_gtk_ribbon,
+            set_status=set_status,
+            append_log=append_log,
+        )
+        export_holder["ui"] = export_ui
+
+        build_gtk4_info_page(
+            stack=stack,
+            make_gtk_section_header=make_gtk_section_header,
+        )
+
+        nbsc_live_ui = build_gtk4_nbsc_live_page(
+            app=app,
+            bridge=bridge,
+            stack=stack,
+            make_gtk_section_header=make_gtk_section_header,
+            make_gtk_action_button=make_gtk_action_button,
+            append_gtk_ribbon=append_gtk_ribbon,
+            switch_section=switch_section,
+            dispatch_gtk=_dispatch_gtk,
+            set_status=set_status,
+            append_log=append_log,
+            toggle_global_dcd_cb=lambda: _toggle_gtk_dcd(),
+            alive_flag=_gtk_alive,
+        )
+        nbsc_live_holder["ui"] = nbsc_live_ui
+
+        def _update_gtk_cal_badge(prof: CalibrationProfile) -> None:
+            kind, short_lbl, detail_tip = DeckRegistry.load().status_badge()
+            gtk_cal_badge_btn.set_label(short_lbl)
+            gtk_cal_badge_btn.set_tooltip_text(detail_tip)
+            for cls_n in ("cal-badge-active", "cal-badge-bypassed", "cal-badge-stale"):
+                gtk_cal_badge_btn.remove_css_class(cls_n)
+            gtk_cal_badge_btn.add_css_class(f"cal-badge-{kind}")
+            if video_enc_holder["ui"] is not None:
+                video_enc_holder["ui"]["sync_from_calibration"](prof)
+
+        cal_ui = build_gtk4_calibration_page(
+            app=app,
+            bridge=bridge,
+            stack=stack,
+            make_gtk_section_header=make_gtk_section_header,
+            make_gtk_action_button=make_gtk_action_button,
+            append_gtk_ribbon=append_gtk_ribbon,
+            dispatch_gtk=_dispatch_gtk,
+            set_status=set_status,
+            append_log=append_log,
+            on_profile_changed=_update_gtk_cal_badge,
+        )
+        _update_gtk_cal_badge(DeckRegistry.load().active_profile())
+
+        dashboard_ui = build_gtk4_dashboard_page(
+            app=app,
+            stack=stack,
+            get_gtk_texture=get_gtk_texture,
+            get_asset_icon_path=get_asset_icon_path,
+            switch_section=switch_section,
+            set_status=set_status,
+            alive_flag=_gtk_alive,
+        )
+
+        btn_dcd_toggle.connect("clicked", _toggle_gtk_dcd)
+        btn_dcd_finish.connect("clicked", lambda *_: bridge.finish_squelch_capture_now())
+        btn_dcd_abort.connect("clicked", _abort_gtk_dcd)
+        btn_rec_run.connect(
+            "clicked",
+            lambda *_: bridge.record_audio(
+                rec_name_entry.get_text(),
+                int(rec_dur_spin.get_value()),
+            ),
+        )
+        btn_dec_run.connect(
+            "clicked",
+            lambda *_: bridge.decode_audio(
+                get_sel("rx", dec_dd),
+                prof_keys[dec_prof_dd.get_selected()],
+            ),
+        )
+        btn_vu_run.connect(
+            "clicked",
+            lambda *_: (
+                pipeline_drawer.set_visible(True),
+                bridge.run_vu_meter(6.0),
+            ),
+        )
+        btn_test_run.connect("clicked", lambda *_: bridge.run_self_test())
+        btn_refresh_all.connect("clicked", lambda *_: refresh_lists())
+
+        def _check_gtk_folder_diff() -> bool:
+            _gtk_folder_snapshot["debounce_pending"] = False
+            if not _gtk_alive.get("ok"):
+                return False
+            try:
+                cur_sig = WorkspaceFolderWatcher.compute_snapshot(app)
+                if _gtk_folder_snapshot["sig"] is not None and cur_sig != _gtk_folder_snapshot["sig"]:
+                    _gtk_folder_snapshot["sig"] = cur_sig
+                    refresh_lists()
+            except Exception:
+                pass
+            return False
+
+        def _on_gio_dir_event(*_args: Any) -> None:
+            if not _gtk_alive.get("ok") or _gtk_folder_snapshot["debounce_pending"]:
+                return
+            _gtk_folder_snapshot["debounce_pending"] = True
+            GLib.timeout_add(110, _check_gtk_folder_diff)
+
+        def _sync_gio_folder_monitors() -> None:
+            for d_path in WorkspaceFolderWatcher.watched_directories(app):
+                if d_path in _gtk_folder_monitors:
+                    continue
+                try:
+                    gfile = Gio.File.new_for_path(d_path)
+                    mon = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+                    mon.connect("changed", _on_gio_dir_event)
+                    _gtk_folder_monitors[d_path] = mon
+                except Exception:
+                    pass
+
+        def _poll_gtk_workspace_folders() -> bool:
+            if not _gtk_alive.get("ok"):
+                return False
+            _sync_gio_folder_monitors()
+            _check_gtk_folder_diff()
+            return bool(_gtk_alive.get("ok"))
+
+        def _on_gtk_close(*_args: Any) -> bool:
+            _gtk_alive["ok"] = False
+            for mon in list(_gtk_folder_monitors.values()):
+                try:
+                    mon.cancel()
+                except Exception:
+                    pass
+            _gtk_folder_monitors.clear()
+            dashboard_ui["shutdown"]()
+            nbsc_live_ui["shutdown"]()
+            ReelyRouteMonitor.instance().stop()
+            bridge.force_abort_squelch()
+            return False
+
+        win.connect("close-request", _on_gtk_close)
+        startup_view = resolve_startup_view(bridge.settings, PAGE_TO_CATEGORY.keys())
+        switch_section(startup_view, persist_last=False)
+        apply_settings_to_ui(reveal_diag=True)
+        refresh_lists()
+        _sync_gio_folder_monitors()
+        if dry_run:
+            def _finish_dry_run() -> bool:
+                try:
+                    assert len(_gtk_folder_monitors) > 0, "Expected Gio folder monitors to initialize"
+                    assert _gtk_folder_snapshot["sig"] is not None, "Expected folder snapshot"
+                    switch_section("dashboard", persist_last=False)
+                    assert active_gtk_state["page"] == "dashboard"
+                    dashboard_ui["set_hovered_key"]("calibration")
+                    assert dashboard_ui["get_state"]()["hover_key"] == "calibration"
+                    dashboard_ui["set_hovered_key"](None)
+                    for sec_k in ("music_trans", "crush", "video_encode", "nbsc_live", "export_file", "info"):
+                        switch_section(sec_k, persist_last=False)
+                    assert export_holder["ui"] is not None
+                    assert export_holder["ui"]["get_dest_dir"]().endswith("Downloads")
+                    assert gtk_vol_box.get_visible(), "Expected top-right volume control beside calibration badge"
+                    gtk_vol_scale.set_value(55.0)
+                    assert int(round(gtk_vol_scale.get_value())) == 55
+                    gtk_vol_mute_btn.emit("clicked")
+                    assert _gtk_vol_state["muted"] != _gtk_init_muted
+                    gtk_vol_mute_btn.emit("clicked")
+                    gtk_vol_scale.set_value(float(_gtk_init_vol))
+                    if video_enc_holder["ui"] is not None:
+                        video_enc_holder["ui"]["set_preset"]("nbsc_plus_200_15s_exp")
+                        video_enc_holder["ui"]["set_override"](False)
+                        assert not video_enc_holder["ui"]["get_state"]()["encode_sensitive"]
+                        video_enc_holder["ui"]["set_override"](True)
+                        assert video_enc_holder["ui"]["get_state"]()["encode_sensitive"]
+                        video_enc_holder["ui"]["set_override"](
+                            bool(bridge.settings.get("override_empirical_limits", False))
+                        )
+                        video_enc_holder["ui"]["select_safe_preset"]()
+                except Exception as exc:
+                    _activate_error.append(exc)
+                _on_gtk_close()
+                win.close()
+                application.quit()
+                return False
+
+            GLib.timeout_add(80, _finish_dry_run)
+        else:
+            GLib.timeout_add(900, _poll_gtk_workspace_folders)
+            append_log("Reely Ready.\n")
+            win.present()
+
+    def on_activate(application: Any) -> None:
+        try:
+            _activate_impl(application)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            _activate_error.append(exc)
+            if _win_ref:
+                try:
+                    _win_ref[0].close()
+                except Exception:
+                    pass
+            application.quit()
+
+    gtk_app.connect("activate", on_activate)
+    gtk_app.run([])
+    if _activate_error:
+        raise _activate_error[0]
+    if dry_run:
+        print("GTK 4.0 Dark-Grey Sidebar GUI, Calibration Category, Asset Icons, Gio Monitors & PreflightAuditor verified cleanly (dry-run).")
+
+
+def launch_gui(
+    app: Optional[Any] = None,
+    dry_run: bool = False,
+    preflight_issue: Optional[str] = None,
+) -> None:
+    """
+    Main GUI launcher entry point.
+
+    Instantiates `CassetteApp` if not provided, ensures heavy DSP modules are
+    loaded, prefers standard library `tkinter` when available, and automatically
+    falls back to native GNOME `GTK 4.0` (`gi.repository.Gtk`) on systems where
+    `tkinter` is omitted.
+    """
+    _ensure_dsp_loaded()
+    if app is None:
+        from Reely_Core.core.app import CassetteApp
+        app = CassetteApp(BASE_DIR)
+
+    try:
+        import tkinter  # noqa: F401
+        _run_tkinter_gui(app, dry_run=dry_run, preflight_issue=preflight_issue)
+        return
+    except ImportError:
+        pass
+
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk  # noqa: F401
+        _run_gtk4_gui(app, dry_run=dry_run, preflight_issue=preflight_issue)
+        return
+    except Exception as e:
+        print(f"GUI unavailable (neither tkinter nor GTK 4.0 could be initialized: {e}).")
+        print("Falling back to interactive CLI menu...")
+        if not dry_run:
+            app.run_menu()
+
+
+if __name__ == "__main__":
+    is_dry = "--dry-run" in sys.argv
+    pf_issue: Optional[str] = None
+    if "--preflight-issue" in sys.argv:
+        idx = sys.argv.index("--preflight-issue")
+        if idx + 1 < len(sys.argv):
+            pf_issue = sys.argv[idx + 1]
+    launch_gui(dry_run=is_dry, preflight_issue=pf_issue)

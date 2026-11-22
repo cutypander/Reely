@@ -1,0 +1,5 @@
+📁 ACTIVITY LOGS
+================
+Contains 'tape_activity.log'.
+Records what happened, when, where, file sizes, duration, checksums, and operational status.
+You can review this anytime in a text editor or directly in the app menu.
