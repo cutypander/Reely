@@ -81,6 +81,16 @@ from Reely_Core.Data_Archival.vault_tags import (
     parse_vault_filename,
     resolve_decoder_hints_from_tags,
 )
+from Reely_Core.core.file_io import (
+    find_latest_file_in_dirs,
+    import_files_to_workspace,
+    is_nbsc_vault_filename,
+)
+from Reely_Core.ui.gui_file_io import (
+    open_gtk4_export_dialog,
+    open_gtk4_import_dialog,
+    run_packet_import_flow,
+)
 from Reely_Core.ui.gui_nbsc_live import build_gtk4_nbsc_live_page, build_tk_nbsc_live_page
 from Reely_Core.ui.gui_video_encoding import build_gtk4_video_encoding_page, build_tk_video_encoding_page
 from Reely_Core.ui.gui_calibration import build_gtk4_calibration_page, build_tk_calibration_page
@@ -586,11 +596,13 @@ class PreflightAuditor:
             os.path.join("Reely_Core", "core", "app.py"),
             os.path.join("Reely_Core", "core", "diagnostics.py"),
             os.path.join("Reely_Core", "core", "empirical_limits.py"),
+            os.path.join("Reely_Core", "core", "file_io.py"),
             os.path.join("Reely_Core", "core", "video_crush.py"),
             os.path.join("Reely_Core", "ui", "__init__.py"),
             os.path.join("Reely_Core", "ui", "gui.py"),
             os.path.join("Reely_Core", "ui", "gui_dashboard.py"),
             os.path.join("Reely_Core", "ui", "gui_packets.py"),
+            os.path.join("Reely_Core", "ui", "gui_file_io.py"),
             os.path.join("Reely_Core", "ui", "gui_nbsc_live.py"),
             os.path.join("Reely_Core", "ui", "gui_video_encoding.py"),
             os.path.join("Reely_Core", "ui", "gui_calibration.py"),
@@ -6216,6 +6228,88 @@ def _run_gtk4_gui(
         prof_labels = [PROFILES[k]["name"] for k in prof_keys]
         advanced_widgets: List[Any] = []
 
+        def _gtk_import_packet(
+            title: str,
+            *,
+            dest_dir: Optional[str] = None,
+            convert_root: Optional[str] = None,
+            allowed_subdirs: Optional[Sequence[str]] = None,
+            fallback_subdir: str = "",
+            filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+            routed_exts: Optional[Dict[Tuple[str, ...], str]] = None,
+        ) -> None:
+            def _report(copied: List[str], errors: List[Tuple[str, str]], dest_note: str) -> None:
+                refresh_lists()
+                if copied:
+                    names = ", ".join(os.path.basename(p) for p in copied)
+                    set_status(f"Imported {len(copied)} file(s): {names}")
+                    append_log(f"\n[IMPORT] Added {len(copied)} file(s) ({dest_note}): {names}\n")
+                elif errors:
+                    set_status(f"Import failed: {errors[0][1]}")
+
+            if routed_exts is not None:
+                def _on_routed(paths: List[str]) -> None:
+                    all_copied: List[str] = []
+                    all_errs: List[Tuple[str, str]] = []
+                    for src_p in paths:
+                        low_p = src_p.lower()
+                        norm_p = low_p[:-1] if low_p.endswith(".wav.") else low_p
+                        is_wav_like = is_nbsc_vault_filename(src_p)
+                        target_d = dest_dir or app.to_convert_dir
+                        for exts, custom_d in routed_exts.items():
+                            if (is_wav_like and ".wav" in exts) or any(norm_p.endswith(e) for e in exts):
+                                target_d = custom_d
+                                break
+                        c_list, e_list = import_files_to_workspace([src_p], target_d)
+                        all_copied.extend(c_list)
+                        all_errs.extend(e_list)
+                    _report(all_copied, all_errs, title)
+
+                open_gtk4_import_dialog(
+                    win,
+                    title=title,
+                    filters=filters,
+                    multiple=True,
+                    on_selected=_on_routed,
+                )
+                return
+
+            run_packet_import_flow(
+                win,
+                title=title,
+                dest_dir=dest_dir,
+                convert_root=convert_root,
+                allowed_subdirs=allowed_subdirs,
+                fallback_subdir=fallback_subdir,
+                filters=filters,
+                multiple=True,
+                on_done=lambda c, e: _report(c, e, dest_dir or convert_root or title),
+            )
+
+        def _gtk_export_packet(
+            title: str,
+            src_path: str,
+            *,
+            empty_msg: str = "No output file available to export yet.",
+            clean_nbsc_name: bool = True,
+            filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+        ) -> None:
+            if not src_path or not os.path.isfile(src_path):
+                set_status(empty_msg)
+                return
+            open_gtk4_export_dialog(
+                win,
+                src_path=src_path,
+                title=title,
+                clean_nbsc_name=clean_nbsc_name,
+                filters=filters,
+                on_exported=lambda dst: (
+                    set_status(f"Exported -> {dst}"),
+                    append_log(f"\n[EXPORT] Saved deliverable: {dst}\n"),
+                ),
+                on_error=lambda err: set_status(f"Export failed: {err}"),
+            )
+
         # VIEW 1 (CORE PRIORITY 1): Offline Text & Data Storage (Block-Parsing)
         v_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         v_txt.add_css_class("card-panel")
@@ -6271,7 +6365,16 @@ def _run_gtk4_gui(
         btn_txt_enc_box = make_gtk_action_button("Encode Text Box -> FSK WAV", "code_block", "action-btn")
         btn_txt_enc_file = make_gtk_action_button("Encode Selected .txt/.md -> FSK WAV", "circle_dots", "secondary-btn")
         btn_txt_dec_wav = make_gtk_action_button("Decode Selected WAV -> Plain Text Console", "checkmark", "action-btn")
-        append_gtk_ribbon(v_txt, btn_txt_enc_box, btn_txt_enc_file, btn_txt_dec_wav)
+        btn_txt_imp = make_gtk_action_button("Import Text / WAV...", "file", "secondary-btn")
+        btn_txt_exp = make_gtk_action_button("Export Text / WAV...", "cassette", "secondary-btn")
+        append_gtk_ribbon(
+            v_txt,
+            btn_txt_enc_box,
+            btn_txt_enc_file,
+            btn_txt_dec_wav,
+            btn_txt_imp,
+            btn_txt_exp,
+        )
 
         txt_out_scroll = Gtk.ScrolledWindow()
         txt_out_scroll.set_vexpand(True)
@@ -6313,7 +6416,9 @@ def _run_gtk4_gui(
         btn_sand_inspect = make_gtk_action_button(
             "1. Load & Inspect Cassette WAV Header", "shield", "action-btn"
         )
-        append_gtk_ribbon(sand_card, btn_sand_inspect)
+        btn_sand_imp_wav = make_gtk_action_button("Import WAV...", "audio", "secondary-btn")
+        btn_sand_exp_wav = make_gtk_action_button("Export Inspected WAV...", "cassette", "secondary-btn")
+        append_gtk_ribbon(sand_card, btn_sand_inspect, btn_sand_imp_wav, btn_sand_exp_wav)
 
         btn_sand_parse_txt = make_gtk_action_button("Confirm: Parse Text", "code_block", "secondary-btn")
         btn_sand_play_sid = make_gtk_action_button("Confirm: Play SID", "music", "secondary-btn")
@@ -6366,7 +6471,16 @@ def _run_gtk4_gui(
         v_mtrans.append(d_mtrans)
 
         mtrans_src_card = make_gtk_subcard("SOURCE AUDIO / MIDI & HARDWARE STRESS MODE")
-        mtrans_src_card.append(Gtk.Label(label="Select Modern Audio or MIDI File (.wav, .mp3, .flac, .ogg, .mp4, .mid):", xalign=0))
+        mtrans_pick_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        mtrans_pick_lbl = Gtk.Label(
+            label="Select Modern Audio or MIDI File (.wav, .mp3, .flac, .ogg, .mp4, .mid):",
+            xalign=0,
+        )
+        mtrans_pick_lbl.set_hexpand(True)
+        mtrans_pick_hdr.append(mtrans_pick_lbl)
+        btn_mtrans_imp = make_gtk_action_button("Import Audio / MIDI / SID...", "music", "secondary-btn")
+        mtrans_pick_hdr.append(btn_mtrans_imp)
+        mtrans_src_card.append(mtrans_pick_hdr)
         mtrans_audio_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
         mtrans_src_card.append(mtrans_audio_dd)
 
@@ -6528,9 +6642,11 @@ def _run_gtk4_gui(
         modern_ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         modern_ctrl_row.set_halign(Gtk.Align.START)
         btn_mtrans_midi_only = make_gtk_action_button("Extract Audio -> MIDI", "code_block", "secondary-btn")
+        btn_mtrans_exp_mid = make_gtk_action_button("Export .mid...", "code_block", "secondary-btn")
         mtrans_keep_midi_chk = Gtk.CheckButton(label="Keep Extracted MIDI")
         mtrans_keep_midi_chk.set_active(bool(_gtk_init_cfg.get("keep_extracted_midi", True)))
         modern_ctrl_row.append(btn_mtrans_midi_only)
+        modern_ctrl_row.append(btn_mtrans_exp_mid)
         modern_ctrl_row.append(mtrans_keep_midi_chk)
         mtrans_modern_block.append(modern_ctrl_row)
         mtrans_blocks_row.append(mtrans_modern_block)
@@ -6539,7 +6655,7 @@ def _run_gtk4_gui(
         mtrans_vsep.add_css_class("block-sep-v")
         mtrans_blocks_row.append(mtrans_vsep)
 
-        # Block 2 (Retro): Convert -> .sid, Play .sid, Stop, Encode to Tape, Export .prg
+        # Block 2 (Retro): Convert -> .sid, Play .sid, Stop, Encode to Tape, Export .prg + .sid/.wav Export
         mtrans_retro_block = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         mtrans_retro_block.add_css_class("mtrans-block")
         retro_blk_hdr = Gtk.Label(label="BLOCK 2: RETRO (COMMODORE 64 3-VOICE SID)", xalign=0)
@@ -6559,6 +6675,14 @@ def _run_gtk4_gui(
         retro_ctrl_row.append(btn_mtrans_enc)
         retro_ctrl_row.append(btn_mtrans_prg)
         mtrans_retro_block.append(retro_ctrl_row)
+
+        retro_io_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        retro_io_row.set_halign(Gtk.Align.START)
+        btn_mtrans_exp_sid = make_gtk_action_button("Export .sid...", "music", "secondary-btn")
+        btn_mtrans_exp_wav = make_gtk_action_button("Export .wav...", "audio", "secondary-btn")
+        retro_io_row.append(btn_mtrans_exp_sid)
+        retro_io_row.append(btn_mtrans_exp_wav)
+        mtrans_retro_block.append(retro_io_row)
         mtrans_blocks_row.append(mtrans_retro_block)
 
         mtrans_pipe_card.append(mtrans_blocks_row)
@@ -6624,7 +6748,9 @@ def _run_gtk4_gui(
 
         btn_conv_one = make_gtk_action_button("Convert Selected File", "checkmark", "action-btn")
         btn_conv_all = make_gtk_action_button("Bulk Convert ALL Files in 'Convert/'", "circle_dots", "secondary-btn")
-        append_gtk_ribbon(v_conv, btn_conv_one, btn_conv_all)
+        btn_conv_imp = make_gtk_action_button("Import Files...", "file", "secondary-btn")
+        btn_conv_exp = make_gtk_action_button("Export Archive WAV...", "cassette", "secondary-btn")
+        append_gtk_ribbon(v_conv, btn_conv_one, btn_conv_all, btn_conv_imp, btn_conv_exp)
         stack.add_named(v_conv, "convert")
 
         # VIEW 2: Video Archival (10-Stage Video Crusher & Image Format Converter)
@@ -6707,7 +6833,17 @@ def _run_gtk4_gui(
         btn_retro_emulate = make_gtk_action_button("Boot / Emulate Legacy Binary", "joystick_alt", "action-btn")
         btn_retro_encode = make_gtk_action_button("Encode -> Cassette WAV", "cassette", "secondary-btn")
         btn_retro_load_tape = make_gtk_action_button("Inspect Tape WAV in Sandbox", "games", "secondary-btn")
-        append_gtk_ribbon(v_games, btn_retro_inspect, btn_retro_emulate, btn_retro_encode, btn_retro_load_tape)
+        btn_retro_imp = make_gtk_action_button("Import Retro / WAV...", "games", "secondary-btn")
+        btn_retro_exp = make_gtk_action_button("Export Retro File...", "joystick", "secondary-btn")
+        append_gtk_ribbon(
+            v_games,
+            btn_retro_inspect,
+            btn_retro_emulate,
+            btn_retro_encode,
+            btn_retro_load_tape,
+            btn_retro_imp,
+            btn_retro_exp,
+        )
 
         retro_scroll = Gtk.ScrolledWindow()
         retro_scroll.set_vexpand(True)
@@ -6981,7 +7117,9 @@ def _run_gtk4_gui(
         v_dec.append(dec_card)
 
         btn_dec_run = make_gtk_action_button("Demodulate & Restore Files", "checkmark", "action-btn")
-        append_gtk_ribbon(v_dec, btn_dec_run)
+        btn_dec_imp = make_gtk_action_button("Import WAV...", "audio", "secondary-btn")
+        btn_dec_exp = make_gtk_action_button("Export Restored File...", "checkmark", "secondary-btn")
+        append_gtk_ribbon(v_dec, btn_dec_run, btn_dec_imp, btn_dec_exp)
         stack.add_named(v_dec, "decode")
 
         # VIEW 6: Audio Hardware
@@ -8200,6 +8338,9 @@ def _run_gtk4_gui(
             get_profile_key=lambda: prof_keys[crush_prof_dd.get_selected()],
             set_status=set_status,
             initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
+            parent_window=win,
+            refresh_global_cb=refresh_lists,
+            append_log=append_log,
         )
         video_enc_holder["ui"] = video_enc_ui
 
@@ -8233,6 +8374,8 @@ def _run_gtk4_gui(
             append_log=append_log,
             toggle_global_dcd_cb=lambda: _toggle_gtk_dcd(),
             alive_flag=_gtk_alive,
+            parent_window=win,
+            refresh_global_cb=refresh_lists,
         )
         nbsc_live_holder["ui"] = nbsc_live_ui
 
@@ -8304,6 +8447,187 @@ def _run_gtk4_gui(
             lambda *_: bridge.decode_audio(
                 get_sel("rx", dec_dd),
                 prof_keys[dec_prof_dd.get_selected()],
+            ),
+        )
+
+        # Self-sufficient per-packet Import / Export handlers
+        btn_txt_imp.connect(
+            "clicked",
+            lambda *_: _gtk_import_packet(
+                "Import Text or FSK Cassette WAV (Data_Archival)",
+                dest_dir=app.cassette_text_dir,
+                routed_exts={(".wav",): app.received_dir},
+                filters=[("Text & Cassette WAV", ["*.txt", "*.md", "*.json", "*.csv", "*.log", "*.wav"])],
+            ),
+        )
+        btn_txt_exp.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export FSK WAV or Text File (Data_Archival)",
+                (
+                    get_sel("text_wavs", txt_wav_dd)
+                    or get_sel("text_files", txt_file_dd)
+                    or find_latest_file_in_dirs(
+                        [app.export_loop_dir, app.cassette_text_dir, app.export_dir],
+                        (".wav", ".txt", ".md"),
+                    )
+                    or ""
+                ),
+                empty_msg="No FSK WAV or text file selected/found to export.",
+            ),
+        )
+
+        btn_conv_imp.connect(
+            "clicked",
+            lambda *_: _gtk_import_packet(
+                "Import Files to Bulk Tape Archive (Convert/)",
+                dest_dir=app.to_convert_dir,
+            ),
+        )
+        btn_conv_exp.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export Bulk Archive Tape WAV",
+                (
+                    find_latest_file_in_dirs([app.export_loop_dir, app.export_dir], (".wav",))
+                    or ""
+                ),
+                empty_msg="No encoded archive WAV found in Export/Loop_folder/ or Export/.",
+            ),
+        )
+
+        btn_dec_imp.connect(
+            "clicked",
+            lambda *_: _gtk_import_packet(
+                "Import Cassette Audio Recording (Convert/Loop_folder/)",
+                dest_dir=app.received_dir,
+                filters=[("Cassette Audio", ["*.wav", "*.mp3", "*.flac", "*.ogg", "*.m4a"])],
+            ),
+        )
+        btn_dec_exp.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export Restored File (Data_Archival)",
+                (
+                    find_latest_file_in_dirs(
+                        [
+                            app.cassette_text_dir,
+                            app.converted_dir,
+                            app.formatted_images_dir,
+                            app.formatted_video_dir,
+                            app.cassette_music_dir,
+                        ]
+                    )
+                    or ""
+                ),
+                clean_nbsc_name=False,
+                empty_msg="No restored file found in Formatted/ to export.",
+            ),
+        )
+
+        def _find_music_midi() -> str:
+            sel_src = get_sel("modern_audio", mtrans_audio_dd)
+            search_m = [app.cassette_music_dir, app.export_music_dir, app.converted_dir, app.convert_music_dir]
+            if sel_src:
+                stem = os.path.splitext(os.path.basename(sel_src))[0]
+                if stem:
+                    matched = find_latest_file_in_dirs(search_m, (".mid", ".midi"), contains_any=(stem,))
+                    if matched:
+                        return matched
+            return find_latest_file_in_dirs(search_m, (".mid", ".midi")) or ""
+
+        def _find_music_wav() -> str:
+            sel_sid = get_sel("sid_files", mtrans_sid_dd)
+            search_w = [app.export_music_dir, app.cassette_music_dir, app.export_dir]
+            if sel_sid:
+                stem = os.path.splitext(os.path.basename(sel_sid))[0]
+                if stem:
+                    matched = find_latest_file_in_dirs(search_w, (".wav",), contains_any=(stem,))
+                    if matched:
+                        return matched
+            return find_latest_file_in_dirs(search_w, (".wav",)) or ""
+
+        btn_mtrans_imp.connect(
+            "clicked",
+            lambda *_: _gtk_import_packet(
+                "Import Audio, MIDI, or SID File (Music)",
+                dest_dir=app.convert_music_dir,
+                routed_exts={(".sid",): app.cassette_music_dir},
+                filters=[("Audio / MIDI / SID", ["*.wav", "*.mp3", "*.flac", "*.ogg", "*.m4a", "*.mp4", "*.mid", "*.midi", "*.sid"])],
+            ),
+        )
+        btn_mtrans_exp_mid.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export Extracted MIDI (.mid)",
+                _find_music_midi(),
+                clean_nbsc_name=False,
+                filters=[("MIDI Sequence", ["*.mid", "*.midi"])],
+                empty_msg="No extracted .mid file found in Formatted/Music/ or Export/Music/.",
+            ),
+        )
+        btn_mtrans_exp_sid.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export 3-Voice C64 SID (.sid)",
+                get_sel("sid_files", mtrans_sid_dd)
+                or find_latest_file_in_dirs([app.cassette_music_dir, app.export_music_dir], (".sid",))
+                or "",
+                clean_nbsc_name=False,
+                filters=[("C64 SID Tune", ["*.sid"])],
+                empty_msg="No .sid tune selected or found in Formatted/Music/.",
+            ),
+        )
+        btn_mtrans_exp_wav.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export Rendered / Cassette Audio (.wav)",
+                _find_music_wav(),
+                filters=[("WAV Audio", ["*.wav"])],
+                empty_msg="No rendered or cassette .wav file found for Music Translator.",
+            ),
+        )
+
+        btn_sand_imp_wav.connect(
+            "clicked",
+            lambda *_: _gtk_import_packet(
+                "Import Cassette WAV into Mystery Sandbox",
+                dest_dir=app.received_dir,
+                filters=[("Cassette WAV", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            ),
+        )
+        btn_sand_exp_wav.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export Inspected Cassette WAV",
+                get_sel("text_wavs", sand_wav_dd)
+                or find_latest_file_in_dirs([app.received_dir, app.export_dir], (".wav",))
+                or "",
+                filters=[("WAV Audio", ["*.wav"])],
+                empty_msg="No cassette WAV selected/found to export.",
+            ),
+        )
+
+        btn_retro_imp.connect(
+            "clicked",
+            lambda *_: _gtk_import_packet(
+                "Import Retro Binary / Game or Cassette WAV",
+                dest_dir=app.cassette_games_dir,
+                routed_exts={(".wav",): app.received_dir},
+                filters=[("Retro Binaries & Cassette WAV", ["*.prg", "*.sid", "*.d64", "*.t64", "*.tap", "*.rom", "*.bin", "*.wav"])],
+            ),
+        )
+        btn_retro_exp.connect(
+            "clicked",
+            lambda *_: _gtk_export_packet(
+                "Export Retro Binary or Cassette File",
+                (
+                    get_sel("retro", retro_dd)
+                    or get_sel("rx", retro_tape_dd)
+                    or find_latest_file_in_dirs([app.cassette_games_dir, app.export_dir])
+                    or ""
+                ),
+                empty_msg="No retro binary or tape file selected to export.",
             ),
         )
         btn_vu_run.connect(

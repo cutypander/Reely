@@ -1062,8 +1062,13 @@ class _NBSCChannelTracker:
                     continue
                 f0_sub = scores[0][:s0_hi_rel]
                 for min_h in (0.45, 0.36):
-                    f0_pks = _find_local_peaks(f0_sub, height=min_h, distance=dist)
-                    valid_pks = [idx for idx in f0_pks if float(rms_crop[idx]) >= self.rms_floor]
+                    masked_env0 = [
+                        f0_sub[i] * rms_crop[i]
+                        if (f0_sub[i] >= min_h and float(rms_crop[i]) >= self.rms_floor)
+                        else 0.0
+                        for i in range(s0_hi_rel)
+                    ]
+                    valid_pks = _find_local_peaks(masked_env0, height=1e-6, distance=dist)
                     if valid_pks:
                         chosen = (search_0_lo + valid_pks[0], 0)
                         break
@@ -1071,15 +1076,22 @@ class _NBSCChannelTracker:
                     break
 
         if chosen is None:
-            pks = _find_local_peaks(vmax, height=0.50, distance=dist)
-            if not pks:
-                pks = _find_local_peaks(vmax, height=0.40, distance=dist)
-            if not pks:
+            for min_h in (0.50, 0.40):
+                masked_env_w = [
+                    vmax[i] * rms_crop[i]
+                    if (vmax[i] >= min_h and float(rms_crop[i]) >= self.rms_floor)
+                    else 0.0
+                    for i in range(len(vmax))
+                ]
+                pks = _find_local_peaks(masked_env_w, height=1e-6, distance=dist)
+                if pks:
+                    c0 = search_0_lo + pks[0]
+                    chosen = (c0, int(vbest[pks[0]]))
+                    break
+            if chosen is None:
                 if self._eof:
                     self._signal_lost = True
                 return False
-            c0 = search_0_lo + pks[0]
-            chosen = (c0, int(vbest[pks[0]]))
 
         self._locked_vsync = True
         self._consecutive_locks = 1
@@ -1125,29 +1137,79 @@ class _NBSCChannelTracker:
 
         chosen_rel: Optional[int] = None
         chosen_fi = expected_fi
+        use_prior = self._freewheel_count == 0 and self._consecutive_locks >= 2
+
+        def _pick_rel(
+            sc_seq: Sequence[float],
+            r_lo: int,
+            r_hi: int,
+            thresh: float,
+            use_inner_gate: bool = False,
+        ) -> Optional[int]:
+            """Pick the best thresholded V-Sync peak via 2-stage local-peak PLL."""
+            best_env_i: Optional[int] = None
+            max_env_t = -1.0
+            for i in range(r_lo, r_hi):
+                if sc_seq[i] < thresh or rms_crop[i] < self.rms_floor:
+                    continue
+                ev = sc_seq[i] * rms_crop[i]
+                if ev > max_env_t:
+                    max_env_t = ev
+                    best_env_i = i
+            if best_env_i is None:
+                return None
+            if use_inner_gate and max_env_t > 0.0:
+                inner_r = max(5, int(round(0.06 * float(self.vs_len_s))))
+                inner_thresh = max(thresh + 0.16, 0.60)
+                pred_rel = int(round(pred)) - lo
+                in_lo = max(r_lo + 3, pred_rel - inner_r)
+                in_hi = min(r_hi - 3, pred_rel + inner_r + 1)
+                min_env_req = 0.86 * max_env_t
+                best_in_i: Optional[int] = None
+                best_in_sc = -1.0
+                for i in range(in_lo, in_hi):
+                    if sc_seq[i] < inner_thresh or rms_crop[i] < self.rms_floor:
+                        continue
+                    ev = sc_seq[i] * rms_crop[i]
+                    if ev < min_env_req:
+                        continue
+                    if (
+                        ev >= sc_seq[i - 1] * rms_crop[i - 1]
+                        and ev >= sc_seq[i + 1] * rms_crop[i + 1]
+                        and ev >= sc_seq[i - 3] * rms_crop[i - 3]
+                        and ev >= sc_seq[i + 3] * rms_crop[i + 3]
+                    ):
+                        comb_sc = sc_seq[i] * ev
+                        if comb_sc > best_in_sc:
+                            best_in_sc = comb_sc
+                            best_in_i = i
+                if best_in_i is not None:
+                    return best_in_i
+            return best_env_i
+
         if interlace > 1:
             exp_scores = scores[expected_fi]
             if rel_hi_t > rel_lo_t:
-                exp_rel = max(range(rel_lo_t, rel_hi_t), key=lambda i: exp_scores[i])
-                if exp_scores[exp_rel] >= self.vs_lock_thresh and rms_crop[exp_rel] >= self.rms_floor:
+                exp_rel = _pick_rel(exp_scores, rel_lo_t, rel_hi_t, self.vs_lock_thresh, use_inner_gate=use_prior)
+                if exp_rel is not None:
                     chosen_rel, chosen_fi = exp_rel, expected_fi
             if chosen_rel is None:
-                exp_rel_w = max(range(len(exp_scores)), key=lambda i: exp_scores[i])
-                if exp_scores[exp_rel_w] >= self.vs_lock_thresh and rms_crop[exp_rel_w] >= self.rms_floor:
+                exp_rel_w = _pick_rel(exp_scores, 0, len(exp_scores), self.vs_lock_thresh)
+                if exp_rel_w is not None:
                     chosen_rel, chosen_fi = exp_rel_w, expected_fi
             if chosen_rel is None:
-                alt_rel = max(range(len(vmax)), key=lambda i: vmax[i])
                 alt_thresh = max(self.vs_lock_thresh + 0.14, 0.68)
-                if vmax[alt_rel] >= alt_thresh and rms_crop[alt_rel] >= self.rms_floor:
+                alt_rel = _pick_rel(vmax, 0, len(vmax), alt_thresh)
+                if alt_rel is not None:
                     chosen_rel, chosen_fi = alt_rel, int(vbest[alt_rel])
         else:
             if rel_hi_t > rel_lo_t:
-                t_rel = max(range(rel_lo_t, rel_hi_t), key=lambda i: vmax[i])
-                if vmax[t_rel] >= self.vs_lock_thresh and rms_crop[t_rel] >= self.rms_floor:
+                t_rel = _pick_rel(vmax, rel_lo_t, rel_hi_t, self.vs_lock_thresh, use_inner_gate=use_prior)
+                if t_rel is not None:
                     chosen_rel, chosen_fi = t_rel, int(vbest[t_rel])
             if chosen_rel is None:
-                w_rel = max(range(len(vmax)), key=lambda i: vmax[i])
-                if vmax[w_rel] >= self.vs_lock_thresh and rms_crop[w_rel] >= self.rms_floor:
+                w_rel = _pick_rel(vmax, 0, len(vmax), self.vs_lock_thresh)
+                if w_rel is not None:
                     chosen_rel, chosen_fi = w_rel, int(vbest[w_rel])
 
         if chosen_rel is not None:
@@ -1195,7 +1257,19 @@ class _NBSCChannelTracker:
         span_max = max(g.nom_payload_span, self.field_slot_span)
         spd_safe = max(0.45, min(2.35, self.speed_init))
         hs_eff = max(6, int(round(hs / spd_safe)))
-        slice_lo = max(self._origin_abs, field_start_abs - hs_eff - 8)
+        comb_pad_l = max(
+            hs_eff,
+            min(int(0.20 * self.est_stride), int(round(0.16 * self.vs_len_s))),
+        )
+        comb_pad_r = max(
+            int(round(1.6 * hs / self.speed_init)),
+            min(
+                int(round((hs + 1.5 * porch) / self.speed_init)),
+                int(round(0.18 * self.vs_len_s)),
+                int(0.20 * self.est_stride),
+            ),
+        )
+        slice_lo = max(self._origin_abs, field_start_abs - max(hs_eff + 8, comb_pad_l + 8))
         slice_hi = min(
             buf_end,
             vs_c + int((1.15 + self.vs_search_frac) * span_max / spd_safe) + 2 * hs_eff,
@@ -1207,14 +1281,14 @@ class _NBSCChannelTracker:
         corr_h = _bipolar_step_correlate(rx_slice, hs_eff, np_mod=self._np)
         corr_list = corr_h.tolist() if hasattr(corr_h, "tolist") else corr_h
 
-        hs_lo = max(0, (field_start_abs - int(0.8 * hs_eff)) - slice_lo)
-        hs_hi = min(len(corr_list) - 1, (field_start_abs + int(2.2 * hs / self.speed_init)) - slice_lo)
+        hs_lo = max(0, min(field_start_abs - int(0.8 * hs_eff), field_start_abs - comb_pad_l) - slice_lo)
+        hs_hi = min(len(corr_list) - 1, max(field_start_abs + int(2.2 * hs / self.speed_init), field_start_abs + comb_pad_r) - slice_lo)
         if hs_hi <= hs_lo + 4:
             return None
 
         if g.sub_per_field_ch >= 4:
-            c_lo = max(0, (field_start_abs - hs_eff) - slice_lo)
-            c_hi = min(len(corr_list) - 1, (field_start_abs + int(1.6 * hs / self.speed_init)) - slice_lo)
+            c_lo = max(0, (field_start_abs - comb_pad_l) - slice_lo)
+            c_hi = min(len(corr_list) - 1, (field_start_abs + comb_pad_r) - slice_lo)
             p0_rel = max(range(hs_lo, hs_hi), key=lambda i: corr_list[i])
             best_comb = -1e18
             n_comb = min(12, g.sub_per_field_ch)

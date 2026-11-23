@@ -1877,12 +1877,15 @@ class NBSCVideoCodec:
         rms_vs = np.sqrt(np.maximum(1e-5, np.convolve(rx * rx, kern_vs, mode="same")))
         rms_vs = np.maximum(0.004, rms_vs)
         vs_scores = []
+        vs_envs = []
         for fi in range(max(1, interlace)):
             f_tone = cls.FIELD_SYNC_HZ[fi] * speed_init
             mix = rx * np.exp(-1j * 2.0 * math.pi * f_tone * t_all)
             env = np.abs(np.convolve(mix, kern_vs, mode="same"))
+            vs_envs.append(env)
             vs_scores.append(env / rms_vs)
         vs_max = np.max(vs_scores, axis=0)
+        vs_env_max = np.max(vs_envs, axis=0)
         vs_best_fi = np.argmax(vs_scores, axis=0)
 
         hdr_obj = NBSCStreamHeader.from_dict(meta)
@@ -1914,29 +1917,75 @@ class NBSCVideoCodec:
                 if s0_hi <= search_0_lo:
                     continue
                 for min_h in (0.45, 0.36):
+                    mask0 = (vs_scores[0][search_0_lo:s0_hi] >= min_h) & (rms_vs[search_0_lo:s0_hi] >= rms_floor)
+                    masked_env0 = np.where(mask0, vs_envs[0][search_0_lo:s0_hi], 0.0)
                     f0_pks, _ = sp_signal.find_peaks(
-                        vs_scores[0][search_0_lo:s0_hi],
-                        height=min_h,
+                        masked_env0,
+                        height=1e-6,
                         distance=max(20, int(0.5 * est_period)),
                     )
-                    valid_pks = [int(p) for p in f0_pks if float(rms_vs[search_0_lo + int(p)]) >= rms_floor]
-                    if valid_pks:
-                        vs_centers.append((search_0_lo + valid_pks[0], 0, False))
+                    if len(f0_pks) > 0:
+                        vs_centers.append((search_0_lo + int(f0_pks[0]), 0, False))
                         break
                 if vs_centers:
                     break
 
         if not vs_centers:
-            # Mid-tape VITC or fallback: hunt strongest peak in vs_max
-            first_pks, _ = sp_signal.find_peaks(vs_max[search_0_lo:search_0_hi], height=0.50, distance=max(20, int(0.5 * est_period)))
-            if len(first_pks) == 0:
-                first_pks, _ = sp_signal.find_peaks(vs_max[search_0_lo:search_0_hi], height=0.40, distance=max(20, int(0.5 * est_period)))
-            if len(first_pks) == 0:
+            # Mid-tape VITC or fallback: rank thresholded candidates by matched-filter envelope
+            for min_h in (0.50, 0.40):
+                mask_w = (vs_max[search_0_lo:search_0_hi] >= min_h) & (rms_vs[search_0_lo:search_0_hi] >= rms_floor)
+                masked_env_w = np.where(mask_w, vs_env_max[search_0_lo:search_0_hi], 0.0)
+                first_pks, _ = sp_signal.find_peaks(
+                    masked_env_w,
+                    height=1e-6,
+                    distance=max(20, int(0.5 * est_period)),
+                )
+                if len(first_pks) > 0:
+                    cur_c = search_0_lo + int(first_pks[0])
+                    vs_centers.append((cur_c, int(vs_best_fi[cur_c]), False))
+                    break
+            if not vs_centers:
                 return [], 0, speed_init
-            cur_c = search_0_lo + int(first_pks[0])
-            vs_centers.append((cur_c, int(vs_best_fi[cur_c]), False))
 
         cur_c = vs_centers[0][0]
+
+        def _pick_vsync(
+            sc_arr: Any,
+            env_arr: Any,
+            lo_i: int,
+            hi_i: int,
+            thresh: float,
+            inner_pred: Optional[float] = None,
+        ) -> Optional[int]:
+            """Pick the best thresholded V-Sync peak via 2-stage local-peak PLL."""
+            if hi_i <= lo_i:
+                return None
+            mask = (sc_arr[lo_i:hi_i] >= thresh) & (rms_vs[lo_i:hi_i] >= rms_floor)
+            if not np.any(mask):
+                return None
+            if inner_pred is not None:
+                inner_r = max(5, int(round(0.06 * float(vs_len_s))))
+                inner_thresh = max(thresh + 0.16, 0.60)
+                max_env_t = float(np.max(np.where(mask, env_arr[lo_i:hi_i], 0.0)))
+                lo_in = max(lo_i + 3, int(round(inner_pred)) - inner_r)
+                hi_in = min(hi_i - 3, int(round(inner_pred)) + inner_r + 1)
+                if hi_in > lo_in and max_env_t > 0.0:
+                    ev_s = env_arr[lo_in:hi_in]
+                    is_pk = (
+                        (ev_s >= env_arr[lo_in - 1 : hi_in - 1])
+                        & (ev_s >= env_arr[lo_in + 1 : hi_in + 1])
+                        & (ev_s >= env_arr[lo_in - 3 : hi_in - 3])
+                        & (ev_s >= env_arr[lo_in + 3 : hi_in + 3])
+                    )
+                    m_in = (
+                        is_pk
+                        & (sc_arr[lo_in:hi_in] >= inner_thresh)
+                        & (rms_vs[lo_in:hi_in] >= rms_floor)
+                        & (ev_s >= 0.86 * max_env_t)
+                    )
+                    if np.any(m_in):
+                        return lo_in + int(np.argmax(np.where(m_in, sc_arr[lo_in:hi_in] * ev_s, -1.0)))
+            return lo_i + int(np.argmax(np.where(mask, env_arr[lo_i:hi_i], -1.0)))
 
         # Track subsequent V-Syncs closed-loop with expected-parity preference & EOF squelch
         min_rem = int(0.86 * field_slot_span / speed_init)
@@ -1953,39 +2002,35 @@ class NBSCVideoCodec:
             if hi_wide <= lo_wide:
                 break
 
-            tight_frac = (
-                min(vs_win_frac, 0.05)
-                if (freewheel_count == 0 and consecutive_locks >= 2)
-                else vs_win_frac
-            )
+            use_tight_prior = freewheel_count == 0 and consecutive_locks >= 2
+            tight_frac = min(vs_win_frac, 0.05) if use_tight_prior else vs_win_frac
             lo_t = max(lo_wide, int(pred - tight_frac * est_period))
             hi_t = min(hi_wide, int(pred + tight_frac * est_period))
+            prior_pos = float(pred) if use_tight_prior else None
 
             chosen_i: Optional[int] = None
             chosen_fi = expected_fi
             if interlace > 1:
-                if hi_t > lo_t:
-                    exp_i = lo_t + int(np.argmax(vs_scores[expected_fi][lo_t:hi_t]))
-                    if vs_scores[expected_fi][exp_i] >= vs_thresh and rms_vs[exp_i] >= rms_floor:
-                        chosen_i, chosen_fi = exp_i, expected_fi
+                chosen_i = _pick_vsync(vs_scores[expected_fi], vs_envs[expected_fi], lo_t, hi_t, vs_thresh, prior_pos)
+                if chosen_i is not None:
+                    chosen_fi = expected_fi
                 if chosen_i is None:
-                    exp_w = lo_wide + int(np.argmax(vs_scores[expected_fi][lo_wide:hi_wide]))
-                    if vs_scores[expected_fi][exp_w] >= vs_thresh and rms_vs[exp_w] >= rms_floor:
-                        chosen_i, chosen_fi = exp_w, expected_fi
+                    chosen_i = _pick_vsync(vs_scores[expected_fi], vs_envs[expected_fi], lo_wide, hi_wide, vs_thresh)
+                    if chosen_i is not None:
+                        chosen_fi = expected_fi
                 if chosen_i is None:
-                    alt_i = lo_wide + int(np.argmax(vs_max[lo_wide:hi_wide]))
                     alt_thresh = max(vs_thresh + 0.14, 0.68)
-                    if vs_max[alt_i] >= alt_thresh and rms_vs[alt_i] >= rms_floor:
-                        chosen_i, chosen_fi = alt_i, int(vs_best_fi[alt_i])
+                    chosen_i = _pick_vsync(vs_max, vs_env_max, lo_wide, hi_wide, alt_thresh)
+                    if chosen_i is not None:
+                        chosen_fi = int(vs_best_fi[chosen_i])
             else:
-                if hi_t > lo_t:
-                    t_i = lo_t + int(np.argmax(vs_max[lo_t:hi_t]))
-                    if vs_max[t_i] >= vs_thresh and rms_vs[t_i] >= rms_floor:
-                        chosen_i, chosen_fi = t_i, int(vs_best_fi[t_i])
+                chosen_i = _pick_vsync(vs_max, vs_env_max, lo_t, hi_t, vs_thresh, prior_pos)
+                if chosen_i is not None:
+                    chosen_fi = int(vs_best_fi[chosen_i])
                 if chosen_i is None:
-                    w_i = lo_wide + int(np.argmax(vs_max[lo_wide:hi_wide]))
-                    if vs_max[w_i] >= vs_thresh and rms_vs[w_i] >= rms_floor:
-                        chosen_i, chosen_fi = w_i, int(vs_best_fi[w_i])
+                    chosen_i = _pick_vsync(vs_max, vs_env_max, lo_wide, hi_wide, vs_thresh)
+                    if chosen_i is not None:
+                        chosen_fi = int(vs_best_fi[chosen_i])
 
             if chosen_i is not None:
                 if chosen_i + field_need > len(rx):
@@ -2035,14 +2080,27 @@ class NBSCVideoCodec:
                     fi = expected_fi
 
             field_start_est = vs_c + (vs_len_s // 2)
-            # Find first H-Sync near field_start_est + 0.5*hs (multi-line comb resists porch false-locks)
-            hs_search_lo = max(0, field_start_est - int(0.8 * hs_eff))
-            hs_search_hi = min(len(corr_h) - 1, field_start_est + int(2.2 * hs / speed_init))
+            # Find first H-Sync near field_start_est + 0.5*hs (multi-line comb resists porch false-locks).
+            # Stay clear of active video vertical bars (>= hs + 2*porch) and line-1 aliases.
+            comb_pad_l = max(
+                hs_eff,
+                min(int(0.20 * est_stride), int(round(0.16 * vs_len_s))),
+            )
+            comb_pad_r = max(
+                int(round(1.6 * hs / speed_init)),
+                min(
+                    int(round((hs + 1.5 * porch) / speed_init)),
+                    int(round(0.18 * vs_len_s)),
+                    int(0.20 * est_stride),
+                ),
+            )
+            hs_search_lo = max(0, min(field_start_est - int(0.8 * hs_eff), field_start_est - comb_pad_l))
+            hs_search_hi = min(len(corr_h) - 1, max(field_start_est + int(2.2 * hs / speed_init), field_start_est + comb_pad_r))
             if hs_search_hi <= hs_search_lo + 4:
                 continue
             if sub_per_field_ch >= 4:
-                c_lo = max(0, field_start_est - hs_eff)
-                c_hi = min(len(corr_h) - 1, field_start_est + int(1.6 * hs / speed_init))
+                c_lo = max(0, field_start_est - comb_pad_l)
+                c_hi = min(len(corr_h) - 1, field_start_est + comb_pad_r)
                 best_p0 = hs_search_lo + int(np.argmax(corr_h[hs_search_lo:hs_search_hi]))
                 best_comb = -1e18
                 n_comb = min(12, sub_per_field_ch)

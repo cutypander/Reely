@@ -31,6 +31,14 @@ from Reely_Core.core.empirical_limits import (
     normalize_tape_tier,
     recommend_safe_preset,
 )
+from Reely_Core.core.file_io import (
+    find_latest_file_in_dirs,
+    strip_vault_suffix,
+)
+from Reely_Core.ui.gui_file_io import (
+    open_gtk4_export_dialog,
+    run_packet_import_flow,
+)
 from Reely_Core.Data_Archival.vault_tags import (
     format_vault_display_label,
     resolve_decoder_hints_from_tags,
@@ -283,6 +291,9 @@ def build_gtk4_video_encoding_page(
     get_profile_key: Callable[[], str],
     set_status: Callable[[str], None],
     initial_override: bool = False,
+    parent_window: Any = None,
+    refresh_global_cb: Optional[Callable[[], None]] = None,
+    append_log: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Build the dedicated GTK 4 NBSC+ Video Encoding workspace page."""
     import cairo
@@ -413,8 +424,14 @@ def build_gtk4_video_encoding_page(
     enc_hdr.add_css_class("sub-card-title")
     enc_card.append(enc_hdr)
 
-    # Source Media Picker
-    enc_card.append(Gtk.Label(label="Source Video or Image in 'Convert/':", xalign=0))
+    # Source Media Picker + Self-Sufficient Import
+    src_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    src_hdr_lbl = Gtk.Label(label="Source Video or Image in 'Convert/':", xalign=0)
+    src_hdr_lbl.set_hexpand(True)
+    src_hdr_row.append(src_hdr_lbl)
+    btn_nbsc_imp_media = make_gtk_action_button("Import Media...", "video", "secondary-btn")
+    src_hdr_row.append(btn_nbsc_imp_media)
+    enc_card.append(src_hdr_row)
     src_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
     _configure_capped_dropdown(src_dd, DROPDOWN_W, max_chars=74)
     enc_card.append(src_dd)
@@ -658,7 +675,7 @@ def build_gtk4_video_encoding_page(
     dec_hdr = Gtk.Label(label="DECODE NBSC+ WAV -> .MP4", xalign=0)
     dec_hdr.add_css_class("sub-card-title")
     dec_card.append(dec_hdr)
-    dec_card.append(Gtk.Label(label="Decode NBSC+ Cassette WAV -> .mp4 (from received_audio/ or export/):", xalign=0))
+    dec_card.append(Gtk.Label(label="Decode NBSC+ Cassette WAV -> .mp4 (from Convert/Loop_folder/ or Export/Videos/):", xalign=0))
     nbsc_wav_dd = Gtk.DropDown(model=Gtk.StringList.new([]))
     _configure_capped_dropdown(nbsc_wav_dd, DROPDOWN_W, max_chars=74)
     dec_card.append(nbsc_wav_dd)
@@ -668,7 +685,17 @@ def build_gtk4_video_encoding_page(
     wav_tags_lbl.set_wrap(True)
     dec_card.append(wav_tags_lbl)
     btn_nbsc_decode = make_gtk_action_button("Decode NBSC+ WAV -> .mp4", "checkmark", "secondary-btn")
-    append_gtk_ribbon(dec_card, btn_nbsc_decode, sep=False)
+    btn_nbsc_imp_wav = make_gtk_action_button("Import WAV...", "audio", "secondary-btn")
+    btn_nbsc_exp_wav = make_gtk_action_button("Export Playable .wav...", "cassette", "secondary-btn")
+    btn_nbsc_exp_mp4 = make_gtk_action_button("Export Decoded .mp4...", "video", "secondary-btn")
+    append_gtk_ribbon(
+        dec_card,
+        btn_nbsc_decode,
+        btn_nbsc_imp_wav,
+        btn_nbsc_exp_wav,
+        btn_nbsc_exp_mp4,
+        sep=False,
+    )
     v_enc.append(dec_card)
 
     def _selected_src_media() -> str:
@@ -1105,6 +1132,129 @@ def build_gtk4_video_encoding_page(
         ),
     )
     btn_nbsc_decode.connect("clicked", lambda *_: bridge.decode_nbsc_wav(_selected_wav()))
+
+    def _emit_io_log(msg: str) -> None:
+        if append_log is not None:
+            append_log(msg)
+
+    def _refresh_after_io() -> None:
+        refresh_media()
+        if refresh_global_cb is not None:
+            refresh_global_cb()
+
+    def _on_nbsc_import_media(*_: Any) -> None:
+        def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
+            _refresh_after_io()
+            if copied:
+                first_rp = os.path.realpath(copied[0])
+                for idx_m, cand in enumerate(state.get("media", [])):
+                    if os.path.realpath(cand) == first_rp:
+                        src_dd.set_selected(idx_m)
+                        break
+                names = ", ".join(os.path.basename(p) for p in copied)
+                set_status(f"Imported {len(copied)} media file(s): {names}")
+                _emit_io_log(f"\n[IMPORT] Added to Convert/: {names}\n")
+            elif errors:
+                set_status(f"Media import failed: {errors[0][1]}")
+
+        run_packet_import_flow(
+            parent_window,
+            title="Import Source Video or Image (NBSC+)",
+            convert_root=app.to_convert_dir,
+            allowed_subdirs=("Video", "Images"),
+            fallback_subdir="Video",
+            filters=[
+                (
+                    "Video & Image Files",
+                    ["*.mp4", "*.mkv", "*.avi", "*.mov", "*.webm", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp", "*.gif"],
+                )
+            ],
+            multiple=True,
+            on_done=_done,
+        )
+
+    def _on_nbsc_import_wav(*_: Any) -> None:
+        def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
+            _refresh_after_io()
+            if copied:
+                first_rp = os.path.realpath(copied[0])
+                for idx_w, cand in enumerate(state.get("wavs", [])):
+                    if os.path.realpath(cand) == first_rp:
+                        nbsc_wav_dd.set_selected(idx_w)
+                        break
+                names = ", ".join(os.path.basename(p) for p in copied)
+                set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
+                _emit_io_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
+            elif errors:
+                set_status(f"WAV import failed: {errors[0][1]}")
+
+        run_packet_import_flow(
+            parent_window,
+            title="Import NBSC+ Cassette WAV",
+            dest_dir=app.received_dir,
+            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            multiple=True,
+            on_done=_done,
+        )
+
+    def _on_nbsc_export_wav(*_: Any) -> None:
+        target = _selected_wav()
+        if not target or not os.path.isfile(target):
+            target = find_latest_file_in_dirs(
+                [getattr(app, "export_videos_dir", ""), app.export_dir, app.received_dir],
+                (".wav",),
+            ) or ""
+        if not target or not os.path.isfile(target):
+            set_status("No NBSC+ WAV file found to export.")
+            return
+        open_gtk4_export_dialog(
+            parent_window,
+            src_path=target,
+            title="Export Playable NBSC+ WAV",
+            clean_nbsc_name=True,
+            filters=[("WAV Audio", ["*.wav"])],
+            on_exported=lambda dst: (
+                set_status(f"Exported playable WAV -> {dst}"),
+                _emit_io_log(f"\n[EXPORT] Playable WAV saved: {dst}\n"),
+            ),
+            on_error=lambda err: set_status(f"WAV export failed: {err}"),
+        )
+
+    def _on_nbsc_export_mp4(*_: Any) -> None:
+        sel_wav = _selected_wav()
+        search_dirs = [
+            getattr(app, "formatted_video_dir", ""),
+            app.converted_dir,
+            getattr(app, "export_videos_dir", ""),
+            app.export_dir,
+        ]
+        target = None
+        if sel_wav:
+            stem = strip_vault_suffix(os.path.basename(sel_wav))
+            if stem:
+                target = find_latest_file_in_dirs(search_dirs, (".mp4",), contains_any=(stem,))
+        if not target:
+            target = find_latest_file_in_dirs(search_dirs, (".mp4",))
+        if not target or not os.path.isfile(target):
+            set_status("No decoded or processed .mp4 file found to export.")
+            return
+        open_gtk4_export_dialog(
+            parent_window,
+            src_path=target,
+            title="Export NBSC+ MP4 Video",
+            clean_nbsc_name=False,
+            filters=[("MP4 Video", ["*.mp4"])],
+            on_exported=lambda dst: (
+                set_status(f"Exported MP4 -> {dst}"),
+                _emit_io_log(f"\n[EXPORT] MP4 saved: {dst}\n"),
+            ),
+            on_error=lambda err: set_status(f"MP4 export failed: {err}"),
+        )
+
+    btn_nbsc_imp_media.connect("clicked", _on_nbsc_import_media)
+    btn_nbsc_imp_wav.connect("clicked", _on_nbsc_import_wav)
+    btn_nbsc_exp_wav.connect("clicked", _on_nbsc_export_wav)
+    btn_nbsc_exp_mp4.connect("clicked", _on_nbsc_export_mp4)
 
     _update_policy_ui(repopulate_models=True)
     refresh_media()

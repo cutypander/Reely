@@ -27,6 +27,11 @@ from Reely_Core.Data_Archival.vault_tags import (
     resolve_decoder_hints_from_tags,
     strip_vault_suffix,
 )
+from Reely_Core.core.file_io import find_latest_file_in_dirs
+from Reely_Core.ui.gui_file_io import (
+    open_gtk4_export_dialog,
+    run_packet_import_flow,
+)
 
 
 class NBSCLiveController:
@@ -440,6 +445,8 @@ def build_gtk4_nbsc_live_page(
     append_log: Callable[[str], None],
     toggle_global_dcd_cb: Callable[[], None],
     alive_flag: Dict[str, bool],
+    parent_window: Any = None,
+    refresh_global_cb: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Build the GTK 4 Live NBSC Video Receiver page and return control hooks."""
     import gi
@@ -556,7 +563,16 @@ def build_gtk4_nbsc_live_page(
 
     btn_stream_wav = make_gtk_action_button("Stream WAV Live", "audio", "action-btn")
     btn_sim_dcd = make_gtk_action_button("Simulate DCD Auto-Open", "shield", "secondary-btn")
-    append_gtk_ribbon(test_card, btn_stream_wav, btn_sim_dcd, sep=False)
+    btn_live_imp_wav = make_gtk_action_button("Import WAV...", "audio", "secondary-btn")
+    btn_live_exp_wav = make_gtk_action_button("Export Playable .wav...", "cassette", "secondary-btn")
+    append_gtk_ribbon(
+        test_card,
+        btn_stream_wav,
+        btn_sim_dcd,
+        btn_live_imp_wav,
+        btn_live_exp_wav,
+        sep=False,
+    )
     v_live.append(test_card)
 
     stack.add_named(v_live, "nbsc_live")
@@ -707,6 +723,58 @@ def build_gtk4_nbsc_live_page(
         "clicked",
         lambda *_: ctrl.start_wav_live_playback(_get_selected_wav(), sim_profile=_get_selected_sim(), via_dcd_test=True),
     )
+
+    def _on_live_import_wav(*_: Any) -> None:
+        def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
+            refresh_wavs()
+            if refresh_global_cb is not None:
+                refresh_global_cb()
+            if copied:
+                first_rp = os.path.realpath(copied[0])
+                for idx_w, cand in enumerate(ui_state.get("wav_paths", [])):
+                    if os.path.realpath(cand) == first_rp:
+                        wav_dd.set_selected(idx_w)
+                        break
+                names = ", ".join(os.path.basename(p) for p in copied)
+                set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
+                append_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
+            elif errors:
+                set_status(f"WAV import failed: {errors[0][1]}")
+
+        run_packet_import_flow(
+            parent_window,
+            title="Import NBSC+ Cassette WAV for Live Receiver",
+            dest_dir=app.received_dir,
+            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            multiple=True,
+            on_done=_done,
+        )
+
+    def _on_live_export_wav(*_: Any) -> None:
+        target = _get_selected_wav()
+        if not target or not os.path.isfile(target):
+            target = find_latest_file_in_dirs(
+                [getattr(app, "export_videos_dir", ""), app.export_dir, app.received_dir],
+                (".wav",),
+            ) or ""
+        if not target or not os.path.isfile(target):
+            set_status("No NBSC+ WAV file found to export.")
+            return
+        open_gtk4_export_dialog(
+            parent_window,
+            src_path=target,
+            title="Export Playable NBSC+ WAV",
+            clean_nbsc_name=True,
+            filters=[("WAV Audio", ["*.wav"])],
+            on_exported=lambda dst: (
+                set_status(f"Exported playable WAV -> {dst}"),
+                append_log(f"\n[EXPORT] Playable WAV saved: {dst}\n"),
+            ),
+            on_error=lambda err: set_status(f"WAV export failed: {err}"),
+        )
+
+    btn_live_imp_wav.connect("clicked", _on_live_import_wav)
+    btn_live_exp_wav.connect("clicked", _on_live_export_wav)
 
     def shutdown() -> None:
         tid = ui_state.get("timer_id")

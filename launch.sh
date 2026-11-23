@@ -114,6 +114,7 @@ for pyfile in \
     Reely_Core/core/app.py \
     Reely_Core/core/diagnostics.py \
     Reely_Core/core/empirical_limits.py \
+    Reely_Core/core/file_io.py \
     Reely_Core/core/video_crush.py \
     Reely_Core/Data_Archival/__init__.py \
     Reely_Core/Data_Archival/modem.py \
@@ -134,6 +135,7 @@ for pyfile in \
     Reely_Core/ui/gui.py \
     Reely_Core/ui/gui_dashboard.py \
     Reely_Core/ui/gui_packets.py \
+    Reely_Core/ui/gui_file_io.py \
     Reely_Core/ui/gui_nbsc_live.py \
     Reely_Core/ui/gui_video_encoding.py \
     Reely_Core/ui/gui_calibration.py \

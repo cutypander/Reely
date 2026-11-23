@@ -6,6 +6,16 @@ from Reely_Core.core.paths import (
     _ensure_user_site_packages,
     resolve_project_path,
 )
+from Reely_Core.core.file_io import (
+    build_clean_export_filename,
+    default_external_export_dir,
+    export_file_to_destination,
+    find_latest_file_in_dirs,
+    import_files_to_workspace,
+    import_media_smart,
+    is_nbsc_vault_filename,
+    resolve_import_subdir_for_file,
+)
 from Reely_Core.core.app import (
     CassetteApp,
     Logger,
@@ -54,6 +64,14 @@ __all__ = [
     "ensure_user_site_packages",
     "_ensure_user_site_packages",
     "resolve_project_path",
+    "build_clean_export_filename",
+    "default_external_export_dir",
+    "export_file_to_destination",
+    "find_latest_file_in_dirs",
+    "import_files_to_workspace",
+    "import_media_smart",
+    "is_nbsc_vault_filename",
+    "resolve_import_subdir_for_file",
     "Logger",
     "CassetteApp",
     "_BACKEND_EXPORTS",

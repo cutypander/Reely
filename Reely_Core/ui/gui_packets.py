@@ -8,14 +8,10 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
         "id": "Data_Archival",
         "title": "Data_Archival",
         "icon": "file",
-        "short_desc": "UTF-8 FSK blocks & vault export",
-        "need_text": (
-            "Preserves plain-text notes, documents, scripts, and arbitrary archives onto standard analog "
-            "cassette tape with verified bit-exact checksums."
-        ),
-        "use_text": (
-            "Encodes and decodes UTF-8 block-parsed text streams, bulk CRC32/SHA-256 compressed tape albums, "
-            "and converts .wav.NBSC_plus vault files into standard playable .wav exports in ~/Downloads."
+        "short_desc": "UTF-8 FSK data blocks & tape archives",
+        "overview_text": (
+            "Encodes and decodes UTF-8 block-parsed text notes, documents, scripts, and bulk "
+            "CRC32/SHA-256 compressed archives onto standard audio cassettes with verified bit-exact checksums."
         ),
         "workspaces": ("Text & Data Storage", "Bulk File Archive", "Export File", "Decode Saved WAV"),
         "section_keys": ("text_storage", "convert", "export_file", "decode"),
@@ -27,13 +23,9 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
         "title": "Music",
         "icon": "music",
         "short_desc": "Audio -> MIDI -> 3-voice SID translator",
-        "need_text": (
-            "Bridges modern digital recordings and classic Commodore 64 hardware synthesis without manual "
-            "multi-track chiptune arranging."
-        ),
-        "use_text": (
-            "Filters source tracks to tape/SID passbands, extracts polyphonic MIDI via HPSS or "
-            "Omni-Transcription, compiles 3-voice MOS 6581 SID arrangements, and synthesizes previews."
+        "overview_text": (
+            "Filters source recordings to tape/SID passbands, extracts polyphonic MIDI via HPSS or "
+            "Omni-Transcription, compiles 3-voice MOS 6581 SID arrangements, and imports/exports audio, MIDI, and SID."
         ),
         "workspaces": ("Music Translator",),
         "section_keys": ("music_trans",),
@@ -45,13 +37,9 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
         "title": "NBSC_Plus",
         "icon": "video",
         "short_desc": "NBSC+ analog video encode, decode & live CRT receiver",
-        "need_text": (
-            "Stores and plays back motion video over ordinary audio cassette decks while respecting real "
-            "tape bandwidth, capstan wow/flutter, and deck calibration limits."
-        ),
-        "use_text": (
-            "Encodes video/images into NBSC+ analog baseband WAVs (VBI audio or L/R channel split), "
-            "demodulates saved tape recordings to MP4, and drives the real-time buffered Live CRT receiver."
+        "overview_text": (
+            "Encodes video and images into NBSC+ analog baseband WAVs (VBI audio or L/R split), "
+            "demodulates saved tape recordings to MP4, drives the Live CRT receiver, and exports playable WAV or MP4 directly."
         ),
         "workspaces": ("Video Encoding", "Live NBSC+ Video"),
         "section_keys": ("video_encode", "nbsc_live"),
@@ -63,13 +51,9 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
         "title": "Retro_Emu",
         "icon": "play_icon",
         "short_desc": "Safe WAV header parser, SID emulator & retro games",
-        "need_text": (
-            "Lets you inspect unknown vintage or user cassette recordings safely before booting any "
-            "binary payload or hardware routine."
-        ),
-        "use_text": (
+        "overview_text": (
             "Audits WAV headers non-destructively in the Mystery Sandbox, recognizes C64/ZX/MSX/BBC "
-            "binaries, and emulates MOS 6510/6581 programs with explicit manual confirmation."
+            "binaries, emulates MOS 6510/6581 programs with explicit confirmation, and imports/exports retro files."
         ),
         "workspaces": ("Mystery Sandbox", "Legacy / Games"),
         "section_keys": ("sandbox", "games"),
@@ -577,7 +561,7 @@ def build_gtk4_packets_page(
         top_row.append(action_btn)
         card.append(top_row)
 
-        # Collapsible "Information" dropdown explaining packet need, use & included workspaces
+        # Collapsible "Information" dropdown showing packet overview & included workspaces
         info_exp = Gtk.Expander(label="Information")
         info_exp.add_css_class("packet-info-expander")
         info_exp.set_expanded(False)
@@ -585,23 +569,14 @@ def build_gtk4_packets_page(
         info_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         info_body.add_css_class("packet-info-body")
 
-        need_hdr = Gtk.Label(label="NEED", xalign=0.0)
-        need_hdr.add_css_class("packet-info-heading")
-        info_body.append(need_hdr)
+        overview_hdr = Gtk.Label(label="OVERVIEW", xalign=0.0)
+        overview_hdr.add_css_class("packet-info-heading")
+        info_body.append(overview_hdr)
 
-        need_lbl = Gtk.Label(label=spec["need_text"], xalign=0.0)
-        need_lbl.add_css_class("packet-info-text")
-        need_lbl.set_wrap(True)
-        info_body.append(need_lbl)
-
-        use_hdr = Gtk.Label(label="USE & CAPABILITIES", xalign=0.0)
-        use_hdr.add_css_class("packet-info-heading")
-        info_body.append(use_hdr)
-
-        use_lbl = Gtk.Label(label=spec["use_text"], xalign=0.0)
-        use_lbl.add_css_class("packet-info-text")
-        use_lbl.set_wrap(True)
-        info_body.append(use_lbl)
+        overview_lbl = Gtk.Label(label=spec["overview_text"], xalign=0.0)
+        overview_lbl.add_css_class("packet-info-text")
+        overview_lbl.set_wrap(True)
+        info_body.append(overview_lbl)
 
         ws_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         ws_row.set_margin_top(2)
@@ -623,8 +598,7 @@ def build_gtk4_packets_page(
             "badge": status_badge,
             "action_btn": action_btn,
             "expander": info_exp,
-            "need_lbl": need_lbl,
-            "use_lbl": use_lbl,
+            "overview_lbl": overview_lbl,
         }
 
     stack.add_named(overlay, "packets")
@@ -746,7 +720,7 @@ def build_tk_packets_page(
         info_holder = tk.Frame(card, bg="#141418", padx=8, pady=6)
         tk.Label(
             info_holder,
-            text=f"Need: {spec['need_text']}\nUse: {spec['use_text']}",
+            text=f"Overview: {spec['overview_text']}",
             bg="#141418",
             fg=fg_main,
             justify="left",

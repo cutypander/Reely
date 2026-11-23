@@ -76,6 +76,23 @@ _AUDIO_BADGES: Dict[str, str] = {
 }
 
 _FPS_RE = re.compile(r"^(\d+(?:\.\d+)?)fps$", re.IGNORECASE)
+_FPS_DEC_SUFFIX_RE = re.compile(r"^\d+fps$", re.IGNORECASE)
+
+
+def _split_vault_tokens(raw_tail: str) -> List[str]:
+    """Split vault suffix tokens on `.`, keeping fractional FPS like `3.64fps` intact."""
+    parts = [t for t in raw_tail.lstrip(".").split(".") if t]
+    tokens: List[str] = []
+    i = 0
+    while i < len(parts):
+        part = parts[i]
+        if part.isdigit() and i + 1 < len(parts) and _FPS_DEC_SUFFIX_RE.match(parts[i + 1]):
+            tokens.append(f"{part}.{parts[i + 1]}")
+            i += 2
+        else:
+            tokens.append(part)
+            i += 1
+    return tokens
 
 
 @dataclass(frozen=True)
@@ -186,7 +203,7 @@ def parse_vault_filename(path_or_name: str) -> VaultTagInfo:
 
     base = bn[:idx] or "nbsc_clip"
     raw_tail = bn[idx + len(VAULT_MARKER) :]
-    tokens = [t for t in raw_tail.lstrip(".").split(".") if t]
+    tokens = _split_vault_tokens(raw_tail)
 
     tier_code = ""
     tape_type: Optional[str] = None
@@ -297,7 +314,7 @@ def build_export_wav_filename(path_or_name: str) -> str:
     idx = low.find(_VAULT_MARKER_LOWER)
     base = bn[:idx] or "nbsc_clip"
     tail = bn[idx + len(VAULT_MARKER) :].lstrip(".")
-    tokens = [t for t in tail.split(".") if t]
+    tokens = _split_vault_tokens(tail)
     if tokens:
         tag_part = "_".join(tokens)
         return f"{base}_[NBSC+_{tag_part}].wav"
