@@ -85,6 +85,12 @@ from Reely_Core.ui.gui_nbsc_live import build_gtk4_nbsc_live_page, build_tk_nbsc
 from Reely_Core.ui.gui_video_encoding import build_gtk4_video_encoding_page, build_tk_video_encoding_page
 from Reely_Core.ui.gui_calibration import build_gtk4_calibration_page, build_tk_calibration_page
 from Reely_Core.ui.gui_dashboard import build_gtk4_dashboard_page, resolve_startup_view
+from Reely_Core.ui.gui_packets import (
+    build_gtk4_packets_page,
+    build_tk_packets_page,
+    set_widget_packet_locked,
+    show_packet_install_prompt,
+)
 from Reely_Core.ui.gui_export_info import (
     build_gtk4_export_page,
     build_gtk4_info_page,
@@ -189,6 +195,7 @@ SECTION_ICON_KEY: Dict[str, str] = {
     "calibration": "volume_knob",
     "info": "code_block",
     "diagnostics": "dots_v",
+    "packets": "code_block",
     "recovery": "skull_alt",
     "settings": "settings",
 }
@@ -263,6 +270,16 @@ SIDEBAR_CATEGORIES: Tuple[Dict[str, Any], ...] = (
         "subtitle": "NBSC+ `.wav.NBSC_plus` vault suffix format documentation & manual `.wav` fallback.",
         "items": (
             ("Vault Format & Info", "info", "Inspect `.wav.NBSC_plus` tags & manual WAV recovery steps"),
+        ),
+        "extra_pills": (),
+    },
+    {
+        "key": "cat_packets",
+        "label": "Installed Packets",
+        "icon": "code_block",
+        "subtitle": "Manage modular Reely feature packets, read packet info & configure install prompts.",
+        "items": (
+            ("Packet Manager", "packets", "Inspect feature packets, read documentation & manage install prompts"),
         ),
         "extra_pills": (),
     },
@@ -421,6 +438,7 @@ class SettingsManager:
         "live_nbsc_volume": 80,
         "live_nbsc_muted": False,
         "override_empirical_limits": False,
+        "suppress_packet_install_prompt": False,
         "sim_missing_ffmpeg": False,
         "sim_missing_assets": False,
         "sim_missing_audio": False,
@@ -572,6 +590,7 @@ class PreflightAuditor:
             os.path.join("Reely_Core", "ui", "__init__.py"),
             os.path.join("Reely_Core", "ui", "gui.py"),
             os.path.join("Reely_Core", "ui", "gui_dashboard.py"),
+            os.path.join("Reely_Core", "ui", "gui_packets.py"),
             os.path.join("Reely_Core", "ui", "gui_nbsc_live.py"),
             os.path.join("Reely_Core", "ui", "gui_video_encoding.py"),
             os.path.join("Reely_Core", "ui", "gui_calibration.py"),
@@ -2850,6 +2869,7 @@ def _run_tkinter_gui(
         "hardware",
         "calibration",
         "info",
+        "packets",
         "diagnostics",
         "games",
         "recovery",
@@ -4456,6 +4476,18 @@ def _run_tkinter_gui(
         make_tk_section_header=make_tk_section_header,
     )
 
+    build_tk_packets_page(
+        parent_page=pages["packets"],
+        make_tk_section_header=make_tk_section_header,
+        set_status=set_status,
+        append_log=append_log,
+        get_suppress_flag=lambda: bool(bridge.settings.get("suppress_packet_install_prompt", False)),
+        set_suppress_flag=lambda val: bridge.update_setting("suppress_packet_install_prompt", bool(val)),
+        bg_input=BG_INPUT,
+        fg_main=FG_MAIN,
+        fg_muted=FG_MUTED,
+    )
+
     tk_live_ui = build_tk_nbsc_live_page(
         app=app,
         bridge=bridge,
@@ -5369,6 +5401,147 @@ separator.block-sep-v {
 }
 .dash-btn-sub {
     font-size: 10.5px;
+    color: #9ca3af;
+}
+.packet-locked {
+    opacity: 0.45;
+}
+.packet-locked:hover {
+    opacity: 0.72;
+    border-color: #8F1919;
+}
+.packets-page {
+    background-color: #161618;
+}
+.packets-scroll,
+.packets-scroll viewport {
+    background-color: transparent;
+}
+.packets-header-box {
+    background-color: rgba(24, 24, 28, 0.92);
+    border: 1px solid #302226;
+    border-radius: 8px;
+    padding: 14px 16px;
+}
+.packets-title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #f4f4f6;
+}
+.packet-edition-badge {
+    background-color: #16241f;
+    color: #6ee7b7;
+    border: 1px solid #15803d;
+    border-radius: 12px;
+    padding: 4px 11px;
+    font-size: 11px;
+    font-weight: 700;
+}
+.packets-pref-bar {
+    background-color: rgba(22, 22, 26, 0.88);
+    border: 1px solid #2b2124;
+    border-radius: 7px;
+    padding: 8px 14px;
+}
+.packet-card {
+    background-color: rgba(25, 25, 30, 0.92);
+    border: 1px solid #2f2327;
+    border-radius: 8px;
+    padding: 12px 14px;
+    transition: border-color 150ms ease, background-color 150ms ease;
+}
+.packet-card:hover {
+    background-color: rgba(31, 23, 26, 0.95);
+    border-color: #8F1919;
+}
+.packet-icon-wrap {
+    background-color: #181114;
+    border: 1px solid #441c22;
+    border-radius: 7px;
+    padding: 8px;
+}
+.packet-card-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #f4f4f6;
+}
+.packet-card-desc {
+    font-size: 11.5px;
+    color: #a1a1aa;
+}
+.packet-badge-installed {
+    background-color: #064e3b;
+    color: #6ee7b7;
+    border: 1px solid #10b981;
+    border-radius: 10px;
+    padding: 1px 8px;
+    font-size: 10px;
+    font-weight: 700;
+}
+.packet-badge-locked {
+    background-color: #2f1417;
+    color: #fca5a5;
+    border: 1px solid #8F1919;
+    border-radius: 10px;
+    padding: 1px 8px;
+    font-size: 10px;
+    font-weight: 700;
+}
+.packet-info-expander > title {
+    background-color: #19191e;
+    border: 1px solid #2c2125;
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    color: #d4d4d8;
+}
+.packet-info-expander > title:hover {
+    background-color: #231519;
+    border-color: #8F1919;
+    color: #ffffff;
+}
+.packet-info-body {
+    background-color: #141418;
+    border: 1px solid #261d21;
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-top: 4px;
+}
+.packet-info-heading {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+    color: #fca5a5;
+}
+.packet-info-text {
+    font-size: 11.5px;
+    color: #d4d4d8;
+}
+.packet-ws-chip {
+    background-color: #1d1417;
+    color: #e4e4e7;
+    border: 1px solid #4c1d24;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+}
+.packet-modal-window {
+    background-color: #161618;
+}
+.packet-modal-card {
+    background-color: #1b1b20;
+    border: 1px solid #8F1919;
+    border-radius: 8px;
+    padding: 20px 22px;
+    margin: 10px;
+}
+.packet-modal-title {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #f4f4f6;
+}
+.packet-modal-mute-chk {
+    font-size: 11px;
     color: #9ca3af;
 }
 .nbsc-standby-text {
@@ -8097,6 +8270,25 @@ def _run_gtk4_gui(
             alive_flag=_gtk_alive,
         )
 
+        packets_ui = build_gtk4_packets_page(
+            stack=stack,
+            get_gtk_texture=get_gtk_texture,
+            make_gtk_action_button=make_gtk_action_button,
+            set_status=set_status,
+            append_log=append_log,
+            parent_window=win,
+            get_suppress_flag=lambda: bool(bridge.settings.get("suppress_packet_install_prompt", False)),
+            set_suppress_flag=lambda val: bridge.update_setting("suppress_packet_install_prompt", bool(val)),
+            alive_flag=_gtk_alive,
+        )
+
+        def set_sidebar_packet_locked(key: str, locked: bool) -> None:
+            if key in nav_buttons:
+                set_widget_packet_locked(nav_buttons[key], locked)
+            if key in cat_buttons:
+                set_widget_packet_locked(cat_buttons[key], locked)
+            dashboard_ui["set_button_locked"](key, locked)
+
         btn_dcd_toggle.connect("clicked", _toggle_gtk_dcd)
         btn_dcd_finish.connect("clicked", lambda *_: bridge.finish_squelch_capture_now())
         btn_dcd_abort.connect("clicked", _abort_gtk_dcd)
@@ -8192,8 +8384,12 @@ def _run_gtk4_gui(
                     dashboard_ui["set_hovered_key"]("calibration")
                     assert dashboard_ui["get_state"]()["hover_key"] == "calibration"
                     dashboard_ui["set_hovered_key"](None)
-                    for sec_k in ("music_trans", "crush", "video_encode", "nbsc_live", "export_file", "info"):
+                    for sec_k in ("music_trans", "crush", "video_encode", "nbsc_live", "export_file", "info", "packets"):
                         switch_section(sec_k, persist_last=False)
+                    pkt_state = packets_ui["get_state"]()
+                    assert pkt_state["packet_ids"] == ["Data_Archival", "Music", "NBSC_Plus", "Retro_Emu"], pkt_state
+                    assert pkt_state["edition_text"] == "Edition: Reely (All Packets Active)"
+                    assert pkt_state["honeycomb_ready"] is True
                     assert export_holder["ui"] is not None
                     assert export_holder["ui"]["get_dest_dir"]().endswith("Downloads")
                     assert gtk_vol_box.get_visible(), "Expected top-right volume control beside calibration badge"

@@ -133,6 +133,7 @@ for pyfile in \
     Reely_Core/ui/__init__.py \
     Reely_Core/ui/gui.py \
     Reely_Core/ui/gui_dashboard.py \
+    Reely_Core/ui/gui_packets.py \
     Reely_Core/ui/gui_nbsc_live.py \
     Reely_Core/ui/gui_video_encoding.py \
     Reely_Core/ui/gui_calibration.py \
@@ -191,7 +192,8 @@ if [[ ! -f "$GUI_CFG" ]]; then
   "auto_strip_audio": false,
   "default_voice_intro": true,
   "show_pipeline": false,
-  "override_empirical_limits": false
+  "override_empirical_limits": false,
+  "suppress_packet_install_prompt": false
 }
 EOF
 elif ! python3 -B -c "import json, sys; json.load(open(sys.argv[1]))" "$GUI_CFG" >/dev/null 2>&1; then

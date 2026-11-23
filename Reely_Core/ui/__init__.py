@@ -3,6 +3,7 @@
 __all__ = [
     "gui",
     "gui_dashboard",
+    "gui_packets",
     "gui_nbsc_live",
     "gui_video_encoding",
     "gui_calibration",

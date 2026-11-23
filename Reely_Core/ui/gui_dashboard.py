@@ -597,8 +597,18 @@ def build_gtk4_dashboard_page(
     dash_scroll.connect("destroy", _shutdown)
     stack.add_named(dash_scroll, "dashboard")
 
+    def set_button_locked(dest_key: str, locked: bool) -> None:
+        btn = buttons.get(dest_key)
+        if btn is None:
+            return
+        if locked:
+            btn.add_css_class("packet-locked")
+        else:
+            btn.remove_css_class("packet-locked")
+
     return {
         "set_hovered_key": set_hovered_key,
+        "set_button_locked": set_button_locked,
         "shutdown": _shutdown,
         "buttons": buttons,
         "get_state": lambda: {
