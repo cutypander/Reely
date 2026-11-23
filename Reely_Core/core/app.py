@@ -22,11 +22,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from Reely_Core.core.paths import (
     PROJECT_ROOT,
     _ensure_user_site_packages,
+    core_workspace_dirs_for,
     decks_dir_for,
     gui_settings_path_for,
     settings_dir_for,
     workspace_dirs_for,
 )
+from Reely_Core.core.packet_registry import PacketRegistry
 
 _ensure_user_site_packages()
 
@@ -77,6 +79,11 @@ def _ensure_backend_loaded(progress_cb: Optional[Callable[[int, str], None]] = N
             ("Reely_Core.Retro_Emu.sid_emulator", 49, "Loading MOS 6510 / 6581 SID Emulator..."),
             ("Reely_Core.Music.sid_converter", 51, "Loading Polyphonic DSP & SID Compiler..."),
         )
+        optional_prefixes = (
+            "Reely_Core.Data_Archival.",
+            "Reely_Core.Retro_Emu.",
+            "Reely_Core.Music.",
+        )
         loaded_mods: Dict[str, Any] = {}
         for mod_name, pct, msg in stages:
             if progress_cb:
@@ -84,11 +91,18 @@ def _ensure_backend_loaded(progress_cb: Optional[Callable[[int, str], None]] = N
                     progress_cb(pct, msg)
                 except Exception:
                     pass
-            loaded_mods[mod_name] = importlib.import_module(mod_name)
+            try:
+                loaded_mods[mod_name] = importlib.import_module(mod_name)
+            except ImportError:
+                if mod_name.startswith(optional_prefixes):
+                    loaded_mods[mod_name] = None
+                else:
+                    raise
 
         g = globals()
         for sym, (mod_name, attr_name) in _BACKEND_EXPORTS.items():
-            g[sym] = getattr(loaded_mods[mod_name], attr_name)
+            mod_obj = loaded_mods.get(mod_name)
+            g[sym] = getattr(mod_obj, attr_name) if mod_obj is not None else None
         _BACKEND_LOADED = True
 
 
@@ -205,8 +219,9 @@ class CassetteApp:
         self.logs_dir = settings_dir_for(root_dir)
         self.decks_dir = decks_dir_for(root_dir)
         self.retro_emu_dir = os.path.join(root_dir, "Reely_Core", "Retro_Emu")
+        self.packet_registry = PacketRegistry(root_dir, create_dirs=False)
 
-        for d in workspace_dirs_for(root_dir):
+        for d in (*core_workspace_dirs_for(root_dir), *self.packet_registry.installed_workspace_dirs()):
             try:
                 os.makedirs(d, exist_ok=True)
             except OSError:
@@ -227,13 +242,19 @@ class CassetteApp:
         """
         candidates = [
             (os.path.join(self.to_convert_dir, "Daniel_s climb.txt"), os.path.join(self.cassette_text_dir, "Daniel_s climb.txt")),
-            (os.path.join(self.root_dir, "A_Mind_Is_Born.sid"), os.path.join(self.cassette_music_dir, "A_Mind_Is_Born.sid")),
-            (os.path.join(self.retro_emu_dir, "a_mind_is_born.prg"), os.path.join(self.cassette_games_dir, "a_mind_is_born.prg")),
-            (os.path.join(self.root_dir, "a_mind_is_born.prg"), os.path.join(self.cassette_games_dir, "a_mind_is_born.prg")),
         ]
+        if self.packet_registry.is_installed("Music"):
+            candidates.append(
+                (os.path.join(self.root_dir, "A_Mind_Is_Born.sid"), os.path.join(self.cassette_music_dir, "A_Mind_Is_Born.sid"))
+            )
+        if self.packet_registry.is_installed("Retro_Emu"):
+            candidates.extend([
+                (os.path.join(self.retro_emu_dir, "a_mind_is_born.prg"), os.path.join(self.cassette_games_dir, "a_mind_is_born.prg")),
+                (os.path.join(self.root_dir, "a_mind_is_born.prg"), os.path.join(self.cassette_games_dir, "a_mind_is_born.prg")),
+            ])
         for src, dst in candidates:
             try:
-                if os.path.isfile(src) and not os.path.exists(dst):
+                if os.path.isfile(src) and os.path.isdir(os.path.dirname(dst)) and not os.path.exists(dst):
                     shutil.copy2(src, dst)
             except OSError:
                 pass

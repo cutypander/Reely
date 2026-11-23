@@ -1,0 +1,20 @@
+{
+  "id": "Data_Archival",
+  "name": "Data_Archival",
+  "required_files": [
+    "__init__.py",
+    "modem.py",
+    "vault_tags.py"
+  ],
+  "views": [
+    "text_storage",
+    "convert",
+    "export_file",
+    "decode"
+  ],
+  "workspace_dirs": [
+    "Convert",
+    "Export",
+    "Formatted"
+  ]
+}

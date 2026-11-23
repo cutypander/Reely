@@ -1,0 +1,15 @@
+{
+  "id": "Retro_Emu",
+  "name": "Retro_Emu",
+  "required_files": [
+    "__init__.py",
+    "sid_emulator.py"
+  ],
+  "views": [
+    "sandbox",
+    "games"
+  ],
+  "workspace_dirs": [
+    "Export/Retro"
+  ]
+}

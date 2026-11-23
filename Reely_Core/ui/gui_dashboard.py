@@ -190,9 +190,11 @@ def build_gtk4_dashboard_page(
     stack: Any,
     get_gtk_texture: Callable[[str], Optional[Any]],
     get_asset_icon_path: Callable[..., Optional[str]],
-    switch_section: Callable[[str], None],
+    switch_section: Callable[[str], Any],
     set_status: Callable[[str], None],
     alive_flag: Dict[str, bool],
+    initial_edition_name: str = "Reely",
+    is_dest_locked: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
     """Build the GTK 4 Reely 7-Button Tape-Spool Hub Dashboard view."""
     import cairo
@@ -266,8 +268,13 @@ def build_gtk4_dashboard_page(
     greeting_lbl.set_halign(Gtk.Align.CENTER)
     hdr_box.append(greeting_lbl)
 
+    edition_state: Dict[str, str] = {"name": str(initial_edition_name or "Reely")}
+
+    def _format_edition_prompt(ed_name: str) -> str:
+        return f"{ed_name} Analog Tape Suite -- Choose a workspace below or use the sidebar anytime."
+
     prompt_lbl = Gtk.Label(
-        label="Reely Analog Tape Suite -- Choose a workspace below or use the sidebar anytime.",
+        label=_format_edition_prompt(edition_state["name"]),
         xalign=0.5,
     )
     prompt_lbl.add_css_class("muted-text")
@@ -448,10 +455,13 @@ def build_gtk4_dashboard_page(
         row_box.append(txt_col)
         btn.set_child(row_box)
 
-        btn.connect(
-            "clicked",
-            lambda _b, dk=dest_key, ttl=title: (switch_section(dk), set_status(f"Opened {ttl}")),
-        )
+        def _on_dash_btn_clicked(_b: Any, dk: str = dest_key, ttl: str = title) -> None:
+            res = switch_section(dk)
+            if res is False or (callable(is_dest_locked) and is_dest_locked(dk)):
+                return
+            set_status(f"Opened {ttl}")
+
+        btn.connect("clicked", _on_dash_btn_clicked)
 
         motion_ctrl = Gtk.EventControllerMotion.new()
         motion_ctrl.connect("enter", lambda _c, _x, _y, i=idx: _set_hover_idx(i))
@@ -606,12 +616,18 @@ def build_gtk4_dashboard_page(
         else:
             btn.remove_css_class("packet-locked")
 
+    def set_edition_name(edition_name: str) -> None:
+        edition_state["name"] = str(edition_name or "Reely")
+        prompt_lbl.set_text(_format_edition_prompt(edition_state["name"]))
+
     return {
         "set_hovered_key": set_hovered_key,
         "set_button_locked": set_button_locked,
+        "set_edition_name": set_edition_name,
         "shutdown": _shutdown,
         "buttons": buttons,
         "get_state": lambda: {
+            "edition_name": edition_state["name"],
             "hover_idx": anim_state["hover_idx"],
             "hover_key": (
                 node_specs[int(anim_state["hover_idx"])]["key"]

@@ -32,7 +32,26 @@ import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import wave
 
-from Reely_Core.NBSC_Plus.nbsc_protocol import PILOT_HZ, SAMPLE_RATE, goertzel_power
+try:
+    from Reely_Core.NBSC_Plus.nbsc_protocol import PILOT_HZ, SAMPLE_RATE, goertzel_power
+except ImportError:
+    SAMPLE_RATE = 48000
+    PILOT_HZ = 1800
+
+    def goertzel_power(samples: Any, target_hz: float, sample_rate: int = SAMPLE_RATE) -> float:
+        """Pure-stdlib Goertzel bin energy fallback when NBSC_Plus packet is absent."""
+        n = len(samples)
+        if n <= 0 or sample_rate <= 0:
+            return 0.0
+        w = (2.0 * math.pi * float(target_hz)) / float(sample_rate)
+        coeff = 2.0 * math.cos(w)
+        q1 = 0.0
+        q2 = 0.0
+        for s in samples:
+            q0 = coeff * q1 - q2 + float(s)
+            q2 = q1
+            q1 = q0
+        return (q1 * q1 + q2 * q2 - coeff * q1 * q2) / max(1, n * n)
 from Reely_Core.core.paths import (
     PROJECT_ROOT as BASE_DIR,
     DECK_CALIBRATION_FILE as DEFAULT_CALIBRATION_FILE,

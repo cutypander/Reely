@@ -12,15 +12,38 @@ Provides both GTK 4.0 and standard-library Tkinter builders for:
 import os
 from typing import Any, Callable, Dict, List, Optional
 
-from Reely_Core.Data_Archival.vault_tags import (
-    build_export_wav_filename,
-    default_export_dir,
-    export_vault_file,
-    format_vault_display_label,
-    is_cassette_audio_file,
-    is_nbsc_vault_file,
-    parse_vault_filename,
+from Reely_Core.core.file_io import (
+    build_clean_export_filename as _core_build_clean_export_filename,
+    default_external_export_dir as _core_default_external_export_dir,
+    export_file_to_destination as _core_export_file_to_destination,
+    is_nbsc_vault_filename as _core_is_nbsc_vault_filename,
 )
+
+try:
+    from Reely_Core.Data_Archival.vault_tags import (
+        build_export_wav_filename,
+        default_export_dir,
+        export_vault_file,
+        format_vault_display_label,
+        is_cassette_audio_file,
+        is_nbsc_vault_file,
+        parse_vault_filename,
+    )
+except ImportError:
+    build_export_wav_filename = _core_build_clean_export_filename  # type: ignore[assignment]
+    default_export_dir = _core_default_external_export_dir  # type: ignore[assignment]
+    export_vault_file = _core_export_file_to_destination  # type: ignore[assignment]
+    is_nbsc_vault_file = _core_is_nbsc_vault_filename  # type: ignore[assignment]
+
+    def format_vault_display_label(path_or_name: str, *_args: Any, **_kwargs: Any) -> str:
+        return os.path.basename(str(path_or_name or ""))
+
+    def is_cassette_audio_file(path_or_name: str) -> bool:
+        bn = os.path.basename(str(path_or_name or "")).lower()
+        return bn.endswith(".wav") or bn.endswith(".wav.") or _core_is_nbsc_vault_filename(bn)
+
+    def parse_vault_filename(_path_or_name: str) -> Optional[Any]:
+        return None
 
 
 INFO_DOC_SECTIONS: List[tuple] = [

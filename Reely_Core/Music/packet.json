@@ -1,0 +1,16 @@
+{
+  "id": "Music",
+  "name": "Music",
+  "required_files": [
+    "__init__.py",
+    "sid_converter.py"
+  ],
+  "views": [
+    "music_trans"
+  ],
+  "workspace_dirs": [
+    "Convert/Music",
+    "Export/Music",
+    "Formatted/Music"
+  ]
+}

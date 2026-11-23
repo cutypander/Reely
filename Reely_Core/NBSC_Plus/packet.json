@@ -1,0 +1,20 @@
+{
+  "id": "NBSC_Plus",
+  "name": "NBSC_Plus",
+  "required_files": [
+    "__init__.py",
+    "nbsc_protocol.py",
+    "nbsc_codec.py",
+    "nbsc_live.py"
+  ],
+  "views": [
+    "video_encode",
+    "nbsc_live"
+  ],
+  "workspace_dirs": [
+    "Convert/Video",
+    "Convert/Images",
+    "Export/Videos",
+    "Formatted/Video"
+  ]
+}

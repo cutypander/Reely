@@ -55,13 +55,29 @@ from Reely_Core.audio.audio_hw import (
     PilotToneDetector,
     ReelyRouteMonitor,
 )
-from Reely_Core.Data_Archival.modem import ArchiveError, BlockTextCodec, ModemError, PROFILES, TapeArchive, TapeModem
-from Reely_Core.Retro_Emu.sid_emulator import (
-    MOS6510CPU,
-    MOS6581SID,
-    MysteryCassetteSandbox,
-    RetroGameManager,
-)
+try:
+    from Reely_Core.Data_Archival.modem import ArchiveError, BlockTextCodec, ModemError, PROFILES, TapeArchive, TapeModem
+except ImportError:
+    ArchiveError = RuntimeError  # type: ignore[assignment,misc]
+    ModemError = RuntimeError  # type: ignore[assignment,misc]
+    BlockTextCodec = None  # type: ignore[assignment,misc]
+    PROFILES = {"standard": {"name": "Standard (Data_Archival Missing)", "baud": 1200}}  # type: ignore[assignment]
+    TapeArchive = None  # type: ignore[assignment,misc]
+    TapeModem = None  # type: ignore[assignment,misc]
+
+try:
+    from Reely_Core.Retro_Emu.sid_emulator import (
+        MOS6510CPU,
+        MOS6581SID,
+        MysteryCassetteSandbox,
+        RetroGameManager,
+    )
+except ImportError:
+    MOS6510CPU = None  # type: ignore[assignment,misc]
+    MOS6581SID = None  # type: ignore[assignment,misc]
+    MysteryCassetteSandbox = None  # type: ignore[assignment,misc]
+    RetroGameManager = None  # type: ignore[assignment,misc]
+
 from Reely_Core.core.video_crush import (
     BYPASS_LIMIT_SEC,
     SAFE_LIMIT_SEC,
@@ -74,18 +90,35 @@ from Reely_Core.audio.deck_calibration import (
     CalibrationProfile,
     DeckRegistry,
 )
-from Reely_Core.Data_Archival.vault_tags import (
-    build_nbsc_vault_filename,
-    format_vault_display_label,
-    is_cassette_audio_file,
-    parse_vault_filename,
-    resolve_decoder_hints_from_tags,
-)
 from Reely_Core.core.file_io import (
     find_latest_file_in_dirs,
     import_files_to_workspace,
     is_nbsc_vault_filename,
 )
+try:
+    from Reely_Core.Data_Archival.vault_tags import (
+        build_nbsc_vault_filename,
+        format_vault_display_label,
+        is_cassette_audio_file,
+        parse_vault_filename,
+        resolve_decoder_hints_from_tags,
+    )
+except ImportError:
+    def build_nbsc_vault_filename(base_name: str, *_args: Any, **_kwargs: Any) -> str:
+        return f"{base_name}.wav.NBSC_plus"
+
+    def format_vault_display_label(path_or_name: str, *_args: Any, **_kwargs: Any) -> str:
+        return os.path.basename(str(path_or_name or ""))
+
+    def is_cassette_audio_file(path_or_name: str) -> bool:
+        bn = os.path.basename(str(path_or_name or "")).lower()
+        return bn.endswith(".wav") or bn.endswith(".wav.") or is_nbsc_vault_filename(bn)
+
+    def parse_vault_filename(_path_or_name: str) -> Optional[Any]:
+        return None
+
+    def resolve_decoder_hints_from_tags(_path_or_name: str) -> Dict[str, Any]:
+        return {}
 from Reely_Core.ui.gui_file_io import (
     open_gtk4_export_dialog,
     open_gtk4_import_dialog,
@@ -122,9 +155,13 @@ def _ensure_dsp_loaded() -> None:
     """Lazy-bind heavy DSP symbols from `Reely_Core.Music.sid_converter` after background boot completion."""
     if all(name in globals() for name in _DSP_EXPORT_NAMES):
         return
-    import Reely_Core.Music.sid_converter as _sc
-    for _name in _DSP_EXPORT_NAMES:
-        globals()[_name] = getattr(_sc, _name)
+    try:
+        import Reely_Core.Music.sid_converter as _sc
+        for _name in _DSP_EXPORT_NAMES:
+            globals()[_name] = getattr(_sc, _name)
+    except ImportError:
+        for _name in _DSP_EXPORT_NAMES:
+            globals()[_name] = None
 
 
 def __getattr__(name: str) -> Any:
@@ -138,9 +175,11 @@ from Reely_Core.core.paths import (
     ASSETS_DIR,
     GUI_SETTINGS_FILE as SETTINGS_FILE,
     assets_dir_for,
+    core_workspace_dirs_for,
     settings_dir_for,
     workspace_dirs_for,
 )
+from Reely_Core.core.packet_registry import PacketRegistry
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -597,6 +636,7 @@ class PreflightAuditor:
             os.path.join("Reely_Core", "core", "diagnostics.py"),
             os.path.join("Reely_Core", "core", "empirical_limits.py"),
             os.path.join("Reely_Core", "core", "file_io.py"),
+            os.path.join("Reely_Core", "core", "packet_registry.py"),
             os.path.join("Reely_Core", "core", "video_crush.py"),
             os.path.join("Reely_Core", "ui", "__init__.py"),
             os.path.join("Reely_Core", "ui", "gui.py"),
@@ -607,21 +647,10 @@ class PreflightAuditor:
             os.path.join("Reely_Core", "ui", "gui_video_encoding.py"),
             os.path.join("Reely_Core", "ui", "gui_calibration.py"),
             os.path.join("Reely_Core", "ui", "gui_export_info.py"),
-            os.path.join("Reely_Core", "Data_Archival", "__init__.py"),
-            os.path.join("Reely_Core", "Data_Archival", "modem.py"),
-            os.path.join("Reely_Core", "Data_Archival", "vault_tags.py"),
-            os.path.join("Reely_Core", "NBSC_Plus", "__init__.py"),
-            os.path.join("Reely_Core", "NBSC_Plus", "nbsc_protocol.py"),
-            os.path.join("Reely_Core", "NBSC_Plus", "nbsc_codec.py"),
-            os.path.join("Reely_Core", "NBSC_Plus", "nbsc_live.py"),
             os.path.join("Reely_Core", "audio", "__init__.py"),
             os.path.join("Reely_Core", "audio", "audio_hw.py"),
             os.path.join("Reely_Core", "audio", "deck_calibration.py"),
             os.path.join("Reely_Core", "audio", "voice.py"),
-            os.path.join("Reely_Core", "Music", "__init__.py"),
-            os.path.join("Reely_Core", "Music", "sid_converter.py"),
-            os.path.join("Reely_Core", "Retro_Emu", "__init__.py"),
-            os.path.join("Reely_Core", "Retro_Emu", "sid_emulator.py"),
         ):
             if not os.path.isfile(os.path.join(root_dir, py_mod)):
                 issues.append(f"[FATAL] Missing core project module: '{py_mod}'")
@@ -652,8 +681,9 @@ class PreflightAuditor:
 
         actions_taken: List[str] = ["--- Environment Recovery & Requirement Resolution ---"]
 
-        # 1. Ensure all canonical workflow directories, User_data, and Assets_n_Data/assets/ exist
-        for d_path in (*workspace_dirs_for(root_dir), assets_dir_for(root_dir)):
+        # 1. Ensure core directories, verified packet directories, and Assets_n_Data/assets/ exist
+        pkt_reg = PacketRegistry(root_dir, create_dirs=False)
+        for d_path in (*core_workspace_dirs_for(root_dir), *pkt_reg.installed_workspace_dirs(), assets_dir_for(root_dir)):
             if not os.path.isdir(d_path):
                 try:
                     os.makedirs(d_path, exist_ok=True)
@@ -3679,9 +3709,12 @@ def _run_tkinter_gui(
 
             # Populate Modern Audio & SID files for Music Translator
             old_ma = list(state_files.get("modern_audio", []))
-            new_ma = ModernToRetroMusicTranslator.discover_modern_audio_files(
-                app.root_dir, app.to_convert_dir, app.export_dir
-            )
+            if ModernToRetroMusicTranslator is not None:
+                new_ma = ModernToRetroMusicTranslator.discover_modern_audio_files(
+                    app.root_dir, app.to_convert_dir, app.export_dir
+                )
+            else:
+                new_ma = []
             state_files["modern_audio"] = new_ma
             _sync_lb(
                 mtrans_audio_list,
@@ -3724,9 +3757,12 @@ def _run_tkinter_gui(
             )
 
             old_retro = list(state_files.get("retro", []))
-            new_retro = RetroGameManager.discover_retro_files(
-                app.root_dir, app.to_convert_dir, app.converted_dir
-            )
+            if RetroGameManager is not None:
+                new_retro = RetroGameManager.discover_retro_files(
+                    app.root_dir, app.to_convert_dir, app.converted_dir
+                )
+            else:
+                new_retro = []
             state_files["retro"] = new_retro
             retro_lbls = []
             for rf in new_retro:
@@ -4498,6 +4534,7 @@ def _run_tkinter_gui(
         bg_input=BG_INPUT,
         fg_main=FG_MAIN,
         fg_muted=FG_MUTED,
+        packet_registry=getattr(app, "packet_registry", None),
     )
 
     tk_live_ui = build_tk_nbsc_live_page(
@@ -5449,6 +5486,11 @@ separator.block-sep-v {
     font-size: 11px;
     font-weight: 700;
 }
+.packet-edition-lite {
+    background-color: #2b1a12;
+    color: #fbbf24;
+    border-color: #d97706;
+}
 .packets-pref-bar {
     background-color: rgba(22, 22, 26, 0.88);
     border: 1px solid #2b2124;
@@ -5609,6 +5651,7 @@ def _run_gtk4_gui(
     app: Any,
     dry_run: bool = False,
     preflight_issue: Optional[str] = None,
+    _dry_run_inspector: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> None:
     """
     Launches the refined dark-grey GTK 4.0 window featuring:
@@ -5694,9 +5737,16 @@ def _run_gtk4_gui(
 
         win = Gtk.ApplicationWindow(application=application)
         _win_ref.append(win)
+        packet_registry = getattr(app, "packet_registry", None) or PacketRegistry(app.root_dir, create_dirs=False)
+        packet_ui_holders: Dict[str, Any] = {
+            "dash": None,
+            "packets": None,
+            "confirm": None,
+            "rescan": None,
+        }
         video_enc_holder: Dict[str, Any] = {"ui": None}
         export_holder: Dict[str, Any] = {"ui": None}
-        win.set_title("Reely")
+        win.set_title(packet_registry.edition_name)
         win.set_default_size(1040, 660)
         win.add_css_class("main-window")
 
@@ -5743,7 +5793,7 @@ def _run_gtk4_gui(
             hb_logo_pic.set_pixel_size(24)
             hb_title_box._logo_tex = hb_logo_tex
             hb_title_box.append(hb_logo_pic)
-        hb_title_lbl = Gtk.Label(label="Reely")
+        hb_title_lbl = Gtk.Label(label=packet_registry.edition_name)
         hb_title_lbl.add_css_class("headerbar-title")
         hb_title_box.append(hb_title_lbl)
         header_bar.set_title_widget(hb_title_box)
@@ -5836,7 +5886,7 @@ def _run_gtk4_gui(
 
         brand_home_btn = Gtk.Button()
         brand_home_btn.add_css_class("sidebar-brand-btn")
-        brand_home_btn.set_tooltip_text("Return to Reely Dashboard")
+        brand_home_btn.set_tooltip_text(f"Return to {packet_registry.edition_name} Dashboard")
         brand_home_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
 
         hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -5848,7 +5898,7 @@ def _run_gtk4_gui(
             sidebar._logo_img = logo_img
             hdr_row.append(logo_img)
 
-        title_lbl = Gtk.Label(label="REELY", xalign=0)
+        title_lbl = Gtk.Label(label=packet_registry.edition_name.upper(), xalign=0)
         title_lbl.add_css_class("sidebar-title")
         hdr_row.append(title_lbl)
         brand_home_vbox.append(hdr_row)
@@ -7342,9 +7392,12 @@ def _run_gtk4_gui(
                 _sync_dd(sand_wav_dd, old_tws, tws, wav_labels)
 
                 old_ma = list(state_files.get("modern_audio", []))
-                new_ma = ModernToRetroMusicTranslator.discover_modern_audio_files(
-                    app.root_dir, app.to_convert_dir, app.export_dir
-                )
+                if ModernToRetroMusicTranslator is not None:
+                    new_ma = ModernToRetroMusicTranslator.discover_modern_audio_files(
+                        app.root_dir, app.to_convert_dir, app.export_dir
+                    )
+                else:
+                    new_ma = []
                 state_files["modern_audio"] = new_ma
                 _sync_dd(
                     mtrans_audio_dd,
@@ -7387,9 +7440,12 @@ def _run_gtk4_gui(
                 )
 
                 old_retro = list(state_files.get("retro", []))
-                new_retro = RetroGameManager.discover_retro_files(
-                    app.root_dir, app.to_convert_dir, app.converted_dir
-                )
+                if RetroGameManager is not None:
+                    new_retro = RetroGameManager.discover_retro_files(
+                        app.root_dir, app.to_convert_dir, app.converted_dir
+                    )
+                else:
+                    new_retro = []
                 state_files["retro"] = new_retro
                 retro_labels: List[str] = []
                 for rf in new_retro:
@@ -7398,7 +7454,7 @@ def _run_gtk4_gui(
                         f"{os.path.basename(rf)} ({r_info['size_bytes']} B) -- {r_info['platform_name']} [{r_info['entry_point']}]"
                     )
                 _sync_dd(retro_dd, old_retro, new_retro, retro_labels)
-                if state_files["retro"] and retro_buf.get_char_count() == 0:
+                if state_files["retro"] and RetroGameManager is not None and retro_buf.get_char_count() == 0:
                     first_info = RetroGameManager.recognize_file(state_files["retro"][0])
                     retro_buf.set_text(RetroGameManager.format_recognition_report(first_info))
 
@@ -7487,9 +7543,23 @@ def _run_gtk4_gui(
             for p_lbl, p_key in pills:
                 pb = Gtk.Button(label=p_lbl)
                 pb.add_css_class("cat-pill-active" if p_key == active_page else "cat-pill-btn")
+                set_widget_packet_locked(pb, packet_registry.is_view_locked(p_key))
                 pb.connect("clicked", lambda _b, k=p_key: switch_section(k))
                 cat_pills_box.append(pb)
                 cat_pill_widgets.append(pb)
+
+        def _handle_locked_packet_click(packet_id: str) -> None:
+            if bool(bridge.settings.get("suppress_packet_install_prompt", False)):
+                return
+            pkt_ui = packet_ui_holders.get("packets")
+            confirm_cb = packet_ui_holders.get("confirm")
+            if pkt_ui is not None:
+                pkt_ui["open_install_prompt"](
+                    packet_id,
+                    on_confirm=(lambda pid_c=packet_id: confirm_cb(pid_c)) if callable(confirm_cb) else None,
+                    respect_suppress=False,
+                    present=True,
+                )
 
         def _sync_gtk_categories(active_cat: str) -> None:
             for c_spec in SIDEBAR_CATEGORIES:
@@ -7508,7 +7578,7 @@ def _run_gtk4_gui(
                     else:
                         c_btn.remove_css_class("nav-cat-active")
 
-        def switch_section(target_key: str, persist_last: bool = True) -> None:
+        def switch_section(target_key: str, persist_last: bool = True) -> bool:
             if target_key == "dashboard":
                 active_gtk_state["page"] = "dashboard"
                 active_gtk_state["cat"] = ""
@@ -7525,7 +7595,13 @@ def _run_gtk4_gui(
                 cat_hdr_title.set_text("Dashboard")
                 cat_hdr_sub.set_text("Quick-launch tape-spool hub -- pick a workspace or calibrate your deck.")
                 stack.set_visible_child_name("dashboard")
-                return
+                return True
+
+            if packet_registry.is_view_locked(target_key):
+                locked_pid = packet_registry.packet_for_view(target_key)
+                if locked_pid:
+                    _handle_locked_packet_click(locked_pid)
+                return False
 
             brand_home_btn.remove_css_class("sidebar-brand-btn-active")
             cat_pills_box.set_visible(True)
@@ -7554,16 +7630,31 @@ def _run_gtk4_gui(
                         refresh_lists()
             except Exception:
                 pass
+            return True
 
         def on_gtk_category_clicked(cat_key: str) -> None:
+            if packet_registry.is_category_locked(cat_key):
+                locked_pid = packet_registry.packet_for_category(cat_key)
+                if locked_pid:
+                    _handle_locked_packet_click(locked_pid)
+                return
             is_open = bool(cat_expanded.get(cat_key, False))
             if is_open and active_gtk_state.get("cat") == cat_key:
                 cat_expanded[cat_key] = False
                 _sync_gtk_categories(cat_key)
                 return
             cat_spec = next((c for c in SIDEBAR_CATEGORIES if c["key"] == cat_key), None)
-            default_page = cat_spec["items"][0][1] if cat_spec and cat_spec["items"] else "text_storage"
-            switch_section(cat_last_page.get(cat_key, default_page))
+            target_page = cat_last_page.get(cat_key)
+            if not target_page or packet_registry.is_view_locked(target_page):
+                target_page = next(
+                    (
+                        item[1]
+                        for item in (cat_spec["items"] if cat_spec else ())
+                        if not packet_registry.is_view_locked(item[1])
+                    ),
+                    cat_spec["items"][0][1] if cat_spec and cat_spec["items"] else "dashboard",
+                )
+            switch_section(target_page)
 
         btn_nav_diag_mode: Any = None
         for c_spec in SIDEBAR_CATEGORIES:
@@ -8411,7 +8502,62 @@ def _run_gtk4_gui(
             switch_section=switch_section,
             set_status=set_status,
             alive_flag=_gtk_alive,
+            initial_edition_name=packet_registry.edition_name,
+            is_dest_locked=packet_registry.is_view_locked,
         )
+        packet_ui_holders["dash"] = dashboard_ui
+
+        def _sync_edition_branding() -> None:
+            ed_name = packet_registry.edition_name
+            win.set_title(ed_name)
+            hb_title_lbl.set_text(ed_name)
+            title_lbl.set_text(ed_name.upper())
+            brand_home_btn.set_tooltip_text(f"Return to {ed_name} Dashboard")
+            dashboard_ui["set_edition_name"](ed_name)
+
+        def apply_packet_actuation() -> None:
+            _sync_edition_branding()
+            pkt_ui = packet_ui_holders.get("packets")
+            if pkt_ui is not None:
+                pkt_ui["sync_from_registry"](packet_registry)
+            for k, btn in nav_buttons.items():
+                set_widget_packet_locked(btn, packet_registry.is_view_locked(k))
+            for ck, cbtn in cat_buttons.items():
+                set_widget_packet_locked(cbtn, packet_registry.is_category_locked(ck))
+            for dk in dashboard_ui["buttons"]:
+                dashboard_ui["set_button_locked"](dk, packet_registry.is_view_locked(dk))
+            cur_page = active_gtk_state.get("page", "")
+            cur_cat = active_gtk_state.get("cat", "")
+            if cur_page and cur_page not in ("dashboard", "packets") and packet_registry.is_view_locked(cur_page):
+                switch_section("packets", persist_last=False)
+            elif cur_page != "dashboard" and cur_cat:
+                _rebuild_gtk_cat_pills(cur_cat, cur_page)
+
+        def _rescan_packet_keys() -> Dict[str, Any]:
+            packet_registry.rescan(create_dirs=True)
+            apply_packet_actuation()
+            _sync_gio_folder_monitors()
+            refresh_lists()
+            summary = packet_registry.summary_dict()
+            append_log(
+                f"\n[PACKETS] Rescan Keys -> {packet_registry.edition_badge_text} "
+                f"(active={summary['installed_packets']}, missing={summary['missing_packets']})\n"
+            )
+            set_status(f"Rescanned packet keys: {packet_registry.edition_badge_text}")
+            return summary
+
+        def _confirm_packet_install(packet_id: str) -> Dict[str, Any]:
+            res = packet_registry.install_packet(packet_id)
+            apply_packet_actuation()
+            if res.get("installed"):
+                _sync_gio_folder_monitors()
+                refresh_lists()
+            append_log(f"\n[PACKETS] {res.get('message', '')}\n")
+            set_status(res.get("message", f"Processed install request for {packet_id}."))
+            return res
+
+        packet_ui_holders["rescan"] = _rescan_packet_keys
+        packet_ui_holders["confirm"] = _confirm_packet_install
 
         packets_ui = build_gtk4_packets_page(
             stack=stack,
@@ -8423,7 +8569,11 @@ def _run_gtk4_gui(
             get_suppress_flag=lambda: bool(bridge.settings.get("suppress_packet_install_prompt", False)),
             set_suppress_flag=lambda val: bridge.update_setting("suppress_packet_install_prompt", bool(val)),
             alive_flag=_gtk_alive,
+            packet_registry=packet_registry,
+            on_rescan=_rescan_packet_keys,
+            on_install_confirmed=_confirm_packet_install,
         )
+        packet_ui_holders["packets"] = packets_ui
 
         def set_sidebar_packet_locked(key: str, locked: bool) -> None:
             if key in nav_buttons:
@@ -8693,7 +8843,9 @@ def _run_gtk4_gui(
             return False
 
         win.connect("close-request", _on_gtk_close)
-        startup_view = resolve_startup_view(bridge.settings, PAGE_TO_CATEGORY.keys())
+        apply_packet_actuation()
+        unlocked_views = [k for k in PAGE_TO_CATEGORY.keys() if not packet_registry.is_view_locked(k)]
+        startup_view = resolve_startup_view(bridge.settings, unlocked_views)
         switch_section(startup_view, persist_last=False)
         apply_settings_to_ui(reveal_diag=True)
         refresh_lists()
@@ -8703,16 +8855,22 @@ def _run_gtk4_gui(
                 try:
                     assert len(_gtk_folder_monitors) > 0, "Expected Gio folder monitors to initialize"
                     assert _gtk_folder_snapshot["sig"] is not None, "Expected folder snapshot"
+                    assert win.get_title() == packet_registry.edition_name
+                    assert hb_title_lbl.get_text() == packet_registry.edition_name
+                    assert title_lbl.get_text() == packet_registry.edition_name.upper()
                     switch_section("dashboard", persist_last=False)
                     assert active_gtk_state["page"] == "dashboard"
+                    dash_state = dashboard_ui["get_state"]()
+                    assert dash_state["edition_name"] == packet_registry.edition_name
                     dashboard_ui["set_hovered_key"]("calibration")
                     assert dashboard_ui["get_state"]()["hover_key"] == "calibration"
                     dashboard_ui["set_hovered_key"](None)
                     for sec_k in ("music_trans", "crush", "video_encode", "nbsc_live", "export_file", "info", "packets"):
-                        switch_section(sec_k, persist_last=False)
+                        if not packet_registry.is_view_locked(sec_k):
+                            switch_section(sec_k, persist_last=False)
                     pkt_state = packets_ui["get_state"]()
                     assert pkt_state["packet_ids"] == ["Data_Archival", "Music", "NBSC_Plus", "Retro_Emu"], pkt_state
-                    assert pkt_state["edition_text"] == "Edition: Reely (All Packets Active)"
+                    assert pkt_state["edition_text"] == packet_registry.edition_badge_text, pkt_state
                     assert pkt_state["honeycomb_ready"] is True
                     assert export_holder["ui"] is not None
                     assert export_holder["ui"]["get_dest_dir"]().endswith("Downloads")
@@ -8723,7 +8881,7 @@ def _run_gtk4_gui(
                     assert _gtk_vol_state["muted"] != _gtk_init_muted
                     gtk_vol_mute_btn.emit("clicked")
                     gtk_vol_scale.set_value(float(_gtk_init_vol))
-                    if video_enc_holder["ui"] is not None:
+                    if video_enc_holder["ui"] is not None and not packet_registry.is_view_locked("video_encode"):
                         video_enc_holder["ui"]["set_preset"]("nbsc_plus_200_15s_exp")
                         video_enc_holder["ui"]["set_override"](False)
                         assert not video_enc_holder["ui"]["get_state"]()["encode_sensitive"]
@@ -8733,6 +8891,27 @@ def _run_gtk4_gui(
                             bool(bridge.settings.get("override_empirical_limits", False))
                         )
                         video_enc_holder["ui"]["select_safe_preset"]()
+                    if _dry_run_inspector is not None:
+                        _dry_run_inspector(
+                            {
+                                "win": win,
+                                "hb_title_lbl": hb_title_lbl,
+                                "title_lbl": title_lbl,
+                                "brand_home_btn": brand_home_btn,
+                                "dashboard_ui": dashboard_ui,
+                                "packets_ui": packets_ui,
+                                "packet_registry": packet_registry,
+                                "nav_buttons": nav_buttons,
+                                "cat_buttons": cat_buttons,
+                                "cat_pill_widgets": cat_pill_widgets,
+                                "active_gtk_state": active_gtk_state,
+                                "switch_section": switch_section,
+                                "on_gtk_category_clicked": on_gtk_category_clicked,
+                                "apply_packet_actuation": apply_packet_actuation,
+                                "rescan_packet_keys": _rescan_packet_keys,
+                                "bridge": bridge,
+                            }
+                        )
                 except Exception as exc:
                     _activate_error.append(exc)
                 _on_gtk_close()

@@ -1041,7 +1041,11 @@ class ImageAndFormatManager:
 # NBSC ("NTSC BY SOUND") ANALOG-HYBRID VIDEO CODEC & DECK SIMULATOR
 # =====================================================================
 
-from Reely_Core.NBSC_Plus.nbsc_codec import NBSCVideoCodec, CassetteTapeSimulator
+try:
+    from Reely_Core.NBSC_Plus.nbsc_codec import NBSCVideoCodec, CassetteTapeSimulator
+except ImportError:
+    NBSCVideoCodec = None  # type: ignore[assignment,misc]
+    CassetteTapeSimulator = None  # type: ignore[assignment,misc]
 
 
 # =====================================================================
@@ -1051,12 +1055,18 @@ from Reely_Core.NBSC_Plus.nbsc_codec import NBSCVideoCodec, CassetteTapeSimulato
 # into dedicated modules (`sid_emulator.py` and `sid_converter.py`) for long-term
 # scalability. Re-exported here for full backward compatibility.
 
-from Reely_Core.Retro_Emu.sid_emulator import (
-    MOS6510CPU,
-    MOS6581SID,
-    RetroGameManager,
-    MysteryCassetteSandbox,
-)
+try:
+    from Reely_Core.Retro_Emu.sid_emulator import (
+        MOS6510CPU,
+        MOS6581SID,
+        RetroGameManager,
+        MysteryCassetteSandbox,
+    )
+except ImportError:
+    MOS6510CPU = None  # type: ignore[assignment,misc]
+    MOS6581SID = None  # type: ignore[assignment,misc]
+    RetroGameManager = None  # type: ignore[assignment,misc]
+    MysteryCassetteSandbox = None  # type: ignore[assignment,misc]
 _SID_CONVERTER_EXPORTS = (
     "C64_SID_FREQ_TABLE",
     "C64_SID_REGISTER_LUT",

@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import threading
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from Reely_Core.audio.deck_calibration import (
@@ -13,11 +14,29 @@ from Reely_Core.audio.deck_calibration import (
     CalibrationManager,
     CalibrationProfile,
 )
-from Reely_Core.NBSC_Plus.nbsc_protocol import (
-    NBSC_PRESETS,
-    PRESET_ORDER,
-    TAPE_SIM_PROFILES,
-)
+try:
+    from Reely_Core.NBSC_Plus.nbsc_protocol import (
+        NBSC_PRESETS,
+        PRESET_ORDER,
+        TAPE_SIM_PROFILES,
+    )
+except ImportError:
+    _FALLBACK_PRESET = SimpleNamespace(
+        key="nbsc_unavailable",
+        short_label="NBSC+ Missing",
+        label="NBSC+ Packet Not Installed",
+        description="Install NBSC_Plus packet to enable analog video encoding.",
+        width=96,
+        height=72,
+        fps=2.0,
+        nominal_fps=2.0,
+        min_recommended_hz=8000.0,
+        carrier_black_hz=3200.0,
+        carrier_white_hz=7200.0,
+    )
+    NBSC_PRESETS = {"nbsc_unavailable": _FALLBACK_PRESET}  # type: ignore[assignment]
+    PRESET_ORDER = ("nbsc_unavailable",)  # type: ignore[assignment]
+    TAPE_SIM_PROFILES = ("clean",)  # type: ignore[assignment]
 from Reely_Core.core.empirical_limits import (
     AUDIO_MUX_KEYS,
     AUDIO_MUX_LABELS,
@@ -33,16 +52,24 @@ from Reely_Core.core.empirical_limits import (
 )
 from Reely_Core.core.file_io import (
     find_latest_file_in_dirs,
+    is_nbsc_vault_filename as _core_is_nbsc_vault_filename,
     strip_vault_suffix,
 )
 from Reely_Core.ui.gui_file_io import (
     open_gtk4_export_dialog,
     run_packet_import_flow,
 )
-from Reely_Core.Data_Archival.vault_tags import (
-    format_vault_display_label,
-    resolve_decoder_hints_from_tags,
-)
+try:
+    from Reely_Core.Data_Archival.vault_tags import (
+        format_vault_display_label,
+        resolve_decoder_hints_from_tags,
+    )
+except ImportError:
+    def format_vault_display_label(path_or_name: str, *_args: Any, **_kwargs: Any) -> str:
+        return os.path.basename(str(path_or_name or ""))
+
+    def resolve_decoder_hints_from_tags(_path_or_name: str) -> Dict[str, Any]:
+        return {}
 from Reely_Core.core.video_crush import ImageAndFormatManager, VideoCrusher
 
 ENCODING_MODE_MAP: Dict[str, str] = dict(ENCODING_TARGET_MODES)

@@ -115,22 +115,12 @@ for pyfile in \
     Reely_Core/core/diagnostics.py \
     Reely_Core/core/empirical_limits.py \
     Reely_Core/core/file_io.py \
+    Reely_Core/core/packet_registry.py \
     Reely_Core/core/video_crush.py \
-    Reely_Core/Data_Archival/__init__.py \
-    Reely_Core/Data_Archival/modem.py \
-    Reely_Core/Data_Archival/vault_tags.py \
-    Reely_Core/NBSC_Plus/__init__.py \
-    Reely_Core/NBSC_Plus/nbsc_protocol.py \
-    Reely_Core/NBSC_Plus/nbsc_codec.py \
-    Reely_Core/NBSC_Plus/nbsc_live.py \
     Reely_Core/audio/__init__.py \
     Reely_Core/audio/audio_hw.py \
     Reely_Core/audio/deck_calibration.py \
     Reely_Core/audio/voice.py \
-    Reely_Core/Music/__init__.py \
-    Reely_Core/Music/sid_converter.py \
-    Reely_Core/Retro_Emu/__init__.py \
-    Reely_Core/Retro_Emu/sid_emulator.py \
     Reely_Core/ui/__init__.py \
     Reely_Core/ui/gui.py \
     Reely_Core/ui/gui_dashboard.py \
@@ -146,19 +136,12 @@ for pyfile in \
 done
 
 for folder in \
-    "Convert/Images" \
+    "Convert" \
     "Convert/Loop_folder" \
-    "Convert/Music" \
-    "Convert/Video" \
-    "Export/Images" \
+    "Export" \
     "Export/Loop_folder" \
-    "Export/Music" \
-    "Export/Retro" \
-    "Export/Videos" \
-    "Formatted/Images" \
+    "Formatted" \
     "Formatted/Loop_folder" \
-    "Formatted/Music" \
-    "Formatted/Video" \
     "Reely_Core/User_data/Decks and affiliate" \
     "Reely_Core/User_data/Settings and affiliate"; do
     mkdir -p "$SCRIPT_DIR/$folder" 2>/dev/null || ISSUES+=("[WARNING] Could not create directory: '$folder/'")

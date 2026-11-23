@@ -16,14 +16,17 @@ import wave
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from Reely_Core.core.paths import (
+    PROJECT_ROOT,
     _ensure_user_site_packages,
     assets_dir_for,
     audio_config_path_for,
+    core_workspace_dirs_for,
     decks_path_for,
     gui_settings_path_for,
     settings_dir_for,
     workspace_dirs_for,
 )
+from Reely_Core.core.packet_registry import PacketRegistry
 
 RED = "\033[91m"
 RESET = "\033[0m"
@@ -108,14 +111,16 @@ class StartupDiagnostics:
             )
             return fatal, summary, {"writable_dirs": checked, "simulated": True}
 
-        required_dirs = [root_dir, *workspace_dirs_for(root_dir)]
-        probe_dirs = (
+        registry = PacketRegistry(root_dir, create_dirs=False)
+        required_dirs = [root_dir, *core_workspace_dirs_for(root_dir), *registry.installed_workspace_dirs()]
+        probe_dirs = [
             os.path.join(root_dir, "Export"),
             settings_dir_for(root_dir),
             os.path.join(root_dir, "Convert", "Loop_folder"),
             os.path.join(root_dir, "Formatted"),
-            os.path.join(root_dir, "Formatted", "Music"),
-        )
+        ]
+        if registry.is_installed("Music"):
+            probe_dirs.append(os.path.join(root_dir, "Formatted", "Music"))
         for d in required_dirs:
             try:
                 os.makedirs(d, exist_ok=True)
@@ -159,6 +164,7 @@ class StartupDiagnostics:
         cls,
         emit_fn: Callable[[int, str, str], None],
         simulate_error: Optional[str] = None,
+        root_dir: Optional[str] = None,
     ) -> Tuple[List[str], List[str], List[str], Dict[str, Any]]:
         """Import heavy DSP/C64 libraries in the worker thread and warm LUT caches."""
         fatal: List[str] = []
@@ -203,20 +209,29 @@ class StartupDiagnostics:
             from Reely_Core.core.app import _ensure_backend_loaded
 
             _ensure_backend_loaded(progress_cb=lambda p, msg: emit_fn(p, "Loading DSP Engine...", msg))
-            sid_mod = importlib.import_module("Reely_Core.Music.sid_converter")
-            transcriber = getattr(sid_mod, "MIDITranscriber", None)
-            if transcriber is not None and hasattr(transcriber, "warm_up_caches"):
-                emit_fn(55, "Loading DSP Engine (Warming SID & CQT LUTs)...", "Preparing C64 lookup caches...")
-                transcriber.warm_up_caches()
-            lut = getattr(sid_mod, "C64_SID_FREQ_TABLE", {})
-            missing_notes = [n for n in range(21, 109) if n not in lut]
-            if missing_notes:
-                warnings.append(f"C64_SID_FREQ_TABLE missing notes: {missing_notes[:6]}")
-            summary.append(
-                f"[PASS] DSP stack loaded (NumPy {versions.get('numpy', '?')}, "
-                f"SciPy {versions.get('scipy', '?')}, Librosa {versions.get('librosa', '?')}, "
-                f"C64 LUT={len(lut)} entries)."
-            )
+            registry = PacketRegistry(root_dir or PROJECT_ROOT, create_dirs=False)
+            if registry.is_installed("Music"):
+                sid_mod = importlib.import_module("Reely_Core.Music.sid_converter")
+                transcriber = getattr(sid_mod, "MIDITranscriber", None)
+                if transcriber is not None and hasattr(transcriber, "warm_up_caches"):
+                    emit_fn(55, "Loading DSP Engine (Warming SID & CQT LUTs)...", "Preparing C64 lookup caches...")
+                    transcriber.warm_up_caches()
+                lut = getattr(sid_mod, "C64_SID_FREQ_TABLE", {})
+                missing_notes = [n for n in range(21, 109) if n not in lut]
+                if missing_notes:
+                    warnings.append(f"C64_SID_FREQ_TABLE missing notes: {missing_notes[:6]}")
+                summary.append(
+                    f"[PASS] DSP stack loaded (NumPy {versions.get('numpy', '?')}, "
+                    f"SciPy {versions.get('scipy', '?')}, Librosa {versions.get('librosa', '?')}, "
+                    f"C64 LUT={len(lut)} entries)."
+                )
+            else:
+                versions["music_packet"] = "missing"
+                summary.append(
+                    f"[PASS] DSP stack loaded (NumPy {versions.get('numpy', '?')}, "
+                    f"SciPy {versions.get('scipy', '?')}, Librosa {versions.get('librosa', '?')}; "
+                    f"Music packet not installed -- Reely-Lite mode)."
+                )
         except Exception as exc:
             fatal.append(f"Failed initializing DSP/SID backend modules: {exc}")
         return fatal, warnings, summary, versions
@@ -427,7 +442,9 @@ class StartupDiagnostics:
             details["workspace"] = d_ws
 
             emit(20, "Loading DSP Engine...", "Importing NumPy, SciPy, Librosa & SID compiler...")
-            f_dsp, w_dsp, s_dsp, d_dsp = cls.load_dsp_engine(emit, simulate_error=simulate_error)
+            f_dsp, w_dsp, s_dsp, d_dsp = cls.load_dsp_engine(
+                emit, simulate_error=simulate_error, root_dir=root_dir
+            )
             fatal.extend(f_dsp)
             warnings.extend(w_dsp)
             summary.extend(s_dsp)

@@ -104,6 +104,20 @@ def workspace_dirs_for(root_dir: str = PROJECT_ROOT) -> Tuple[str, ...]:
     )
 
 
+def core_workspace_dirs_for(root_dir: str = PROJECT_ROOT) -> Tuple[str, ...]:
+    """Return non-packet base directories always needed regardless of installed packets."""
+    return (
+        os.path.join(root_dir, "Convert"),
+        os.path.join(root_dir, "Convert", "Loop_folder"),
+        os.path.join(root_dir, "Export"),
+        os.path.join(root_dir, "Export", "Loop_folder"),
+        os.path.join(root_dir, "Formatted"),
+        os.path.join(root_dir, "Formatted", "Loop_folder"),
+        decks_dir_for(root_dir),
+        settings_dir_for(root_dir),
+    )
+
+
 def resolve_project_path(*parts: str) -> str:
     """Resolve a path relative to the Reely project root directory."""
     return os.path.join(PROJECT_ROOT, *parts)

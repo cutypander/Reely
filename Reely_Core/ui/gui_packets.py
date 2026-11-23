@@ -313,6 +313,9 @@ def build_gtk4_packets_page(
     get_suppress_flag: Optional[Callable[[], bool]] = None,
     set_suppress_flag: Optional[Callable[[bool], None]] = None,
     alive_flag: Optional[Dict[str, bool]] = None,
+    packet_registry: Optional[Any] = None,
+    on_rescan: Optional[Callable[[], Any]] = None,
+    on_install_confirmed: Optional[Callable[[str], Any]] = None,
 ) -> Dict[str, Any]:
     """Build the clean GTK 4 Installed Packets view with left-to-center honeycomb backdrop."""
     import cairo
@@ -404,10 +407,28 @@ def build_gtk4_packets_page(
     edition_badge.add_css_class("telemetry-mono")
     hdr_right.append(edition_badge)
 
+    def set_edition_badge(text: str, is_lite: Optional[bool] = None) -> None:
+        txt = str(text)
+        edition_badge.set_text(txt)
+        lite_flag = ("Reely-Lite" in txt) if is_lite is None else bool(is_lite)
+        if lite_flag:
+            edition_badge.add_css_class("packet-edition-lite")
+        else:
+            edition_badge.remove_css_class("packet-edition-lite")
+
     rescan_btn = make_gtk_action_button("Rescan Keys", "circle_dots", "secondary-btn")
 
     def _on_rescan_clicked(*_a: Any) -> None:
-        append_log("\n[PACKETS] Rescan Keys requested -- live packet key verification will be wired in the next step.\n")
+        if on_rescan is not None:
+            on_rescan()
+            return
+        if packet_registry is not None:
+            packet_registry.rescan(create_dirs=True)
+            sync_from_registry(packet_registry)
+            append_log(f"\n[PACKETS] Rescanned packet keys -> {packet_registry.edition_badge_text}\n")
+            set_status(f"Packet keys rescanned: {packet_registry.edition_badge_text}")
+            return
+        append_log("\n[PACKETS] Rescan Keys requested (standalone preview: all 4 packets active).\n")
         set_status("Packet keys rescanned (UI preview: all 4 packets active).")
 
     rescan_btn.connect("clicked", _on_rescan_clicked)
@@ -551,11 +572,22 @@ def build_gtk4_packets_page(
         def _on_action_clicked(_btn: Any, p_id: str = pid, p_title: str = spec["title"]) -> None:
             if installed_state.get(p_id, True):
                 append_log(
-                    f"\n[PACKETS] Remove requested for '{p_title}' -- live packet key management will be wired in the next step.\n"
+                    f"\n[PACKETS] Remove requested for '{p_title}' -- remove or move Reely_Core/{p_id}/packet.json "
+                    f"and click Rescan Keys to switch to Reely-Lite manually.\n"
                 )
-                set_status(f"Remove placeholder triggered for {p_title}.")
+                set_status(f"Packet '{p_title}' is currently active (verified via packet.json key).")
             else:
-                open_install_prompt(p_id, respect_suppress=False, present=True)
+                confirm_cb = (
+                    (lambda pid_c=p_id: on_install_confirmed(pid_c))
+                    if on_install_confirmed is not None
+                    else None
+                )
+                open_install_prompt(
+                    p_id,
+                    on_confirm=confirm_cb,
+                    respect_suppress=False,
+                    present=True,
+                )
 
         action_btn.connect("clicked", _on_action_clicked)
         top_row.append(action_btn)
@@ -601,6 +633,23 @@ def build_gtk4_packets_page(
             "overview_lbl": overview_lbl,
         }
 
+    def sync_from_registry(reg: Optional[Any] = None) -> None:
+        active_reg = reg if reg is not None else packet_registry
+        if active_reg is None:
+            return
+        set_edition_badge(active_reg.edition_badge_text, is_lite=active_reg.is_lite)
+        for spec in PACKET_CATALOG:
+            pid = spec["id"]
+            st = active_reg.get_status(pid) if hasattr(active_reg, "get_status") else None
+            inst = bool(active_reg.is_installed(pid))
+            set_packet_installed(pid, inst)
+            entry = cards.get(pid)
+            if entry is not None and st is not None:
+                entry["action_btn"].set_tooltip_text(st.reason)
+
+    if packet_registry is not None:
+        sync_from_registry(packet_registry)
+
     stack.add_named(overlay, "packets")
 
     return {
@@ -611,8 +660,10 @@ def build_gtk4_packets_page(
         "edition_badge": edition_badge,
         "cards": cards,
         "sync_prompt_pref": sync_prompt_pref,
+        "sync_from_registry": sync_from_registry,
         "set_packet_installed": set_packet_installed,
-        "set_edition_label": lambda txt: edition_badge.set_text(str(txt)),
+        "set_edition_badge": set_edition_badge,
+        "set_edition_label": lambda txt: set_edition_badge(str(txt)),
         "open_install_prompt": open_install_prompt,
         "get_state": lambda: {
             "edition_text": edition_badge.get_text(),
@@ -638,6 +689,8 @@ def build_tk_packets_page(
     bg_input: str = "#111114",
     fg_main: str = "#e4e4e7",
     fg_muted: str = "#9ca3af",
+    packet_registry: Optional[Any] = None,
+    on_rescan: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
     """Build the Tkinter fallback Installed Packets view with Information dropdowns."""
     import tkinter as tk
@@ -651,25 +704,41 @@ def build_tk_packets_page(
     top_row = ttk.Frame(parent_page, style="Card.TFrame")
     top_row.pack(fill="x", pady=(0, 6))
 
+    ed_text = packet_registry.edition_badge_text if packet_registry is not None else "Edition: Reely (All Packets Active)"
+    ed_lite = bool(packet_registry.is_lite) if packet_registry is not None else False
     ed_lbl = tk.Label(
         top_row,
-        text="Edition: Reely (All Packets Active)",
-        bg="#064e3b",
-        fg="#6ee7b7",
+        text=ed_text,
+        bg="#78350f" if ed_lite else "#064e3b",
+        fg="#fde68a" if ed_lite else "#6ee7b7",
         padx=8,
         pady=3,
         font=("Monospace", 8, "bold"),
     )
     ed_lbl.pack(side="left")
 
+    def _tk_rescan() -> None:
+        if on_rescan is not None:
+            on_rescan()
+            return
+        if packet_registry is not None:
+            packet_registry.rescan(create_dirs=True)
+            ed_lbl.configure(
+                text=packet_registry.edition_badge_text,
+                bg="#78350f" if packet_registry.is_lite else "#064e3b",
+                fg="#fde68a" if packet_registry.is_lite else "#6ee7b7",
+            )
+            append_log(f"\n[PACKETS] Rescanned packet keys -> {packet_registry.edition_badge_text}\n")
+            set_status(f"Packet keys rescanned: {packet_registry.edition_badge_text}")
+            return
+        append_log("\n[PACKETS] Rescan Keys requested (UI preview).\n")
+        set_status("Packet keys rescanned (UI preview: all 4 packets active).")
+
     ttk.Button(
         top_row,
         text="Rescan Keys",
         style="Secondary.TButton",
-        command=lambda: (
-            append_log("\n[PACKETS] Rescan Keys requested -- live packet key verification will be wired in the next step.\n"),
-            set_status("Packet keys rescanned (UI preview: all 4 packets active)."),
-        ),
+        command=_tk_rescan,
     ).pack(side="right")
 
     show_prompt_var = tk.BooleanVar(value=(not bool(getter())))

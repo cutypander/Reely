@@ -16,18 +16,42 @@ import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from Reely_Core.NBSC_Plus.nbsc_protocol import (
-    LIVE_BUFFER_PROFILES,
-    TAPE_SIM_PROFILES,
+try:
+    from Reely_Core.NBSC_Plus.nbsc_protocol import (
+        LIVE_BUFFER_PROFILES,
+        TAPE_SIM_PROFILES,
+    )
+except ImportError:
+    LIVE_BUFFER_PROFILES = (("balanced", "NBSC+ Packet Not Installed"),)  # type: ignore[assignment]
+    TAPE_SIM_PROFILES = ("clean",)  # type: ignore[assignment]
+
+from Reely_Core.core.file_io import (
+    find_latest_file_in_dirs,
+    is_nbsc_vault_filename as _core_is_nbsc_vault_filename,
+    strip_vault_suffix as _core_strip_vault_suffix,
 )
-from Reely_Core.Data_Archival.vault_tags import (
-    format_vault_display_label,
-    is_cassette_audio_file,
-    is_nbsc_vault_file,
-    resolve_decoder_hints_from_tags,
-    strip_vault_suffix,
-)
-from Reely_Core.core.file_io import find_latest_file_in_dirs
+
+try:
+    from Reely_Core.Data_Archival.vault_tags import (
+        format_vault_display_label,
+        is_cassette_audio_file,
+        is_nbsc_vault_file,
+        resolve_decoder_hints_from_tags,
+        strip_vault_suffix,
+    )
+except ImportError:
+    is_nbsc_vault_file = _core_is_nbsc_vault_filename  # type: ignore[assignment]
+    strip_vault_suffix = _core_strip_vault_suffix  # type: ignore[assignment]
+
+    def format_vault_display_label(path_or_name: str, *_args: Any, **_kwargs: Any) -> str:
+        return os.path.basename(str(path_or_name or ""))
+
+    def is_cassette_audio_file(path_or_name: str) -> bool:
+        bn = os.path.basename(str(path_or_name or "")).lower()
+        return bn.endswith(".wav") or bn.endswith(".wav.") or _core_is_nbsc_vault_filename(bn)
+
+    def resolve_decoder_hints_from_tags(_path_or_name: str) -> Dict[str, Any]:
+        return {}
 from Reely_Core.ui.gui_file_io import (
     open_gtk4_export_dialog,
     run_packet_import_flow,
