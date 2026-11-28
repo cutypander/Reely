@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "min_gui_ram_mb": 250,
+  "packets": {
+    "GUI": {
+      "enabled": true
+    },
+    "CLI": {
+      "enabled": true
+    },
+    "Data_Archival": {
+      "enabled": true
+    },
+    "Music": {
+      "enabled": true
+    },
+    "NBSC_Plus": {
+      "enabled": true
+    },
+    "Retro_Emu": {
+      "enabled": true
+    }
+  }
+}

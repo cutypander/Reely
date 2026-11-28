@@ -19,7 +19,11 @@ from Reely_Core.core.file_io import (
     is_nbsc_vault_filename as _core_is_nbsc_vault_filename,
 )
 
+from Reely_Core.core.packet_registry import is_packet_enabled_in_config
+
 try:
+    if not is_packet_enabled_in_config("Data_Archival"):
+        raise ImportError("Data_Archival disabled in packet_config.json")
     from Reely_Core.Data_Archival.vault_tags import (
         build_export_wav_filename,
         default_export_dir,

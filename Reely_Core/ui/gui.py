@@ -45,8 +45,14 @@ import shutil
 import threading
 import time
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from Reely_Core.core.packet_registry import (
+    PacketRegistry,
+    check_gui_ram_preflight,
+    is_packet_enabled_in_config,
+)
 from Reely_Core.audio.audio_hw import (
     AudioHardware,
     AudioHWError,
@@ -56,6 +62,8 @@ from Reely_Core.audio.audio_hw import (
     ReelyRouteMonitor,
 )
 try:
+    if not is_packet_enabled_in_config("Data_Archival"):
+        raise ImportError("Data_Archival disabled in packet_config.json")
     from Reely_Core.Data_Archival.modem import ArchiveError, BlockTextCodec, ModemError, PROFILES, TapeArchive, TapeModem
 except ImportError:
     ArchiveError = RuntimeError  # type: ignore[assignment,misc]
@@ -66,6 +74,8 @@ except ImportError:
     TapeModem = None  # type: ignore[assignment,misc]
 
 try:
+    if not is_packet_enabled_in_config("Retro_Emu"):
+        raise ImportError("Retro_Emu disabled in packet_config.json")
     from Reely_Core.Retro_Emu.sid_emulator import (
         MOS6510CPU,
         MOS6581SID,
@@ -96,6 +106,8 @@ from Reely_Core.core.file_io import (
     is_nbsc_vault_filename,
 )
 try:
+    if not is_packet_enabled_in_config("Data_Archival"):
+        raise ImportError("Data_Archival disabled in packet_config.json")
     from Reely_Core.Data_Archival.vault_tags import (
         build_nbsc_vault_filename,
         format_honest_nbsc_stem,
@@ -140,11 +152,10 @@ from Reely_Core.ui.gui_file_io import (
     open_gtk4_import_dialog,
     run_packet_import_flow,
 )
-from Reely_Core.ui.gui_nbsc_live import build_gtk4_nbsc_live_page, build_tk_nbsc_live_page
-from Reely_Core.ui.gui_video_encoding import build_gtk4_video_encoding_page, build_tk_video_encoding_page
 from Reely_Core.ui.gui_calibration import build_gtk4_calibration_page, build_tk_calibration_page
 from Reely_Core.ui.gui_dashboard import build_gtk4_dashboard_page, resolve_startup_view
 from Reely_Core.ui.gui_packets import (
+    PACKET_IDS as PACKET_CATALOG_IDS,
     build_gtk4_packets_page,
     build_tk_packets_page,
     set_widget_packet_locked,
@@ -166,10 +177,21 @@ _DSP_EXPORT_NAMES = (
     "SIDAudioPreprocessor",
 )
 
+_LAZY_NBSC_UI_EXPORTS: Dict[str, Tuple[str, str]] = {
+    "build_gtk4_nbsc_live_page": ("Reely_Core.ui.gui_nbsc_live", "build_gtk4_nbsc_live_page"),
+    "build_tk_nbsc_live_page": ("Reely_Core.ui.gui_nbsc_live", "build_tk_nbsc_live_page"),
+    "build_gtk4_video_encoding_page": ("Reely_Core.ui.gui_video_encoding", "build_gtk4_video_encoding_page"),
+    "build_tk_video_encoding_page": ("Reely_Core.ui.gui_video_encoding", "build_tk_video_encoding_page"),
+}
 
-def _ensure_dsp_loaded() -> None:
-    """Lazy-bind heavy DSP symbols from `Reely_Core.Music.sid_converter` after background boot completion."""
-    if all(name in globals() for name in _DSP_EXPORT_NAMES):
+
+def _ensure_dsp_loaded(root_dir: Optional[str] = None) -> None:
+    """Lazy-bind heavy DSP symbols from `Reely_Core.Music.sid_converter` only if `Music` is enabled."""
+    if not is_packet_enabled_in_config("Music", root_dir=root_dir):
+        for _name in _DSP_EXPORT_NAMES:
+            globals()[_name] = None
+        return
+    if all(globals().get(name) is not None for name in _DSP_EXPORT_NAMES):
         return
     try:
         import Reely_Core.Music.sid_converter as _sc
@@ -180,10 +202,50 @@ def _ensure_dsp_loaded() -> None:
             globals()[_name] = None
 
 
+class _FallbackHardwareStressMode:
+    """Lightweight stub used when the optional `Music` packet is disabled or absent."""
+
+    ALL_MODES = ("safe", "stressful", "damaging")
+    _PROFILES = {
+        "safe": {"label": "[Safe]", "description": "Standard C64 SID register rate (Music packet inactive)."},
+        "stressful": {"label": "[Stressful]", "description": "Elevated SID multiplexing (Music packet inactive)."},
+        "damaging": {"label": "[Damaging]", "description": "Maximum SID register churn (Music packet inactive)."},
+    }
+
+    @classmethod
+    def normalize(cls, mode_key: Optional[str]) -> str:
+        k = str(mode_key or "safe").strip().lower()
+        return k if k in cls._PROFILES else "safe"
+
+    @classmethod
+    def get_profile(cls, mode_key: Optional[str]) -> Dict[str, str]:
+        return dict(cls._PROFILES[cls.normalize(mode_key)])
+
+
+def _stress_api() -> Any:
+    """Return `HardwareStressMode` when Music is enabled, else a safe stub without importing Music."""
+    if not is_packet_enabled_in_config("Music"):
+        return _FallbackHardwareStressMode
+    try:
+        api = __getattr__("HardwareStressMode")
+        return api if api is not None else _FallbackHardwareStressMode
+    except Exception:
+        return _FallbackHardwareStressMode
+
+
 def __getattr__(name: str) -> Any:
     if name in _DSP_EXPORT_NAMES:
         _ensure_dsp_loaded()
         return globals()[name]
+    if name in _LAZY_NBSC_UI_EXPORTS:
+        if not is_packet_enabled_in_config("NBSC_Plus"):
+            return None
+        mod_name, attr_name = _LAZY_NBSC_UI_EXPORTS[name]
+        import importlib
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr_name)
+        globals()[name] = val
+        return val
     raise AttributeError(f"module 'gui' has no attribute {name!r}")
 
 from Reely_Core.core.paths import (
@@ -195,7 +257,6 @@ from Reely_Core.core.paths import (
     settings_dir_for,
     workspace_dirs_for,
 )
-from Reely_Core.core.packet_registry import PacketRegistry
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -944,7 +1005,7 @@ class CassetteGUIBridge:
         elif key == "min_blip_duration_ms":
             self.settings[key] = max(0, min(200, int(value)))
         elif key == "sid_stress_mode":
-            self.settings[key] = HardwareStressMode.normalize(str(value))
+            self.settings[key] = _stress_api().normalize(str(value))
         elif key == "omni_mode":
             self.settings[key] = bool(value)
         elif key == "live_nbsc_volume":
@@ -3269,7 +3330,7 @@ def _run_tkinter_gui(
     _init_cfg = SettingsManager.load()
     mtrans_conv_dur_var = tk.IntVar(value=int(_init_cfg.get("music_conversion_max_duration", 120)))
     mtrans_play_dur_var = tk.IntVar(value=int(_init_cfg.get("sid_playback_duration", 60)))
-    mtrans_stress_var = tk.StringVar(value=HardwareStressMode.normalize(_init_cfg.get("sid_stress_mode", "safe")))
+    mtrans_stress_var = tk.StringVar(value=_stress_api().normalize(_init_cfg.get("sid_stress_mode", "safe")))
     mtrans_keep_midi_var = tk.BooleanVar(value=bool(_init_cfg.get("keep_extracted_midi", True)))
     mtrans_omni_var = tk.BooleanVar(value=bool(_init_cfg.get("omni_mode", False)))
     mtrans_legato_gap_var = tk.IntVar(value=int(_init_cfg.get("legato_gap_ms", 80)))
@@ -3325,7 +3386,7 @@ def _run_tkinter_gui(
     stress_row = ttk.Frame(p_mtrans, style="Card.TFrame")
     stress_row.pack(fill="x", pady=3)
     ttk.Label(stress_row, text="Hardware Stress Mode:", style="Card.TLabel", font=("Sans", 9, "bold")).pack(side="left", padx=(0, 6))
-    stress_desc_var = tk.StringVar(value=HardwareStressMode.get_profile(mtrans_stress_var.get())["description"])
+    stress_desc_var = tk.StringVar(value=_stress_api().get_profile(mtrans_stress_var.get())["description"])
     tk_stress_btns: Dict[str, Any] = {}
     stress_colors = {
         "safe": ("#1f4e3d", "#27634d"),
@@ -3334,9 +3395,10 @@ def _run_tkinter_gui(
     }
 
     def set_tk_stress_mode(mode_key: str) -> None:
-        norm_k = HardwareStressMode.normalize(mode_key)
+        api = _stress_api()
+        norm_k = api.normalize(mode_key)
         mtrans_stress_var.set(norm_k)
-        prof_info = HardwareStressMode.get_profile(norm_k)
+        prof_info = api.get_profile(norm_k)
         stress_desc_var.set(f"{prof_info['label']}: {prof_info['description']}")
         for k, b_w in tk_stress_btns.items():
             if k == norm_k:
@@ -3344,8 +3406,8 @@ def _run_tkinter_gui(
             else:
                 b_w.configure(bg="#202226", fg=FG_MUTED)
 
-    for s_key in HardwareStressMode.ALL_MODES:
-        s_prof = HardwareStressMode.get_profile(s_key)
+    for s_key in _stress_api().ALL_MODES:
+        s_prof = _stress_api().get_profile(s_key)
         s_btn = tk.Button(
             stress_row,
             text=s_prof["label"],
@@ -4593,21 +4655,31 @@ def _run_tkinter_gui(
         _redraw_tk_vis([0.0] * 48, [0.0] * 24)
         _sync_tk_snackbar(False)
 
-    tk_video_enc_ui = build_tk_video_encoding_page(
-        app=app,
-        bridge=bridge,
-        parent_page=pages["video_encode"],
-        make_tk_section_header=make_tk_section_header,
-        make_tk_ribbon=_make_tk_ribbon,
-        get_profile_key=lambda: prof_var.get(),
-        set_status=set_status,
-        initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
-        bg_input=BG_INPUT,
-        fg_main=FG_MAIN,
-        fg_muted=FG_MUTED,
-        accent=ACCENT,
-    )
-    tk_video_enc_holder["ui"] = tk_video_enc_ui
+    tk_reg = getattr(app, "packet_registry", None)
+    if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
+        from Reely_Core.ui.gui_video_encoding import build_tk_video_encoding_page
+        tk_video_enc_ui = build_tk_video_encoding_page(
+            app=app,
+            bridge=bridge,
+            parent_page=pages["video_encode"],
+            make_tk_section_header=make_tk_section_header,
+            make_tk_ribbon=_make_tk_ribbon,
+            get_profile_key=lambda: prof_var.get(),
+            set_status=set_status,
+            initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
+            bg_input=BG_INPUT,
+            fg_main=FG_MAIN,
+            fg_muted=FG_MUTED,
+            accent=ACCENT,
+        )
+        tk_video_enc_holder["ui"] = tk_video_enc_ui
+    else:
+        tk_video_enc_holder["ui"] = None
+        ttk.Label(
+            pages["video_encode"],
+            text="NBSC_Plus packet is disabled in Packet Manager. Enable it and restart to load Video Encoding.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", padx=12, pady=12)
 
     tk_export_ui = build_tk_export_page(
         app=app,
@@ -4627,6 +4699,15 @@ def _run_tkinter_gui(
         make_tk_section_header=make_tk_section_header,
     )
 
+    def _tk_toggle_packet_enabled(packet_id: str, enabled: bool) -> Dict[str, Any]:
+        reg = getattr(app, "packet_registry", None)
+        if reg is None:
+            return {"ok": True, "packet_id": packet_id, "enabled": bool(enabled), "restart_required": not bool(enabled)}
+        res = reg.set_packet_enabled(packet_id, bool(enabled), raise_on_lockout=False)
+        append_log(f"\n[PACKETS] {res.get('message', '')}\n")
+        set_status(res.get("message", ""))
+        return res
+
     build_tk_packets_page(
         parent_page=pages["packets"],
         make_tk_section_header=make_tk_section_header,
@@ -4637,27 +4718,45 @@ def _run_tkinter_gui(
         bg_input=BG_INPUT,
         fg_main=FG_MAIN,
         fg_muted=FG_MUTED,
-        packet_registry=getattr(app, "packet_registry", None),
+        packet_registry=tk_reg,
+        on_toggle_enabled=_tk_toggle_packet_enabled,
     )
 
-    tk_live_ui = build_tk_nbsc_live_page(
-        app=app,
-        bridge=bridge,
-        parent_page=pages["nbsc_live"],
-        make_tk_section_header=make_tk_section_header,
-        make_tk_ribbon=_make_tk_ribbon,
-        show_page=show_page,
-        dispatch_tk=_dispatch_tk,
-        set_status=set_status,
-        append_log=append_log,
-        toggle_global_dcd_cb=_toggle_tk_dcd,
-        alive_flag=_tk_alive,
-        root=root,
-        bg_input=BG_INPUT,
-        fg_main=FG_MAIN,
-        fg_muted=FG_MUTED,
-        accent=ACCENT,
-    )
+    if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
+        from Reely_Core.ui.gui_nbsc_live import build_tk_nbsc_live_page
+        tk_live_ui = build_tk_nbsc_live_page(
+            app=app,
+            bridge=bridge,
+            parent_page=pages["nbsc_live"],
+            make_tk_section_header=make_tk_section_header,
+            make_tk_ribbon=_make_tk_ribbon,
+            show_page=show_page,
+            dispatch_tk=_dispatch_tk,
+            set_status=set_status,
+            append_log=append_log,
+            toggle_global_dcd_cb=_toggle_tk_dcd,
+            alive_flag=_tk_alive,
+            root=root,
+            bg_input=BG_INPUT,
+            fg_main=FG_MAIN,
+            fg_muted=FG_MUTED,
+            accent=ACCENT,
+        )
+    else:
+        ttk.Label(
+            pages["nbsc_live"],
+            text="NBSC_Plus packet is disabled in Packet Manager. Enable it and restart to load Live CRT.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", padx=12, pady=12)
+        tk_live_ui = {
+            "controller": SimpleNamespace(buffer_mode="auto"),
+            "on_dcd_live_event": None,
+            "set_dcd_button_armed": lambda *_a: None,
+            "set_volume_pct": lambda *_a: None,
+            "set_muted": lambda *_a: None,
+            "refresh_wavs": lambda *_a: None,
+            "shutdown": lambda *_a: None,
+        }
     tk_live_holder["ui"] = tk_live_ui
 
     def _update_tk_cal_badge(prof: CalibrationProfile) -> None:
@@ -6706,7 +6805,7 @@ def _run_gtk4_gui(
         mtrans_src_card.append(mtrans_exp)
 
         # Hardware Stress Mode Selector Row ([Safe], [Stressful], [Damaging])
-        gtk_stress_state = {"mode": HardwareStressMode.normalize(_gtk_init_cfg.get("sid_stress_mode", "safe"))}
+        gtk_stress_state = {"mode": _stress_api().normalize(_gtk_init_cfg.get("sid_stress_mode", "safe"))}
         stress_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         stress_hdr_lbl = Gtk.Label(label="Hardware Stress Mode:", xalign=0)
         stress_hdr_lbl.add_css_class("sidebar-title")
@@ -6729,9 +6828,10 @@ def _run_gtk4_gui(
         stress_desc_lbl.set_wrap(True)
 
         def set_gtk_stress_mode(mode_key: str) -> None:
-            norm_k = HardwareStressMode.normalize(mode_key)
+            api = _stress_api()
+            norm_k = api.normalize(mode_key)
             gtk_stress_state["mode"] = norm_k
-            prof_d = HardwareStressMode.get_profile(norm_k)
+            prof_d = api.get_profile(norm_k)
             stress_desc_lbl.set_text(f"{prof_d['label']} Mode: {prof_d['description']}")
             for k, btn_w in gtk_stress_btns.items():
                 for cls_name in stress_active_css.values():
@@ -6739,8 +6839,8 @@ def _run_gtk4_gui(
                 if k == norm_k:
                     btn_w.add_css_class(stress_active_css[k])
 
-        for s_key in HardwareStressMode.ALL_MODES:
-            s_prof = HardwareStressMode.get_profile(s_key)
+        for s_key in _stress_api().ALL_MODES:
+            s_prof = _stress_api().get_profile(s_key)
             s_btn = make_gtk_action_button(s_prof["label"], stress_icon_map[s_key], "stress-btn")
             s_btn.connect("clicked", lambda _b, mk=s_key: set_gtk_stress_mode(mk))
             stress_bar.append(s_btn)
@@ -7652,6 +7752,14 @@ def _run_gtk4_gui(
                 cat_pill_widgets.append(pb)
 
         def _handle_locked_packet_click(packet_id: str) -> None:
+            if packet_registry.is_installed(packet_id) and not packet_registry.is_enabled(packet_id):
+                append_log(
+                    f"\n[PACKETS] Packet '{packet_id}' is installed but disabled in packet_config.json. "
+                    f"Re-enable it in Installed Packets (requires restart if modules need fresh loading).\n"
+                )
+                set_status(f"Packet '{packet_id}' is disabled -- re-enable it in Installed Packets.")
+                switch_section("packets", persist_last=False)
+                return
             if bool(bridge.settings.get("suppress_packet_install_prompt", False)):
                 return
             pkt_ui = packet_ui_holders.get("packets")
@@ -8522,21 +8630,34 @@ def _run_gtk4_gui(
                 "signal_warning": "ABORTED / RESET -- Stream closed safely (no decode).",
             })
 
-        video_enc_ui = build_gtk4_video_encoding_page(
-            app=app,
-            bridge=bridge,
-            stack=stack,
-            make_gtk_section_header=make_gtk_section_header,
-            make_gtk_action_button=make_gtk_action_button,
-            append_gtk_ribbon=append_gtk_ribbon,
-            get_profile_key=lambda: prof_keys[crush_prof_dd.get_selected()],
-            set_status=set_status,
-            initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
-            parent_window=win,
-            refresh_global_cb=refresh_lists,
-            append_log=append_log,
-        )
-        video_enc_holder["ui"] = video_enc_ui
+        if packet_registry.is_active("NBSC_Plus"):
+            from Reely_Core.ui.gui_video_encoding import build_gtk4_video_encoding_page
+            video_enc_ui = build_gtk4_video_encoding_page(
+                app=app,
+                bridge=bridge,
+                stack=stack,
+                make_gtk_section_header=make_gtk_section_header,
+                make_gtk_action_button=make_gtk_action_button,
+                append_gtk_ribbon=append_gtk_ribbon,
+                get_profile_key=lambda: prof_keys[crush_prof_dd.get_selected()],
+                set_status=set_status,
+                initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
+                parent_window=win,
+                refresh_global_cb=refresh_lists,
+                append_log=append_log,
+            )
+            video_enc_holder["ui"] = video_enc_ui
+        else:
+            video_enc_holder["ui"] = None
+            dis_vid_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            dis_vid_box.add_css_class("card-panel")
+            dis_vid_lbl = Gtk.Label(
+                label="NBSC_Plus packet is disabled or not installed. Enable NBSC_Plus in Installed Packets and restart to load Video Encoding.",
+                xalign=0,
+            )
+            dis_vid_lbl.add_css_class("muted-text")
+            dis_vid_box.append(dis_vid_lbl)
+            stack.add_named(dis_vid_box, "video_encode")
 
         export_ui = build_gtk4_export_page(
             app=app,
@@ -8555,22 +8676,43 @@ def _run_gtk4_gui(
             make_gtk_section_header=make_gtk_section_header,
         )
 
-        nbsc_live_ui = build_gtk4_nbsc_live_page(
-            app=app,
-            bridge=bridge,
-            stack=stack,
-            make_gtk_section_header=make_gtk_section_header,
-            make_gtk_action_button=make_gtk_action_button,
-            append_gtk_ribbon=append_gtk_ribbon,
-            switch_section=switch_section,
-            dispatch_gtk=_dispatch_gtk,
-            set_status=set_status,
-            append_log=append_log,
-            toggle_global_dcd_cb=lambda: _toggle_gtk_dcd(),
-            alive_flag=_gtk_alive,
-            parent_window=win,
-            refresh_global_cb=refresh_lists,
-        )
+        if packet_registry.is_active("NBSC_Plus"):
+            from Reely_Core.ui.gui_nbsc_live import build_gtk4_nbsc_live_page
+            nbsc_live_ui = build_gtk4_nbsc_live_page(
+                app=app,
+                bridge=bridge,
+                stack=stack,
+                make_gtk_section_header=make_gtk_section_header,
+                make_gtk_action_button=make_gtk_action_button,
+                append_gtk_ribbon=append_gtk_ribbon,
+                switch_section=switch_section,
+                dispatch_gtk=_dispatch_gtk,
+                set_status=set_status,
+                append_log=append_log,
+                toggle_global_dcd_cb=lambda: _toggle_gtk_dcd(),
+                alive_flag=_gtk_alive,
+                parent_window=win,
+                refresh_global_cb=refresh_lists,
+            )
+        else:
+            dis_live_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            dis_live_box.add_css_class("card-panel")
+            dis_live_lbl = Gtk.Label(
+                label="NBSC_Plus packet is disabled or not installed. Enable NBSC_Plus in Installed Packets and restart to load Live CRT.",
+                xalign=0,
+            )
+            dis_live_lbl.add_css_class("muted-text")
+            dis_live_box.append(dis_live_lbl)
+            stack.add_named(dis_live_box, "nbsc_live")
+            nbsc_live_ui = {
+                "controller": SimpleNamespace(buffer_mode="auto"),
+                "on_dcd_live_event": None,
+                "set_dcd_button_armed": lambda *_a: None,
+                "set_volume_pct": lambda *_a: None,
+                "set_muted": lambda *_a: None,
+                "refresh_wavs": lambda *_a: None,
+                "shutdown": lambda *_a: None,
+            }
         nbsc_live_holder["ui"] = nbsc_live_ui
 
         def _update_gtk_cal_badge(prof: CalibrationProfile) -> None:
@@ -8659,6 +8801,16 @@ def _run_gtk4_gui(
             set_status(res.get("message", f"Processed install request for {packet_id}."))
             return res
 
+        def _toggle_packet_enabled(packet_id: str, enabled: bool) -> Dict[str, Any]:
+            res = packet_registry.set_packet_enabled(packet_id, bool(enabled), raise_on_lockout=False)
+            apply_packet_actuation()
+            if res.get("ok"):
+                _sync_gio_folder_monitors()
+                refresh_lists()
+            append_log(f"\n[PACKETS] {res.get('message', '')}\n")
+            set_status(res.get("message", ""))
+            return res
+
         packet_ui_holders["rescan"] = _rescan_packet_keys
         packet_ui_holders["confirm"] = _confirm_packet_install
 
@@ -8675,6 +8827,7 @@ def _run_gtk4_gui(
             packet_registry=packet_registry,
             on_rescan=_rescan_packet_keys,
             on_install_confirmed=_confirm_packet_install,
+            on_toggle_enabled=_toggle_packet_enabled,
         )
         packet_ui_holders["packets"] = packets_ui
 
@@ -8972,7 +9125,7 @@ def _run_gtk4_gui(
                         if not packet_registry.is_view_locked(sec_k):
                             switch_section(sec_k, persist_last=False)
                     pkt_state = packets_ui["get_state"]()
-                    assert pkt_state["packet_ids"] == ["Data_Archival", "Music", "NBSC_Plus", "Retro_Emu"], pkt_state
+                    assert pkt_state["packet_ids"] == list(PACKET_CATALOG_IDS), pkt_state
                     assert pkt_state["edition_text"] == packet_registry.edition_badge_text, pkt_state
                     assert pkt_state["honeycomb_ready"] is True
                     assert export_holder["ui"] is not None
@@ -9054,19 +9207,39 @@ def launch_gui(
     app: Optional[Any] = None,
     dry_run: bool = False,
     preflight_issue: Optional[str] = None,
+    available_ram_mb: Optional[float] = None,
+    min_gui_ram_mb: Optional[float] = None,
 ) -> None:
     """
     Main GUI launcher entry point.
 
-    Instantiates `CassetteApp` if not provided, ensures heavy DSP modules are
-    loaded, prefers standard library `tkinter` when available, and automatically
-    falls back to native GNOME `GTK 4.0` (`gi.repository.Gtk`) on systems where
-    `tkinter` is omitted.
+    Enforces GUI packet enable state and pure-stdlib low-RAM pre-flight BEFORE
+    loading heavy DSP/toolkit modules, falling back to interactive CLI when
+    disabled, below RAM threshold, or unable to initialize tkinter / GTK 4.0.
     """
-    _ensure_dsp_loaded()
     if app is None:
         from Reely_Core.core.app import CassetteApp
         app = CassetteApp(BASE_DIR)
+
+    reg = getattr(app, "packet_registry", None)
+    if reg is not None and not reg.is_active("GUI"):
+        print("GUI packet is disabled in packet_config.json. Falling back to CLI...")
+        if not dry_run:
+            app.run_menu()
+        return
+
+    ram_ok, _avail_mb, _thr_mb, ram_msg = check_gui_ram_preflight(
+        root_dir=getattr(app, "root_dir", BASE_DIR),
+        min_ram_mb=min_gui_ram_mb,
+        available_ram_mb=available_ram_mb,
+    )
+    if not ram_ok:
+        print(f"Low-RAM pre-flight fallback: {ram_msg} Launching CLI...")
+        if not dry_run:
+            app.run_menu()
+        return
+
+    _ensure_dsp_loaded(root_dir=getattr(app, "root_dir", BASE_DIR))
 
     try:
         import tkinter  # noqa: F401

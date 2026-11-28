@@ -10,6 +10,7 @@ import threading
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from Reely_Core.core.packet_registry import is_packet_enabled_in_config
 from Reely_Core.audio.deck_calibration import (
     ENCODING_MODE_KEYS,
     ENCODING_TARGET_MODES,
@@ -17,6 +18,8 @@ from Reely_Core.audio.deck_calibration import (
     CalibrationProfile,
 )
 try:
+    if not is_packet_enabled_in_config("NBSC_Plus"):
+        raise ImportError("NBSC_Plus disabled in packet_config.json")
     from Reely_Core.NBSC_Plus.nbsc_protocol import (
         MOVIE_AUDIO_DEFAULT,
         MOVIE_AUDIO_LABELS,
@@ -92,6 +95,8 @@ except ImportError:
         return getattr(preset, "short_label", str(preset))
 
 try:
+    if not is_packet_enabled_in_config("NBSC_Plus"):
+        raise ImportError("NBSC_Plus disabled in packet_config.json")
     from Reely_Core.NBSC_Plus.nbsc_movie import (
         MOVIE_RES_LABELS,
         MOVIE_RES_ORDER,
@@ -149,6 +154,8 @@ from Reely_Core.ui.gui_file_io import (
     run_packet_import_flow,
 )
 try:
+    if not is_packet_enabled_in_config("Data_Archival"):
+        raise ImportError("Data_Archival disabled in packet_config.json")
     from Reely_Core.Data_Archival.vault_tags import (
         format_vault_display_label,
         resolve_decoder_hints_from_tags,

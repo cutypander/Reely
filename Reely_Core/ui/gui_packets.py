@@ -5,8 +5,42 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
     {
+        "id": "GUI",
+        "title": "GUI",
+        "role": "interface",
+        "builtin_core": True,
+        "icon": "system",
+        "short_desc": "GTK 4 / Tkinter desktop studio interface",
+        "overview_text": (
+            "Provides the Reely graphical desktop workspace (GTK 4.0 and Tkinter fallback). "
+            "Disabled automatically if free RAM drops below 250 MB during boot."
+        ),
+        "workspaces": ("Desktop Studio UI",),
+        "section_keys": (),
+        "category_keys": (),
+        "dashboard_keys": (),
+    },
+    {
+        "id": "CLI",
+        "title": "CLI",
+        "role": "interface",
+        "builtin_core": True,
+        "icon": "code_block",
+        "short_desc": "Interactive terminal menu & headless subcommands",
+        "overview_text": (
+            "Provides the lightweight interactive terminal menu and headless subcommands "
+            "(encode, decode, nbsc, music, text, sandbox). Always reachable via emergency '--cli'."
+        ),
+        "workspaces": ("Interactive CLI", "Headless Subcommands"),
+        "section_keys": (),
+        "category_keys": (),
+        "dashboard_keys": (),
+    },
+    {
         "id": "Data_Archival",
         "title": "Data_Archival",
+        "role": "feature",
+        "builtin_core": False,
         "icon": "file",
         "short_desc": "UTF-8 FSK data blocks & tape archives",
         "overview_text": (
@@ -21,6 +55,8 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
     {
         "id": "Music",
         "title": "Music",
+        "role": "feature",
+        "builtin_core": False,
         "icon": "music",
         "short_desc": "Audio -> MIDI -> 3-voice SID translator",
         "overview_text": (
@@ -35,6 +71,8 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
     {
         "id": "NBSC_Plus",
         "title": "NBSC_Plus",
+        "role": "feature",
+        "builtin_core": False,
         "icon": "video",
         "short_desc": "NBSC+ analog video encode, decode & live CRT receiver",
         "overview_text": (
@@ -49,6 +87,8 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
     {
         "id": "Retro_Emu",
         "title": "Retro_Emu",
+        "role": "feature",
+        "builtin_core": False,
         "icon": "play_icon",
         "short_desc": "Safe WAV header parser, SID emulator & retro games",
         "overview_text": (
@@ -60,6 +100,13 @@ PACKET_CATALOG: Tuple[Dict[str, Any], ...] = (
         "category_keys": ("cat_retro",),
         "dashboard_keys": ("sandbox",),
     },
+)
+
+PACKET_IDS: Tuple[str, ...] = tuple(str(spec["id"]) for spec in PACKET_CATALOG)
+
+_LOCKOUT_TOOLTIP = (
+    "Cannot disable the last remaining interface packet (GUI or CLI must stay enabled). "
+    "Re-enable the other interface first, or use '--cli' for emergency CLI access."
 )
 
 
@@ -316,6 +363,7 @@ def build_gtk4_packets_page(
     packet_registry: Optional[Any] = None,
     on_rescan: Optional[Callable[[], Any]] = None,
     on_install_confirmed: Optional[Callable[[str], Any]] = None,
+    on_toggle_enabled: Optional[Callable[[str, bool], Any]] = None,
 ) -> Dict[str, Any]:
     """Build the clean GTK 4 Installed Packets view with left-to-center honeycomb backdrop."""
     import cairo
@@ -470,33 +518,124 @@ def build_gtk4_packets_page(
     pref_bar.append(pref_hint)
     content_col.append(pref_bar)
 
-    # 4 Packet Cards
+    lazy_info_lbl = Gtk.Label(
+        label=(
+            "Disabled packets are skipped completely on startup (0 bytes RAM). "
+            "Disabling an already-loaded packet takes full effect cleanly after restarting Reely."
+        ),
+        xalign=0.0,
+    )
+    lazy_info_lbl.add_css_class("muted-text")
+    lazy_info_lbl.set_wrap(True)
+    content_col.append(lazy_info_lbl)
+
+    restart_banner_lbl = Gtk.Label(label="", xalign=0.0)
+    restart_banner_lbl.add_css_class("dcd-warning-banner")
+    restart_banner_lbl.set_wrap(True)
+    restart_banner_lbl.set_visible(False)
+    content_col.append(restart_banner_lbl)
+
+    # Packet Cards (Interface + Feature packets)
     installed_state: Dict[str, bool] = {spec["id"]: True for spec in PACKET_CATALOG}
+    enabled_state: Dict[str, bool] = {spec["id"]: True for spec in PACKET_CATALOG}
+    loaded_ram_state: Dict[str, bool] = {spec["id"]: False for spec in PACKET_CATALOG}
+    restart_required_packets: set = set()
+    toggle_sync_guard = {"active": False}
     cards: Dict[str, Dict[str, Any]] = {}
     cards_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     content_col.append(cards_box)
 
-    def set_packet_installed(packet_id: str, installed: bool) -> None:
-        installed_state[packet_id] = bool(installed)
-        entry = cards.get(packet_id)
+    def _can_disable_local(pid: str, reg: Optional[Any] = None) -> Tuple[bool, str]:
+        spec = _get_packet_spec(pid)
+        if spec is None or spec.get("role") != "interface":
+            return True, ""
+        if reg is not None and hasattr(reg, "can_disable_packet"):
+            return reg.can_disable_packet(pid)
+        if not enabled_state.get(pid, True):
+            return True, ""
+        others = [
+            s["id"]
+            for s in PACKET_CATALOG
+            if s.get("role") == "interface" and s["id"] != pid and enabled_state.get(s["id"], True)
+        ]
+        if not others:
+            return False, _LOCKOUT_TOOLTIP
+        return True, ""
+
+    def _refresh_card_visuals(pid: str, reg: Optional[Any] = None) -> None:
+        entry = cards.get(pid)
         if not entry:
             return
+        spec = _get_packet_spec(pid) or {}
+        installed = bool(installed_state.get(pid, True))
+        enabled = bool(enabled_state.get(pid, True))
         badge_w = entry["badge"]
         btn_w = entry["action_btn"]
-        if installed:
-            badge_w.set_text("Installed")
-            badge_w.remove_css_class("packet-badge-locked")
-            badge_w.add_css_class("packet-badge-installed")
-            btn_w._lbl.set_text("Remove")
-            btn_w.remove_css_class("action-btn")
-            btn_w.add_css_class("secondary-btn")
-        else:
+        sw_w = entry["enable_switch"]
+        sw_lbl = entry["enable_lbl"]
+
+        badge_w.remove_css_class("packet-badge-locked")
+        badge_w.remove_css_class("packet-badge-installed")
+        if not installed:
             badge_w.set_text("Not Installed")
-            badge_w.remove_css_class("packet-badge-installed")
             badge_w.add_css_class("packet-badge-locked")
-            btn_w._lbl.set_text("Install")
-            btn_w.remove_css_class("secondary-btn")
-            btn_w.add_css_class("action-btn")
+            if btn_w is not None:
+                btn_w._lbl.set_text("Install")
+                btn_w.remove_css_class("secondary-btn")
+                btn_w.add_css_class("action-btn")
+        elif enabled:
+            badge_w.set_text("Installed")
+            badge_w.add_css_class("packet-badge-installed")
+            if btn_w is not None:
+                btn_w._lbl.set_text("Remove")
+                btn_w.remove_css_class("action-btn")
+                btn_w.add_css_class("secondary-btn")
+        else:
+            badge_w.set_text("Disabled")
+            badge_w.add_css_class("packet-badge-locked")
+            if btn_w is not None:
+                btn_w._lbl.set_text("Remove")
+                btn_w.remove_css_class("action-btn")
+                btn_w.add_css_class("secondary-btn")
+
+        toggle_sync_guard["active"] = True
+        try:
+            if bool(sw_w.get_active()) != enabled:
+                sw_w.set_active(enabled)
+        finally:
+            toggle_sync_guard["active"] = False
+        sw_lbl.set_text("Enabled" if enabled else "Disabled")
+
+        if spec.get("role") == "interface":
+            can_dis, reason = _can_disable_local(pid, reg=reg)
+            locked_last = enabled and (not can_dis)
+            sw_w.set_sensitive(not locked_last)
+            sw_w.set_tooltip_text(_LOCKOUT_TOOLTIP if locked_last else (reason or f"Toggle {pid} interface at boot"))
+        else:
+            sw_w.set_sensitive(installed)
+            if not installed:
+                sw_w.set_tooltip_text(f"Install '{pid}' before enabling.")
+            elif pid in restart_required_packets or (not enabled and loaded_ram_state.get(pid, False)):
+                sw_w.set_tooltip_text("Disabled for future boots; restart Reely to unload already-imported modules from RAM.")
+            else:
+                sw_w.set_tooltip_text(f"Enable or disable '{pid}' lazy loading on startup.")
+
+    def _refresh_all_lockout_and_banner(reg: Optional[Any] = None) -> None:
+        for s in PACKET_CATALOG:
+            _refresh_card_visuals(s["id"], reg=reg)
+        if restart_required_packets:
+            names = ", ".join(sorted(restart_required_packets))
+            restart_banner_lbl.set_text(
+                f"Restart required to unload already-imported module(s) from RAM: {names}. "
+                f"(They will not load on next launch.)"
+            )
+            restart_banner_lbl.set_visible(True)
+        else:
+            restart_banner_lbl.set_visible(False)
+
+    def set_packet_installed(packet_id: str, installed: bool) -> None:
+        installed_state[packet_id] = bool(installed)
+        _refresh_all_lockout_and_banner(reg=packet_registry)
 
     def open_install_prompt(
         packet_id: str,
@@ -529,6 +668,7 @@ def build_gtk4_packets_page(
 
     for spec in PACKET_CATALOG:
         pid = spec["id"]
+        is_iface = spec.get("role") == "interface"
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.add_css_class("packet-card")
 
@@ -554,6 +694,10 @@ def build_gtk4_packets_page(
         title_lbl.add_css_class("packet-card-title")
         title_row.append(title_lbl)
 
+        role_chip = Gtk.Label(label="Interface" if is_iface else "Feature")
+        role_chip.add_css_class("packet-ws-chip")
+        title_row.append(role_chip)
+
         status_badge = Gtk.Label(label="Installed")
         status_badge.add_css_class("packet-badge-installed")
         status_badge.add_css_class("telemetry-mono")
@@ -566,31 +710,103 @@ def build_gtk4_packets_page(
         meta_col.append(desc_lbl)
         top_row.append(meta_col)
 
-        action_btn = make_gtk_action_button("Remove", "delete", "secondary-btn")
-        action_btn.set_valign(Gtk.Align.CENTER)
+        ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ctrl_row.set_valign(Gtk.Align.CENTER)
 
-        def _on_action_clicked(_btn: Any, p_id: str = pid, p_title: str = spec["title"]) -> None:
-            if installed_state.get(p_id, True):
-                append_log(
-                    f"\n[PACKETS] Remove requested for '{p_title}' -- remove or move Reely_Core/{p_id}/packet.json "
-                    f"and click Rescan Keys to switch to Reely-Lite manually.\n"
-                )
-                set_status(f"Packet '{p_title}' is currently active (verified via packet.json key).")
+        enable_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        enable_box.set_valign(Gtk.Align.CENTER)
+        enable_lbl = Gtk.Label(label="Enabled", xalign=1.0)
+        enable_lbl.add_css_class("muted-text")
+        enable_lbl.add_css_class("telemetry-mono")
+        enable_sw = Gtk.Switch()
+        enable_sw.set_active(True)
+        enable_sw.set_valign(Gtk.Align.CENTER)
+        enable_box.append(enable_lbl)
+        enable_box.append(enable_sw)
+        ctrl_row.append(enable_box)
+
+        if not is_iface:
+            action_btn = make_gtk_action_button("Remove", "delete", "secondary-btn")
+            action_btn.set_valign(Gtk.Align.CENTER)
+
+            def _on_action_clicked(_btn: Any, p_id: str = pid, p_title: str = spec["title"]) -> None:
+                if installed_state.get(p_id, True):
+                    append_log(
+                        f"\n[PACKETS] Remove requested for '{p_title}' -- remove or move Reely_Core/{p_id}/packet.json "
+                        f"and click Rescan Keys to switch to Reely-Lite manually.\n"
+                    )
+                    set_status(f"Packet '{p_title}' is currently active (verified via packet.json key).")
+                else:
+                    confirm_cb = (
+                        (lambda pid_c=p_id: on_install_confirmed(pid_c))
+                        if on_install_confirmed is not None
+                        else None
+                    )
+                    open_install_prompt(
+                        p_id,
+                        on_confirm=confirm_cb,
+                        respect_suppress=False,
+                        present=True,
+                    )
+
+            action_btn.connect("clicked", _on_action_clicked)
+            ctrl_row.append(action_btn)
+        else:
+            action_btn = None
+
+        def _on_enable_toggled(sw: Any, _pspec: Any, p_id: str = pid) -> None:
+            if toggle_sync_guard["active"]:
+                return
+            want_en = bool(sw.get_active())
+            active_reg = packet_registry
+            if not want_en:
+                can_dis, reason = _can_disable_local(p_id, reg=active_reg)
+                if not can_dis:
+                    toggle_sync_guard["active"] = True
+                    try:
+                        sw.set_active(True)
+                    finally:
+                        toggle_sync_guard["active"] = False
+                    set_status(reason)
+                    append_log(f"\n[PACKETS] {reason}\n")
+                    _refresh_all_lockout_and_banner(reg=active_reg)
+                    return
+
+            if on_toggle_enabled is not None:
+                res = on_toggle_enabled(p_id, want_en) or {}
+                if res.get("locked_out"):
+                    enabled_state[p_id] = True
+                    _refresh_all_lockout_and_banner(reg=active_reg)
+                    return
+                enabled_state[p_id] = bool(res.get("enabled", want_en))
+                loaded_ram = bool(res.get("loaded_in_ram", loaded_ram_state.get(p_id, False)))
+                restart_req = bool(res.get("restart_required", (not enabled_state[p_id]) and loaded_ram))
+            elif active_reg is not None and hasattr(active_reg, "set_packet_enabled"):
+                res = active_reg.set_packet_enabled(p_id, want_en, raise_on_lockout=False)
+                if res.get("locked_out"):
+                    enabled_state[p_id] = True
+                    _refresh_all_lockout_and_banner(reg=active_reg)
+                    set_status(res.get("message", _LOCKOUT_TOOLTIP))
+                    return
+                enabled_state[p_id] = bool(res.get("enabled", want_en))
+                loaded_ram = bool(res.get("loaded_in_ram", False))
+                restart_req = bool(res.get("restart_required", False))
+                if res.get("message"):
+                    append_log(f"\n[PACKETS] {res['message']}\n")
+                    set_status(res["message"])
             else:
-                confirm_cb = (
-                    (lambda pid_c=p_id: on_install_confirmed(pid_c))
-                    if on_install_confirmed is not None
-                    else None
-                )
-                open_install_prompt(
-                    p_id,
-                    on_confirm=confirm_cb,
-                    respect_suppress=False,
-                    present=True,
-                )
+                enabled_state[p_id] = want_en
+                restart_req = (not want_en) and bool(loaded_ram_state.get(p_id, False))
 
-        action_btn.connect("clicked", _on_action_clicked)
-        top_row.append(action_btn)
+            if enabled_state[p_id]:
+                restart_required_packets.discard(p_id)
+            elif restart_req:
+                restart_required_packets.add(p_id)
+
+            _refresh_all_lockout_and_banner(reg=active_reg)
+
+        enable_sw.connect("notify::active", _on_enable_toggled)
+        top_row.append(ctrl_row)
         card.append(top_row)
 
         # Collapsible "Information" dropdown showing packet overview & included workspaces
@@ -629,6 +845,8 @@ def build_gtk4_packets_page(
             "card": card,
             "badge": status_badge,
             "action_btn": action_btn,
+            "enable_switch": enable_sw,
+            "enable_lbl": enable_lbl,
             "expander": info_exp,
             "overview_lbl": overview_lbl,
         }
@@ -636,19 +854,25 @@ def build_gtk4_packets_page(
     def sync_from_registry(reg: Optional[Any] = None) -> None:
         active_reg = reg if reg is not None else packet_registry
         if active_reg is None:
+            _refresh_all_lockout_and_banner(reg=None)
             return
         set_edition_badge(active_reg.edition_badge_text, is_lite=active_reg.is_lite)
         for spec in PACKET_CATALOG:
             pid = spec["id"]
             st = active_reg.get_status(pid) if hasattr(active_reg, "get_status") else None
-            inst = bool(active_reg.is_installed(pid))
-            set_packet_installed(pid, inst)
+            installed_state[pid] = bool(active_reg.is_installed(pid))
+            enabled_state[pid] = bool(active_reg.is_enabled(pid)) if hasattr(active_reg, "is_enabled") else True
+            loaded_ram_state[pid] = bool(st.loaded_in_ram) if st is not None else False
+            if enabled_state[pid]:
+                restart_required_packets.discard(pid)
+            elif loaded_ram_state[pid]:
+                restart_required_packets.add(pid)
             entry = cards.get(pid)
-            if entry is not None and st is not None:
+            if entry is not None and st is not None and entry["action_btn"] is not None:
                 entry["action_btn"].set_tooltip_text(st.reason)
+        _refresh_all_lockout_and_banner(reg=active_reg)
 
-    if packet_registry is not None:
-        sync_from_registry(packet_registry)
+    sync_from_registry(packet_registry)
 
     stack.add_named(overlay, "packets")
 
@@ -658,6 +882,7 @@ def build_gtk4_packets_page(
         "rescan_btn": rescan_btn,
         "prompt_chk": prompt_chk,
         "edition_badge": edition_badge,
+        "restart_banner_lbl": restart_banner_lbl,
         "cards": cards,
         "sync_prompt_pref": sync_prompt_pref,
         "sync_from_registry": sync_from_registry,
@@ -670,8 +895,16 @@ def build_gtk4_packets_page(
             "suppress_prompt": not bool(prompt_chk.get_active()),
             "packet_ids": [spec["id"] for spec in PACKET_CATALOG],
             "installed_map": dict(installed_state),
+            "enabled_map": dict(enabled_state),
             "badge_texts": {k: v["badge"].get_text() for k, v in cards.items()},
-            "action_labels": {k: v["action_btn"]._lbl.get_text() for k, v in cards.items()},
+            "action_labels": {
+                k: (v["action_btn"]._lbl.get_text() if v["action_btn"] is not None else "Core")
+                for k, v in cards.items()
+            },
+            "toggle_sensitive_map": {k: bool(v["enable_switch"].get_sensitive()) for k, v in cards.items()},
+            "toggle_tooltips": {k: (v["enable_switch"].get_tooltip_text() or "") for k, v in cards.items()},
+            "restart_required_packets": sorted(restart_required_packets),
+            "restart_banner_visible": bool(restart_banner_lbl.get_visible()),
             "expanded_map": {k: bool(v["expander"].get_expanded()) for k, v in cards.items()},
             "honeycomb_ready": bool(hc_cache["surf"] is not None),
         },
@@ -691,6 +924,7 @@ def build_tk_packets_page(
     fg_muted: str = "#9ca3af",
     packet_registry: Optional[Any] = None,
     on_rescan: Optional[Callable[[], Any]] = None,
+    on_toggle_enabled: Optional[Callable[[str, bool], Any]] = None,
 ) -> Dict[str, Any]:
     """Build the Tkinter fallback Installed Packets view with Information dropdowns."""
     import tkinter as tk
@@ -756,7 +990,62 @@ def build_tk_packets_page(
         command=_on_tk_prompt_toggle,
     ).pack(anchor="w", pady=(0, 8))
 
+    ttk.Label(
+        parent_page,
+        text="Disabled packets skip loading at boot (0 bytes RAM). Disabling an already-loaded packet requires a restart to unload.",
+        style="Muted.TLabel",
+        wraplength=680,
+    ).pack(anchor="w", pady=(0, 4))
+
+    restart_var_tk = tk.StringVar(value="")
+    ttk.Label(parent_page, textvariable=restart_var_tk, style="Muted.TLabel", wraplength=680).pack(anchor="w", pady=(0, 4))
+
+    tk_enabled: Dict[str, bool] = {
+        spec["id"]: (
+            bool(packet_registry.is_enabled(spec["id"]))
+            if packet_registry is not None and hasattr(packet_registry, "is_enabled")
+            else True
+        )
+        for spec in PACKET_CATALOG
+    }
+    tk_restart_pkts: set = set()
+    tk_cards: Dict[str, Dict[str, Any]] = {}
+    tk_sync = {"active": False}
+
+    def _tk_sync_lockout_and_banner() -> None:
+        for s in PACKET_CATALOG:
+            pid = s["id"]
+            c = tk_cards.get(pid)
+            if not c:
+                continue
+            en = bool(tk_enabled.get(pid, True))
+            tk_sync["active"] = True
+            try:
+                c["var"].set(en)
+            finally:
+                tk_sync["active"] = False
+            if s.get("role") == "interface":
+                others = [
+                    x["id"] for x in PACKET_CATALOG
+                    if x.get("role") == "interface" and x["id"] != pid and tk_enabled.get(x["id"], True)
+                ]
+                locked = en and (not others)
+                c["chk"].configure(state="disabled" if locked else "normal")
+                c["hint"].configure(text="(Required: last interface)" if locked else "")
+            else:
+                inst = packet_registry.is_installed(pid) if packet_registry is not None else True
+                c["chk"].configure(state="normal" if inst else "disabled")
+                c["hint"].configure(text="")
+        if tk_restart_pkts:
+            restart_var_tk.set(
+                f"Restart required to unload already-imported modules from RAM: {', '.join(sorted(tk_restart_pkts))}."
+            )
+        else:
+            restart_var_tk.set("")
+
     for spec in PACKET_CATALOG:
+        pid = spec["id"]
+        is_iface = spec.get("role") == "interface"
         card = tk.Frame(
             parent_page,
             bg=bg_input,
@@ -772,19 +1061,85 @@ def build_tk_packets_page(
 
         tk.Label(row, text=spec["title"], bg=bg_input, fg="#f4f4f6", font=("Sans", 10, "bold")).pack(side="left")
         tk.Label(
-            row, text="Installed", bg="#064e3b", fg="#6ee7b7", padx=6, pady=1, font=("Monospace", 8, "bold")
-        ).pack(side="left", padx=8)
+            row,
+            text="Interface" if is_iface else "Feature",
+            bg="#1f2937",
+            fg="#d1d5db",
+            padx=5,
+            pady=1,
+            font=("Monospace", 8),
+        ).pack(side="left", padx=(6, 2))
+        badge_lbl_tk = tk.Label(
+            row, text="Installed" if tk_enabled[pid] else "Disabled",
+            bg="#064e3b" if tk_enabled[pid] else "#78350f",
+            fg="#6ee7b7" if tk_enabled[pid] else "#fde68a",
+            padx=6, pady=1, font=("Monospace", 8, "bold"),
+        )
+        badge_lbl_tk.pack(side="left", padx=6)
         tk.Label(row, text=spec["short_desc"], bg=bg_input, fg=fg_muted, font=("Sans", 9)).pack(side="left", padx=4)
 
-        ttk.Button(
+        if not is_iface:
+            ttk.Button(
+                row,
+                text="Remove",
+                style="Secondary.TButton",
+                command=lambda p=spec["title"]: (
+                    append_log(f"\n[PACKETS] Remove requested for '{p}' -- live packet key management will be wired next.\n"),
+                    set_status(f"Remove placeholder triggered for {p}."),
+                ),
+            ).pack(side="right")
+
+        en_var = tk.BooleanVar(value=tk_enabled[pid])
+        hint_lbl = tk.Label(row, text="", bg=bg_input, fg="#fbbf24", font=("Sans", 8))
+        hint_lbl.pack(side="right", padx=(0, 6))
+
+        def _on_tk_en_toggle(p_id: str = pid, var: Any = en_var, b_lbl: Any = badge_lbl_tk) -> None:
+            if tk_sync["active"]:
+                return
+            want = bool(var.get())
+            if on_toggle_enabled is not None:
+                res = on_toggle_enabled(p_id, want) or {}
+                if res.get("locked_out"):
+                    tk_enabled[p_id] = True
+                    _tk_sync_lockout_and_banner()
+                    return
+                tk_enabled[p_id] = bool(res.get("enabled", want))
+                if res.get("restart_required"):
+                    tk_restart_pkts.add(p_id)
+                elif tk_enabled[p_id]:
+                    tk_restart_pkts.discard(p_id)
+            elif packet_registry is not None and hasattr(packet_registry, "set_packet_enabled"):
+                res = packet_registry.set_packet_enabled(p_id, want, raise_on_lockout=False)
+                if res.get("locked_out"):
+                    tk_enabled[p_id] = True
+                    _tk_sync_lockout_and_banner()
+                    set_status(res.get("message", _LOCKOUT_TOOLTIP))
+                    return
+                tk_enabled[p_id] = bool(res.get("enabled", want))
+                if res.get("restart_required"):
+                    tk_restart_pkts.add(p_id)
+                elif tk_enabled[p_id]:
+                    tk_restart_pkts.discard(p_id)
+                if res.get("message"):
+                    set_status(res["message"])
+            else:
+                tk_enabled[p_id] = want
+            b_lbl.configure(
+                text="Installed" if tk_enabled[p_id] else "Disabled",
+                bg="#064e3b" if tk_enabled[p_id] else "#78350f",
+                fg="#6ee7b7" if tk_enabled[p_id] else "#fde68a",
+            )
+            _tk_sync_lockout_and_banner()
+
+        en_chk = ttk.Checkbutton(
             row,
-            text="Remove",
-            style="Secondary.TButton",
-            command=lambda p=spec["title"]: (
-                append_log(f"\n[PACKETS] Remove requested for '{p}' -- live packet key management will be wired next.\n"),
-                set_status(f"Remove placeholder triggered for {p}."),
-            ),
-        ).pack(side="right")
+            text="Enabled",
+            style="Sub.TCheckbutton",
+            variable=en_var,
+            command=_on_tk_en_toggle,
+        )
+        en_chk.pack(side="right", padx=(0, 8))
+        tk_cards[pid] = {"var": en_var, "chk": en_chk, "badge": badge_lbl_tk, "hint": hint_lbl}
 
         info_holder = tk.Frame(card, bg="#141418", padx=8, pady=6)
         tk.Label(
@@ -809,6 +1164,15 @@ def build_tk_packets_page(
 
         ttk.Button(card, text="> Information", style="Secondary.TButton", command=_toggle_info).pack(anchor="w", pady=(4, 0))
 
+    _tk_sync_lockout_and_banner()
+
     return {
+        "cards": tk_cards,
         "sync_prompt_pref": lambda: show_prompt_var.set(not bool(getter())),
+        "sync_from_registry": lambda reg=None: _tk_sync_lockout_and_banner(),
+        "get_state": lambda: {
+            "packet_ids": [spec["id"] for spec in PACKET_CATALOG],
+            "enabled_map": dict(tk_enabled),
+            "restart_required_packets": sorted(tk_restart_pkts),
+        },
     }

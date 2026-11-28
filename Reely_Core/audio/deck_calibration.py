@@ -32,7 +32,11 @@ import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import wave
 
+from Reely_Core.core.packet_registry import is_packet_enabled_in_config
+
 try:
+    if not is_packet_enabled_in_config("NBSC_Plus"):
+        raise ImportError("NBSC_Plus disabled in packet_config.json")
     from Reely_Core.NBSC_Plus.nbsc_protocol import PILOT_HZ, SAMPLE_RATE, goertzel_power
 except ImportError:
     SAMPLE_RATE = 48000

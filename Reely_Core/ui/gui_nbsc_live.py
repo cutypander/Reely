@@ -16,7 +16,11 @@ import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from Reely_Core.core.packet_registry import is_packet_enabled_in_config
+
 try:
+    if not is_packet_enabled_in_config("NBSC_Plus"):
+        raise ImportError("NBSC_Plus disabled in packet_config.json")
     from Reely_Core.NBSC_Plus.nbsc_protocol import (
         LIVE_BUFFER_PROFILES,
         TAPE_SIM_PROFILES,
@@ -32,6 +36,8 @@ from Reely_Core.core.file_io import (
 )
 
 try:
+    if not is_packet_enabled_in_config("Data_Archival"):
+        raise ImportError("Data_Archival disabled in packet_config.json")
     from Reely_Core.Data_Archival.vault_tags import (
         format_vault_display_label,
         is_cassette_audio_file,

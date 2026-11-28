@@ -28,7 +28,13 @@ from Reely_Core.core.paths import (
     settings_dir_for,
     workspace_dirs_for,
 )
-from Reely_Core.core.packet_registry import PacketRegistry
+from Reely_Core.core.packet_registry import (
+    FEATURE_PACKET_IDS,
+    PacketRegistry,
+    check_gui_ram_preflight,
+    get_active_root_dir,
+    set_active_root_dir,
+)
 
 _ensure_user_site_packages()
 
@@ -59,33 +65,42 @@ _BACKEND_EXPORTS: Dict[str, Tuple[str, str]] = {
 
 _BACKEND_LOCK = threading.Lock()
 _BACKEND_LOADED = False
+_BACKEND_LOADED_KEY: Optional[Tuple[Any, ...]] = None
 
 
-def _ensure_backend_loaded(progress_cb: Optional[Callable[[int, str], None]] = None) -> None:
+def _ensure_backend_loaded(
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    root_dir: Optional[str] = None,
+    packet_registry: Optional[Any] = None,
+    force_refresh: bool = False,
+) -> None:
     """
-    Lazily import backend engines and populate module-level symbols on `main`
-    so importing `main` (or showing the GUI boot splash) does not block on heavy
-    NumPy / SciPy / Librosa imports.
+    Lazily import backend engines and populate module-level symbols on `app`
+    without importing disabled feature packets (0 bytes RAM for disabled packets).
     """
-    global _BACKEND_LOADED
+    global _BACKEND_LOADED, _BACKEND_LOADED_KEY
     with _BACKEND_LOCK:
-        if _BACKEND_LOADED:
+        reg = packet_registry or PacketRegistry(root_dir or get_active_root_dir(), create_dirs=False)
+        state_key = (
+            reg.root_dir,
+            tuple((pid, bool(reg.is_active(pid))) for pid in FEATURE_PACKET_IDS),
+        )
+        if _BACKEND_LOADED and not force_refresh and _BACKEND_LOADED_KEY == state_key:
             return
         stages = (
-            ("Reely_Core.audio.audio_hw", 41, "Loading Audio Hardware Router..."),
-            ("Reely_Core.Data_Archival.modem", 43, "Loading AFSK Modem & Archive Engine..."),
-            ("Reely_Core.audio.voice", 45, "Loading Spoken Track Cue Engine..."),
-            ("Reely_Core.core.video_crush", 47, "Loading Video & Image Crushing Engine..."),
-            ("Reely_Core.Retro_Emu.sid_emulator", 49, "Loading MOS 6510 / 6581 SID Emulator..."),
-            ("Reely_Core.Music.sid_converter", 51, "Loading Polyphonic DSP & SID Compiler..."),
-        )
-        optional_prefixes = (
-            "Reely_Core.Data_Archival.",
-            "Reely_Core.Retro_Emu.",
-            "Reely_Core.Music.",
+            ("Reely_Core.audio.audio_hw", 41, "Loading Audio Hardware Router...", None),
+            ("Reely_Core.Data_Archival.modem", 43, "Loading AFSK Modem & Archive Engine...", "Data_Archival"),
+            ("Reely_Core.audio.voice", 45, "Loading Spoken Track Cue Engine...", None),
+            ("Reely_Core.core.video_crush", 47, "Loading Video & Image Crushing Engine...", None),
+            ("Reely_Core.Retro_Emu.sid_emulator", 49, "Loading MOS 6510 / 6581 SID Emulator...", "Retro_Emu"),
+            ("Reely_Core.Music.sid_converter", 51, "Loading Polyphonic DSP & SID Compiler...", "Music"),
         )
         loaded_mods: Dict[str, Any] = {}
-        for mod_name, pct, msg in stages:
+        for mod_name, pct, msg, req_pid in stages:
+            if req_pid is not None and not reg.is_active(req_pid):
+                loaded_mods[mod_name] = None
+                continue
             if progress_cb:
                 try:
                     progress_cb(pct, msg)
@@ -94,7 +109,7 @@ def _ensure_backend_loaded(progress_cb: Optional[Callable[[int, str], None]] = N
             try:
                 loaded_mods[mod_name] = importlib.import_module(mod_name)
             except ImportError:
-                if mod_name.startswith(optional_prefixes):
+                if req_pid is not None:
                     loaded_mods[mod_name] = None
                 else:
                     raise
@@ -104,6 +119,7 @@ def _ensure_backend_loaded(progress_cb: Optional[Callable[[int, str], None]] = N
             mod_obj = loaded_mods.get(mod_name)
             g[sym] = getattr(mod_obj, attr_name) if mod_obj is not None else None
         _BACKEND_LOADED = True
+        _BACKEND_LOADED_KEY = state_key
 
 
 def __getattr__(name: str) -> Any:
@@ -194,7 +210,8 @@ class CassetteApp:
     """
 
     def __init__(self, root_dir: Optional[str] = None):
-        root_dir = root_dir or PROJECT_ROOT
+        root_dir = os.path.abspath(root_dir or PROJECT_ROOT)
+        set_active_root_dir(root_dir)
         self.root_dir = root_dir
         self.to_convert_dir = os.path.join(root_dir, "Convert")
         self.convert_images_dir = os.path.join(self.to_convert_dir, "Images")
@@ -222,7 +239,7 @@ class CassetteApp:
         self.retro_emu_dir = os.path.join(root_dir, "Reely_Core", "Retro_Emu")
         self.packet_registry = PacketRegistry(root_dir, create_dirs=False)
 
-        for d in (*core_workspace_dirs_for(root_dir), *self.packet_registry.installed_workspace_dirs()):
+        for d in (*core_workspace_dirs_for(root_dir), *self.packet_registry.active_workspace_dirs()):
             try:
                 os.makedirs(d, exist_ok=True)
             except OSError:
@@ -237,7 +254,9 @@ class CassetteApp:
 
     def __getattribute__(self, name: str) -> Any:
         if name.startswith("action_") or name == "run_menu":
-            _ensure_backend_loaded()
+            r_dir = object.__getattribute__(self, "root_dir")
+            reg = object.__getattribute__(self, "packet_registry")
+            _ensure_backend_loaded(root_dir=r_dir, packet_registry=reg)
         return super().__getattribute__(name)
 
     def _stage_initial_cassette_hierarchy(self) -> None:
@@ -248,11 +267,11 @@ class CassetteApp:
         candidates = [
             (os.path.join(self.to_convert_dir, "Daniel_s climb.txt"), os.path.join(self.cassette_text_dir, "Daniel_s climb.txt")),
         ]
-        if self.packet_registry.is_installed("Music"):
+        if self.packet_registry.is_active("Music"):
             candidates.append(
                 (os.path.join(self.root_dir, "A_Mind_Is_Born.sid"), os.path.join(self.cassette_music_dir, "A_Mind_Is_Born.sid"))
             )
-        if self.packet_registry.is_installed("Retro_Emu"):
+        if self.packet_registry.is_active("Retro_Emu"):
             candidates.extend([
                 (os.path.join(self.retro_emu_dir, "a_mind_is_born.prg"), os.path.join(self.cassette_games_dir, "a_mind_is_born.prg")),
                 (os.path.join(self.root_dir, "a_mind_is_born.prg"), os.path.join(self.cassette_games_dir, "a_mind_is_born.prg")),
@@ -327,8 +346,8 @@ class CassetteApp:
                     matches_ext = item.lower().endswith(low_exts)
                     if not matches_ext:
                         if ".wav" in low_exts:
-                            from Reely_Core.Data_Archival.vault_tags import is_nbsc_vault_file
-                            if not is_nbsc_vault_file(item):
+                            from Reely_Core.core.file_io import is_nbsc_vault_filename
+                            if not is_nbsc_vault_filename(item):
                                 continue
                         else:
                             continue
@@ -1589,31 +1608,21 @@ class CassetteApp:
 
 
 
-def run_cli_main() -> None:
+def run_cli_main(
+    argv: Optional[List[str]] = None,
+    *,
+    root_dir: Optional[str] = None,
+    available_ram_mb: Optional[float] = None,
+    min_gui_ram_mb: Optional[float] = None,
+) -> Dict[str, Any]:
     """
-    Entry point supporting the Boot Splash + background DSP initialization lifecycle
-    (`--gui` or `enforce_gui`), the interactive CLI menu (`--cli`), and direct
-    headless CLI subcommands (`encode`, `decode`, `play`, `record`, `crush`, `test`).
+    Entry point supporting `--gui` (with pure-stdlib low-RAM pre-flight fallback),
+    emergency `--cli` escape hatch, interactive CLI menu, and headless subcommands
+    (`encode`, `decode`, `play`, `record`, `crush`, `test`).
     """
-    from Reely_Core.core.diagnostics import run_boot_sequence
-
-    root = PROJECT_ROOT
-
-    if len(sys.argv) <= 1:
-        if _read_gui_enforce_flag(root):
-            action, diag_res = run_boot_sequence(root)
-            if action == "exit":
-                return
-            preflight_msg = diag_res.format_error_message() if action == "recover" else None
-            _ensure_backend_loaded()
-            app = CassetteApp(root)
-            from Reely_Core.ui.gui import launch_gui
-            launch_gui(app, preflight_issue=preflight_msg)
-        else:
-            _ensure_backend_loaded()
-            app = CassetteApp(root)
-            app.run_menu()
-        return
+    root = os.path.abspath(root_dir or os.environ.get("REELY_ROOT_DIR") or PROJECT_ROOT)
+    set_active_root_dir(root)
+    registry = PacketRegistry(root, create_dirs=False)
 
     default_export = os.path.join(root, "Export")
     default_converted = os.path.join(root, "Formatted")
@@ -1621,8 +1630,14 @@ def run_cli_main() -> None:
 
     parser = argparse.ArgumentParser(description="Reely — Analog Tape Data, NBSC+ Video & MOS 6581 SID Suite")
     parser.add_argument("--gui", action="store_true", help="Launch GUI via Boot Splash & diagnostics")
-    parser.add_argument("--cli", action="store_true", help="Force interactive CLI menu even if 'Enforce GUI' is set")
-    parser.add_argument("--dry-run", action="store_true", help="Dry-run initialization test (used with --gui)")
+    parser.add_argument("--cli", action="store_true", help="Emergency CLI escape hatch: force interactive CLI menu even if CLI is disabled or Enforce GUI is set")
+    parser.add_argument("--dry-run", action="store_true", help="Dry-run initialization test (used with --gui or --cli)")
+    parser.add_argument(
+        "--min-gui-ram-mb",
+        type=float,
+        default=None,
+        help="Minimum free physical RAM (MiB) required before importing/launching GUI (default: 250 MB)",
+    )
     parser.add_argument(
         "--preflight-issue",
         type=str,
@@ -1755,35 +1770,131 @@ def run_cli_main() -> None:
 
     sub.add_parser("test", help="Run loopback integrity self-test")
 
-    args = parser.parse_args()
-    if args.gui or args.preflight_issue or args.simulate_boot_error:
-        action, diag_res = run_boot_sequence(
-            root,
-            dry_run=args.dry_run,
-            simulate_error=args.simulate_boot_error,
-        )
-        if action == "exit":
-            if not diag_res.ok:
-                print(diag_res.format_error_message(), file=sys.stderr)
-            if args.simulate_boot_error and not diag_res.ok:
-                sys.exit(2)
-            return
-        effective_issue = args.preflight_issue
-        if action == "recover" and not diag_res.ok:
-            diag_text = diag_res.format_error_message()
-            effective_issue = f"{effective_issue}\n\n{diag_text}" if effective_issue else diag_text
-        _ensure_backend_loaded()
+    args = parser.parse_args(sys.argv[1:] if argv is None else list(argv))
+
+    def _run_cli_session(*, escape_hatch: bool = False, fallback_reason: Optional[str] = None, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        _ensure_backend_loaded(root_dir=root, packet_registry=registry)
         app = CassetteApp(root)
-        from Reely_Core.ui.gui import launch_gui
-        launch_gui(app, dry_run=args.dry_run, preflight_issue=effective_issue)
-        return
+        if not args.dry_run:
+            app.run_menu()
+        res: Dict[str, Any] = {
+            "mode": "cli",
+            "escape_hatch": bool(escape_hatch),
+            "fallback_reason": fallback_reason,
+            "active_packets": list(registry.active_packet_ids()),
+            "disabled_packets": list(registry.disabled_packet_ids()),
+        }
+        if extra:
+            res.update(extra)
+        return res
 
-    _ensure_backend_loaded()
-    app = CassetteApp(root)
-
+    # 1. Hardcoded emergency `--cli` escape hatch bypasses disabled CLI config for this run
     if args.cli:
-        app.run_menu()
-        return
+        cli_was_disabled = not registry.is_active("CLI")
+        if cli_was_disabled:
+            print(
+                f"{YELLOW}[REELY] CLI packet is disabled in packet_config.json -- "
+                f"'--cli' emergency escape hatch active for this session.{RESET}"
+            )
+        return _run_cli_session(escape_hatch=cli_was_disabled, fallback_reason=None)
+
+    # 2. Direct headless CLI subcommands require CLI packet enabled (and target feature packet active)
+    if args.cmd is not None:
+        if not registry.is_active("CLI"):
+            print(
+                f"{RED}[REELY] CLI packet is disabled in packet_config.json. "
+                f"Re-enable 'CLI' in Packet Manager or pass '--cli' for emergency CLI access.{RESET}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        cmd_packet_map = {
+            "encode": "Data_Archival",
+            "decode": "Data_Archival",
+            "text": "Data_Archival",
+            "sandbox": "Retro_Emu",
+            "music": "Music",
+            "nbsc": "NBSC_Plus",
+        }
+        req_pkt = cmd_packet_map.get(str(args.cmd))
+        if req_pkt and not registry.is_active(req_pkt):
+            print(
+                f"{RED}[REELY] Packet '{req_pkt}' is disabled/missing; "
+                f"subcommand '{args.cmd}' is unavailable.{RESET}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        _ensure_backend_loaded(root_dir=root, packet_registry=registry)
+        app = CassetteApp(root)
+    else:
+        # 3. Interactive boot: GUI vs CLI routing with pure-stdlib RAM pre-flight BEFORE GUI import
+        explicit_gui = bool(args.gui or args.preflight_issue or args.simulate_boot_error)
+        want_gui = explicit_gui or bool(
+            registry.is_active("GUI") and (_read_gui_enforce_flag(root) or not registry.is_active("CLI"))
+        )
+        if not want_gui:
+            return _run_cli_session()
+
+        if not registry.is_active("GUI"):
+            print(
+                f"{YELLOW}[REELY] GUI packet is disabled in packet_config.json -- "
+                f"skipping GUI import and launching CLI fallback.{RESET}"
+            )
+            return _run_cli_session(fallback_reason="gui_disabled")
+
+        eff_min_ram = args.min_gui_ram_mb if args.min_gui_ram_mb is not None else min_gui_ram_mb
+        ram_ok, avail_mb, req_mb, ram_msg = check_gui_ram_preflight(
+            root_dir=root,
+            min_ram_mb=eff_min_ram,
+            available_ram_mb=available_ram_mb,
+        )
+        if not ram_ok:
+            print(
+                f"{YELLOW}[REELY] Low-RAM pre-flight fallback: {ram_msg} "
+                f"Skipping GUI load and launching CLI instead.{RESET}"
+            )
+            return _run_cli_session(
+                fallback_reason="low_ram",
+                extra={"available_ram_mb": avail_mb, "min_gui_ram_mb": req_mb},
+            )
+
+        from Reely_Core.core.diagnostics import run_boot_sequence
+
+        try:
+            action, diag_res = run_boot_sequence(
+                root,
+                dry_run=args.dry_run,
+                simulate_error=args.simulate_boot_error,
+            )
+            if action == "exit":
+                if not diag_res.ok:
+                    print(diag_res.format_error_message(), file=sys.stderr)
+                if args.simulate_boot_error and not diag_res.ok:
+                    sys.exit(2)
+                return {"mode": "gui_exit", "ok": bool(diag_res.ok)}
+            effective_issue = args.preflight_issue
+            if action == "recover" and not diag_res.ok:
+                diag_text = diag_res.format_error_message()
+                effective_issue = f"{effective_issue}\n\n{diag_text}" if effective_issue else diag_text
+            _ensure_backend_loaded(root_dir=root, packet_registry=registry)
+            app = CassetteApp(root)
+            from Reely_Core.ui.gui import launch_gui
+            launch_gui(
+                app,
+                dry_run=args.dry_run,
+                preflight_issue=effective_issue,
+                available_ram_mb=available_ram_mb,
+                min_gui_ram_mb=eff_min_ram,
+            )
+            return {"mode": "gui", "ok": True, "available_ram_mb": avail_mb, "min_gui_ram_mb": req_mb}
+        except Exception as exc:
+            print(
+                f"{YELLOW}[REELY] GUI initialization failed ({exc}); "
+                f"falling back cleanly to CLI.{RESET}"
+            )
+            return _run_cli_session(
+                fallback_reason="gui_init_failed",
+                extra={"error": str(exc)},
+            )
     if args.cmd == "encode":
         modem = TapeModem(profile_name=args.profile)
         tracks_data = []
@@ -2160,4 +2271,5 @@ def run_cli_main() -> None:
         app.action_test()
     else:
         app.run_menu()
+    return {"mode": "cmd", "cmd": args.cmd}
 

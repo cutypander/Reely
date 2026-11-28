@@ -23,6 +23,7 @@ from Reely_Core.core.paths import (
     core_workspace_dirs_for,
     decks_path_for,
     gui_settings_path_for,
+    packet_config_path_for,
     settings_dir_for,
     workspace_dirs_for,
 )
@@ -112,14 +113,14 @@ class StartupDiagnostics:
             return fatal, summary, {"writable_dirs": checked, "simulated": True}
 
         registry = PacketRegistry(root_dir, create_dirs=False)
-        required_dirs = [root_dir, *core_workspace_dirs_for(root_dir), *registry.installed_workspace_dirs()]
+        required_dirs = [root_dir, *core_workspace_dirs_for(root_dir), *registry.active_workspace_dirs()]
         probe_dirs = [
             os.path.join(root_dir, "Export"),
             settings_dir_for(root_dir),
             os.path.join(root_dir, "Convert", "Loop_folder"),
             os.path.join(root_dir, "Formatted"),
         ]
-        if registry.is_installed("Music"):
+        if registry.is_active("Music"):
             probe_dirs.append(os.path.join(root_dir, "Formatted", "Music"))
         for d in required_dirs:
             try:
@@ -208,9 +209,14 @@ class StartupDiagnostics:
         try:
             from Reely_Core.core.app import _ensure_backend_loaded
 
-            _ensure_backend_loaded(progress_cb=lambda p, msg: emit_fn(p, "Loading DSP Engine...", msg))
-            registry = PacketRegistry(root_dir or PROJECT_ROOT, create_dirs=False)
-            if registry.is_installed("Music"):
+            eff_root = root_dir or PROJECT_ROOT
+            registry = PacketRegistry(eff_root, create_dirs=False)
+            _ensure_backend_loaded(
+                progress_cb=lambda p, msg: emit_fn(p, "Loading DSP Engine...", msg),
+                root_dir=eff_root,
+                packet_registry=registry,
+            )
+            if registry.is_active("Music"):
                 sid_mod = importlib.import_module("Reely_Core.Music.sid_converter")
                 transcriber = getattr(sid_mod, "MIDITranscriber", None)
                 if transcriber is not None and hasattr(transcriber, "warm_up_caches"):
@@ -226,11 +232,11 @@ class StartupDiagnostics:
                     f"C64 LUT={len(lut)} entries)."
                 )
             else:
-                versions["music_packet"] = "missing"
+                versions["music_packet"] = "disabled" if registry.is_installed("Music") else "missing"
                 summary.append(
                     f"[PASS] DSP stack loaded (NumPy {versions.get('numpy', '?')}, "
                     f"SciPy {versions.get('scipy', '?')}, Librosa {versions.get('librosa', '?')}; "
-                    f"Music packet not installed -- Reely-Lite mode)."
+                    f"Music packet {'disabled' if registry.is_installed('Music') else 'not installed'} -- Reely-Lite mode)."
                 )
         except Exception as exc:
             fatal.append(f"Failed initializing DSP/SID backend modules: {exc}")
@@ -394,6 +400,7 @@ class StartupDiagnostics:
         valid_files = 0
         config_candidates = (
             ("Reely_Core/User_data/Settings and affiliate/gui_settings.json", gui_settings_path_for(root_dir)),
+            ("Reely_Core/User_data/Settings and affiliate/packet_config.json", packet_config_path_for(root_dir)),
             ("Reely_Core/User_data/Settings and affiliate/audio_config.json", audio_config_path_for(root_dir)),
             ("Reely_Core/User_data/Decks and affiliate/decks.json", decks_path_for(root_dir)),
         )

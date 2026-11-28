@@ -11,6 +11,7 @@ REELY_CORE_DIR = os.path.join(PROJECT_ROOT, "Reely_Core")
 ASSETS_DATA_DIR = os.path.join(PROJECT_ROOT, "Assets_n_Data")
 ASSETS_DIR = os.path.join(ASSETS_DATA_DIR, "assets")
 DATABANK_DIR = os.path.join(ASSETS_DATA_DIR, "databank")
+DEFAULTS_DATA_DIR = os.path.join(ASSETS_DATA_DIR, "defaults")
 
 USER_DATA_DIR = os.path.join(REELY_CORE_DIR, "User_data")
 DECKS_DATA_DIR = os.path.join(USER_DATA_DIR, "Decks and affiliate")
@@ -36,6 +37,8 @@ EXPERIMENT_MEDIA_DIR = os.path.join(os.path.dirname(PROJECT_ROOT), "To_experimen
 
 GUI_SETTINGS_FILE = os.path.join(SETTINGS_DATA_DIR, "gui_settings.json")
 NBSC_ENCODE_PREFS_FILE = os.path.join(SETTINGS_DATA_DIR, "nbsc_encode_prefs.json")
+PACKET_CONFIG_FILE = os.path.join(SETTINGS_DATA_DIR, "packet_config.json")
+PACKET_DEFAULTS_FILE = os.path.join(DEFAULTS_DATA_DIR, "packet_config.defaults.json")
 AUDIO_CONFIG_FILE = os.path.join(SETTINGS_DATA_DIR, "audio_config.json")
 LEGACY_AUDIO_CONFIG_FILE = os.path.join(PROJECT_ROOT, "audio_config.json")
 DECKS_FILE = os.path.join(DECKS_DATA_DIR, "decks.json")
@@ -50,6 +53,11 @@ def assets_dir_for(root_dir: str = PROJECT_ROOT) -> str:
 def databank_dir_for(root_dir: str = PROJECT_ROOT) -> str:
     """Return the `Assets_n_Data/databank` directory for `root_dir`."""
     return os.path.join(root_dir, "Assets_n_Data", "databank")
+
+
+def defaults_dir_for(root_dir: str = PROJECT_ROOT) -> str:
+    """Return the `Assets_n_Data/defaults` directory for `root_dir`."""
+    return os.path.join(root_dir, "Assets_n_Data", "defaults")
 
 
 def settings_dir_for(root_dir: str = PROJECT_ROOT) -> str:
@@ -70,6 +78,16 @@ def gui_settings_path_for(root_dir: str = PROJECT_ROOT) -> str:
 def nbsc_encode_prefs_path_for(root_dir: str = PROJECT_ROOT) -> str:
     """Return the canonical `nbsc_encode_prefs.json` path for `root_dir`."""
     return os.path.join(settings_dir_for(root_dir), "nbsc_encode_prefs.json")
+
+
+def packet_config_path_for(root_dir: str = PROJECT_ROOT) -> str:
+    """Return the canonical user `packet_config.json` path for `root_dir`."""
+    return os.path.join(settings_dir_for(root_dir), "packet_config.json")
+
+
+def packet_defaults_path_for(root_dir: str = PROJECT_ROOT) -> str:
+    """Return the read-only `packet_config.defaults.json` template path for `root_dir`."""
+    return os.path.join(defaults_dir_for(root_dir), "packet_config.defaults.json")
 
 
 def audio_config_path_for(root_dir: str = PROJECT_ROOT) -> str:

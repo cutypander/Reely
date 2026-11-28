@@ -1106,32 +1106,16 @@ class ImageAndFormatManager:
 # NBSC ("NTSC BY SOUND") ANALOG-HYBRID VIDEO CODEC & DECK SIMULATOR
 # =====================================================================
 
-try:
-    from Reely_Core.NBSC_Plus.nbsc_codec import NBSCVideoCodec, CassetteTapeSimulator
-except ImportError:
-    NBSCVideoCodec = None  # type: ignore[assignment,misc]
-    CassetteTapeSimulator = None  # type: ignore[assignment,misc]
-
-
-# =====================================================================
-# MODULAR RE-EXPORTS: SID EMULATION CORE & MIDI-TO-SID CONVERTER
-# =====================================================================
-# SID CPU/Synth Emulation and Audio->MIDI->SID Conversion have been refactored
-# into dedicated modules (`sid_emulator.py` and `sid_converter.py`) for long-term
-# scalability. Re-exported here for full backward compatibility.
-
-try:
-    from Reely_Core.Retro_Emu.sid_emulator import (
-        MOS6510CPU,
-        MOS6581SID,
-        RetroGameManager,
-        MysteryCassetteSandbox,
-    )
-except ImportError:
-    MOS6510CPU = None  # type: ignore[assignment,misc]
-    MOS6581SID = None  # type: ignore[assignment,misc]
-    RetroGameManager = None  # type: ignore[assignment,misc]
-    MysteryCassetteSandbox = None  # type: ignore[assignment,misc]
+_RETRO_EXPORTS = (
+    "MOS6510CPU",
+    "MOS6581SID",
+    "RetroGameManager",
+    "MysteryCassetteSandbox",
+)
+_NBSC_CODEC_EXPORTS = (
+    "NBSCVideoCodec",
+    "CassetteTapeSimulator",
+)
 _SID_CONVERTER_EXPORTS = (
     "C64_SID_FREQ_TABLE",
     "C64_SID_REGISTER_LUT",
@@ -1151,15 +1135,47 @@ _NBSC_LIVE_EXPORTS = (
 
 
 def __getattr__(name: str):
-    """Lazily re-export heavy DSP/SID converter and live NBSC classes on first access."""
+    """Lazily re-export optional packet classes only when their packet is enabled."""
+    from Reely_Core.core.packet_registry import is_packet_enabled_in_config
+
+    if name in _NBSC_CODEC_EXPORTS:
+        if not is_packet_enabled_in_config("NBSC_Plus"):
+            return None
+        try:
+            import Reely_Core.NBSC_Plus.nbsc_codec as _nc
+            val = getattr(_nc, name)
+        except ImportError:
+            val = None
+        globals()[name] = val
+        return val
+    if name in _RETRO_EXPORTS:
+        if not is_packet_enabled_in_config("Retro_Emu"):
+            return None
+        try:
+            import Reely_Core.Retro_Emu.sid_emulator as _re
+            val = getattr(_re, name)
+        except ImportError:
+            val = None
+        globals()[name] = val
+        return val
     if name in _SID_CONVERTER_EXPORTS:
-        import Reely_Core.Music.sid_converter as _sc
-        val = getattr(_sc, name)
+        if not is_packet_enabled_in_config("Music"):
+            return None
+        try:
+            import Reely_Core.Music.sid_converter as _sc
+            val = getattr(_sc, name)
+        except ImportError:
+            val = None
         globals()[name] = val
         return val
     if name in _NBSC_LIVE_EXPORTS:
-        import Reely_Core.NBSC_Plus.nbsc_live as _nl
-        val = getattr(_nl, name)
+        if not is_packet_enabled_in_config("NBSC_Plus"):
+            return None
+        try:
+            import Reely_Core.NBSC_Plus.nbsc_live as _nl
+            val = getattr(_nl, name)
+        except ImportError:
+            val = None
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
