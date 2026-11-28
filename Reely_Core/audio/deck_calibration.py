@@ -156,6 +156,7 @@ def apply_eq_curve_numpy(
     curve_pts: Sequence[Tuple[float, float]],
     hpf_hz: float = 0.0,
     hum_hz: float = 0.0,
+    normalize_peak: bool = True,
 ) -> Any:
     """
     Zero-phase FFT magnitude EQ + optional hum high-pass filter using lazy NumPy.
@@ -199,9 +200,10 @@ def apply_eq_curve_numpy(
             gain *= 1.0 - np.exp(-0.5 * np.square((freqs - f_hum) / 5.5))
 
     y = np.fft.irfft(spec * gain, n=n)
-    pk = float(np.max(np.abs(y)))
-    if pk > 0.92:
-        y = y * (0.90 / pk)
+    if normalize_peak:
+        pk = float(np.max(np.abs(y)))
+        if pk > 0.92:
+            y = y * (0.90 / pk)
     return y
 
 

@@ -439,6 +439,16 @@ class VideoCrusher:
         nbsc_auto_crop: bool = False,
         nbsc_auto_rotate_vertical: bool = True,
         nbsc_max_duration_sec: Optional[float] = None,
+        nbsc_width: Optional[int] = None,
+        nbsc_height: Optional[int] = None,
+        nbsc_fps: Optional[float] = None,
+        nbsc_channels: Optional[int] = None,
+        nbsc_bw_low_hz: Optional[float] = None,
+        nbsc_bw_high_hz: Optional[float] = None,
+        nbsc_movie_mode: bool = False,
+        nbsc_movie_detail_ch2: bool = False,
+        nbsc_movie_res_mode: str = "auto",
+        nbsc_movie_audio_mode: str = "fdm_4k_guarded",
     ) -> Optional[str]:
         """
         Executes the 10-Stage Incremental Video Downscaling workflow:
@@ -456,23 +466,38 @@ class VideoCrusher:
             if not auto_nbsc or not fitted_mp4 or not os.path.isfile(fitted_mp4):
                 return fitted_mp4
             from Reely_Core.NBSC_Plus.nbsc_protocol import get_preset
-            from Reely_Core.Data_Archival.vault_tags import build_nbsc_vault_filename
+            from Reely_Core.Data_Archival.vault_tags import build_nbsc_vault_filename, format_honest_nbsc_stem
             stem_n = os.path.splitext(os.path.basename(fitted_mp4))[0]
             p_obj = get_preset(nbsc_preset)
-            eff_ch = 1 if nbsc_audio_mode == "channel_split_music_first" else int(p_obj.channels)
-            vault_name = build_nbsc_vault_filename(
-                f"{stem_n}_nbsc_{nbsc_preset}",
-                tape_type=nbsc_tape_type,
-                fps=float(p_obj.fps),
+            init_w = int(nbsc_width) if nbsc_width is not None else int(p_obj.width)
+            init_h = int(nbsc_height) if nbsc_height is not None else int(p_obj.height)
+            init_fps = float(nbsc_fps) if nbsc_fps is not None else float(p_obj.fps)
+            init_ch = int(nbsc_channels) if nbsc_channels is not None else int(p_obj.channels)
+            is_movie = bool(nbsc_movie_mode)
+            eff_movie_ch2 = bool(is_movie and nbsc_movie_detail_ch2)
+            eff_audio_mode = "vbi_video_first" if is_movie else nbsc_audio_mode
+            eff_ch = (2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1))
+            honest_base = format_honest_nbsc_stem(
+                stem_n,
+                width=(init_w * 2) if is_movie else init_w,
+                height=init_h,
+                fps=init_fps,
                 channels=eff_ch,
-                audio_mode=nbsc_audio_mode,
+                movie_mode=is_movie,
+            )
+            vault_name = build_nbsc_vault_filename(
+                honest_base,
+                tape_type=nbsc_tape_type,
+                fps=init_fps,
+                channels=eff_ch,
+                audio_mode=eff_audio_mode,
             )
             nbsc_wav = os.path.join(output_dir, vault_name)
             if increment_callback:
                 increment_callback(
                     cls.last_increment_count,
                     cls.last_increment_limit,
-                    f"Crushed MP4 ready -> encoding NBSC ({nbsc_preset}) analog tape audio...",
+                    f"Crushed MP4 ready -> encoding NBSC+ ({(init_w * 2) if is_movie else init_w}x{init_h}) analog tape audio...",
                 )
             enc_kw: Dict[str, Any] = {
                 "preset": nbsc_preset,
@@ -481,15 +506,26 @@ class VideoCrusher:
                 "encoding_mode": nbsc_encoding_mode,
                 "auto_crop_black_bars": bool(nbsc_auto_crop),
                 "auto_rotate_vertical": bool(nbsc_auto_rotate_vertical),
+                "width_override": nbsc_width,
+                "height_override": nbsc_height,
+                "fps_override": nbsc_fps,
+                "channels_override": nbsc_channels,
+                "bw_low_hz": nbsc_bw_low_hz,
+                "bw_high_hz": nbsc_bw_high_hz,
+                "clamp_realtime_fps": True,
+                "movie_mode": is_movie,
+                "movie_detail_ch2": eff_movie_ch2,
+                "movie_res_mode": str(nbsc_movie_res_mode or "auto"),
+                "movie_audio_mode": str(nbsc_movie_audio_mode or "fdm_4k_guarded"),
             }
             if nbsc_tape_type is not None:
                 enc_kw.update(
                     {
                         "tape_type": nbsc_tape_type,
-                        "audio_mode": nbsc_audio_mode,
+                        "audio_mode": eff_audio_mode,
                         "hs_samples_override": nbsc_hs_samples,
                         "porch_samples_override": nbsc_porch_samples,
-                        "vbi_audio_key": nbsc_vbi_audio_key,
+                        "vbi_audio_key": "none" if is_movie else nbsc_vbi_audio_key,
                         "audio_cap_db": nbsc_audio_cap_db,
                         "override_empirical_limits": bool(nbsc_override_limits),
                     }
@@ -499,10 +535,39 @@ class VideoCrusher:
                 nbsc_wav,
                 **enc_kw,
             )
+            real_w = int(meta.get("width", init_w))
+            real_out_w = int(meta.get("output_width", (real_w * 2) if is_movie else real_w))
+            real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie else meta.get("height", init_h))
+            real_fps = float(meta.get("fps", init_fps))
+            real_ch = int(meta.get("channels", eff_ch))
+            final_base = format_honest_nbsc_stem(
+                stem_n,
+                width=real_out_w,
+                height=real_h,
+                fps=real_fps,
+                channels=real_ch,
+                movie_mode=is_movie,
+            )
+            final_vault = build_nbsc_vault_filename(
+                final_base,
+                tape_type=nbsc_tape_type,
+                fps=real_fps,
+                channels=real_ch,
+                audio_mode=eff_audio_mode,
+            )
+            final_nbsc_wav = os.path.join(output_dir, final_vault)
+            if final_nbsc_wav != nbsc_wav and os.path.isfile(nbsc_wav):
+                try:
+                    os.replace(nbsc_wav, final_nbsc_wav)
+                    nbsc_wav = final_nbsc_wav
+                    meta["wav_path"] = nbsc_wav
+                except OSError:
+                    pass
             cls.last_nbsc_wav_path = meta.get("wav_path", nbsc_wav)
             print(
                 f"{GREEN}✔ NBSC Sequence Complete: {os.path.basename(cls.last_nbsc_wav_path)} "
-                f"({meta['width']}x{meta['height']}, {meta['duration_sec']:.1f}s @ 30 Hz - 12 kHz){RESET}"
+                f"({real_w}x{real_h} @ {real_fps:g} FPS, {meta['duration_sec']:.1f}s @ "
+                f"{meta.get('bw_low_hz', 35.0):.0f} Hz - {meta.get('bw_high_hz', 12000.0):.0f} Hz){RESET}"
             )
             return fitted_mp4
 

@@ -1,4 +1,6 @@
-"""Dedicated NBSC+ Video Encoding UI views (GTK 4.0 and Tkinter) with empirical caps."""
+"""Dedicated NBSC+ Video Encoding UI views (GTK 4.0 and Tkinter) with freeform geometry,
+honest live physics readout, custom deck bandwidth controls, and persistent settings memory.
+"""
 
 import io
 import os
@@ -16,9 +18,15 @@ from Reely_Core.audio.deck_calibration import (
 )
 try:
     from Reely_Core.NBSC_Plus.nbsc_protocol import (
+        MOVIE_AUDIO_DEFAULT,
+        MOVIE_AUDIO_LABELS,
+        MOVIE_AUDIO_ORDER,
         NBSC_PRESETS,
         PRESET_ORDER,
         TAPE_SIM_PROFILES,
+        compute_nbsc_live_physics,
+        format_honest_preset_label,
+        normalize_movie_audio_mode,
     )
 except ImportError:
     _FALLBACK_PRESET = SimpleNamespace(
@@ -29,6 +37,10 @@ except ImportError:
         width=96,
         height=72,
         fps=2.0,
+        channels=1,
+        hs_samples=10,
+        porch_samples=6,
+        vs_samples=96,
         nominal_fps=2.0,
         min_recommended_hz=8000.0,
         carrier_black_hz=3200.0,
@@ -37,6 +49,77 @@ except ImportError:
     NBSC_PRESETS = {"nbsc_unavailable": _FALLBACK_PRESET}  # type: ignore[assignment]
     PRESET_ORDER = ("nbsc_unavailable",)  # type: ignore[assignment]
     TAPE_SIM_PROFILES = ("clean",)  # type: ignore[assignment]
+    MOVIE_AUDIO_ORDER = ("fdm_4k", "fdm_4k_guarded", "fdm_5k")
+    MOVIE_AUDIO_DEFAULT = "fdm_4k_guarded"
+    MOVIE_AUDIO_LABELS = {
+        "fdm_4k": "4 kHz (Max Video BW)",
+        "fdm_4k_guarded": "4 kHz Guarded (1 kHz Barrier)",
+        "fdm_5k": "5 kHz (Full Warm Audio)",
+    }
+
+    def normalize_movie_audio_mode(mode: Optional[str]) -> str:
+        k = str(mode or MOVIE_AUDIO_DEFAULT).strip().lower()
+        return k if k in MOVIE_AUDIO_ORDER else MOVIE_AUDIO_DEFAULT
+
+    def compute_nbsc_live_physics(width: int, height: int, target_fps: float, **kw: Any) -> Dict[str, Any]:
+        ch = 2 if int(kw.get("channels", 1)) >= 2 else 1
+        lo = float(kw.get("bw_low_hz", 35.0))
+        hi = float(kw.get("bw_high_hz", 14500.0))
+        return {
+            "requested_width": int(width),
+            "requested_height": int(height),
+            "width": int(width),
+            "height": int(height),
+            "dims_snapped": False,
+            "channels": ch,
+            "requested_channels": ch,
+            "target_fps": float(target_fps),
+            "encoded_fps": float(target_fps),
+            "slot_max_fps": float(target_fps),
+            "bw_sustained_fps": float(target_fps),
+            "achievable_fps": float(target_fps),
+            "achievable_clean_fps": float(target_fps),
+            "achievable_target_fps": float(target_fps),
+            "bw_low_hz": lo,
+            "bw_high_hz": hi,
+            "req_bw_hz": 8000.0,
+            "fps_clamped": False,
+            "bw_exceeded": False,
+            "summary": f"{width}x{height} @ {target_fps:g} FPS",
+        }
+
+    def format_honest_preset_label(preset: Any, **_kw: Any) -> str:
+        return getattr(preset, "short_label", str(preset))
+
+try:
+    from Reely_Core.NBSC_Plus.nbsc_movie import (
+        MOVIE_RES_LABELS,
+        MOVIE_RES_ORDER,
+        resolve_movie_resolution,
+    )
+except ImportError:
+    MOVIE_RES_ORDER = (
+        "auto",
+        "160x60_anamorphic",
+        "128x72_16_9",
+        "160x90_16_9",
+        "160x120_4_3",
+        "128x96_4_3",
+        "custom",
+    )
+    MOVIE_RES_LABELS = {k: k for k in MOVIE_RES_ORDER}
+
+    def resolve_movie_resolution(
+        movie_res_mode: str,
+        src_w: int,
+        src_h: int,
+        *,
+        tape_type: Optional[str] = "type_ii",
+        custom_w: Optional[int] = None,
+        custom_h: Optional[int] = None,
+    ) -> Tuple[int, int, bool]:
+        return max(32, int(custom_w or 80)), max(24, int(custom_h or 60)), False
+
 from Reely_Core.core.empirical_limits import (
     AUDIO_MUX_KEYS,
     AUDIO_MUX_LABELS,
@@ -44,11 +127,17 @@ from Reely_Core.core.empirical_limits import (
     TAPE_TIER_SHORT_LABELS,
     VBI_AUDIO_OPTIONS,
     check_preset_raw,
-    evaluate_encode_config,
+    default_nbsc_encode_prefs,
+    evaluate_freeform_encode_config,
+    format_default_bandwidth_label,
     format_tier_summary,
+    get_default_bandwidth_hz,
     get_tier_limits,
+    load_nbsc_encode_prefs,
     normalize_tape_tier,
     recommend_safe_preset,
+    reset_nbsc_encode_prefs,
+    save_nbsc_encode_prefs,
 )
 from Reely_Core.core.file_io import (
     find_latest_file_in_dirs,
@@ -73,11 +162,30 @@ except ImportError:
 from Reely_Core.core.video_crush import ImageAndFormatManager, VideoCrusher
 
 ENCODING_MODE_MAP: Dict[str, str] = dict(ENCODING_TARGET_MODES)
+FREEFORM_PRESET_SENTINEL = "-- Custom Freeform (Width / Height / FPS / Channels) --"
+
+
+def _media_kind_tag(path: str) -> str:
+    """Return UI tag `'MOVIE'`, `'VIDEO'`, or `'IMAGE'` for discovered media."""
+    if VideoCrusher.is_video_file(path):
+        parent_name = os.path.basename(os.path.dirname(os.path.abspath(path))).lower()
+        return "MOVIE" if parent_name == "movies" else "VIDEO"
+    return "IMAGE"
 
 
 def _discover_source_media(app: Any) -> Tuple[List[str], List[str], List[str]]:
-    """Return `(all_media, videos, images)` currently staged in `to_convert/`."""
-    all_files = app.list_files_in(app.to_convert_dir)
+    """Return `(all_media, videos, images)` currently staged in `Convert/` (including `Convert/movies/`)."""
+    raw_files = list(app.list_files_in(app.to_convert_dir))
+    movies_dir = getattr(app, "convert_movies_dir", None)
+    if isinstance(movies_dir, str) and os.path.isdir(movies_dir):
+        raw_files.extend(app.list_files_in(movies_dir))
+    seen = set()
+    all_files: List[str] = []
+    for p in raw_files:
+        rp = os.path.realpath(p)
+        if rp not in seen:
+            seen.add(rp)
+            all_files.append(p)
     videos = [f for f in all_files if VideoCrusher.is_video_file(f)]
     images = [f for f in all_files if ImageAndFormatManager.is_image_file(f)]
     media: List[str] = list(videos) + [im for im in images if im not in videos]
@@ -105,16 +213,28 @@ def _format_preset_labels(
     tape_type: str,
     audio_mode: str,
     override_limits: bool,
+    *,
+    vbi_audio_key: str = "none",
+    bw_low_hz: float = 35.0,
+    bw_high_hz: float = 14500.0,
+    include_freeform_entry: bool = True,
 ) -> List[str]:
-    labels: List[str] = []
+    labels: List[str] = [FREEFORM_PRESET_SENTINEL] if include_freeform_entry else []
     for k in PRESET_ORDER:
         p = NBSC_PRESETS[k]
         ok_raw, _reason = check_preset_raw(p, tape_type, audio_mode=audio_mode)
+        honest_lbl = format_honest_preset_label(
+            p,
+            audio_mode=audio_mode,
+            vbi_audio_key=vbi_audio_key,
+            bw_low_hz=bw_low_hz,
+            bw_high_hz=bw_high_hz,
+        )
         if ok_raw or override_limits:
             tag = "[BYPASS] " if (override_limits and not ok_raw) else ""
-            labels.append(f"{tag}{p.short_label}")
+            labels.append(f"{tag}{honest_lbl}")
         else:
-            labels.append(f"[LOCKED] {p.short_label}")
+            labels.append(f"[LOCKED] {honest_lbl}")
     return labels
 
 
@@ -132,8 +252,20 @@ def _format_vbi_labels(tape_type: str, override_limits: bool) -> List[str]:
     return labels
 
 
+def _sync_bridge_override(bridge: Any, enabled: bool) -> None:
+    """Keep `bridge.settings['override_empirical_limits']` synchronized when available."""
+    settings = getattr(bridge, "settings", None)
+    if isinstance(settings, dict):
+        settings["override_empirical_limits"] = bool(enabled)
+        try:
+            from Reely_Core.ui.gui import SettingsManager
+            SettingsManager.save(settings)
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------
-# Preset Resolution Preview Helpers (Pure-Stdlib + Lazy Cairo / FFmpeg)
+# Resolution Preview Helpers (Pure-Stdlib + Lazy Cairo / FFmpeg)
 # ---------------------------------------------------------------------
 
 def _generate_reference_bars_bgra(
@@ -151,7 +283,6 @@ def _generate_reference_bars_bgra(
     row_stride = int(stride) if stride is not None else (w * 4)
     buf = bytearray(row_stride * h)
 
-    # 75% SMPTE primary/secondary bars: White, Yellow, Cyan, Green, Magenta, Red, Blue
     bars_rgb = (
         (191, 191, 191),
         (191, 191, 0),
@@ -278,29 +409,32 @@ def _crush_surface_to_preset(src_surface: Any, target_w: int, target_h: int, col
     return dst
 
 
-def _compute_preview_dims(
-    preset_obj: Any,
+def _classify_aspect_str(w: int, h: int) -> str:
+    if h > w:
+        return "9:16"
+    ratio = float(w) / float(max(1, h))
+    if ratio >= 1.55:
+        return "16:9"
+    if ratio <= 1.15:
+        return "1:1"
+    return "4:3"
+
+
+def _compute_freeform_preview_dims(
+    width: int,
+    height: int,
     src_w: int,
     src_h: int,
     auto_rotate_vertical: bool,
 ) -> Tuple[int, int, str]:
-    """Return `(disp_w, disp_h, aspect_tag)` matching the encoder's NBSC+ geometry rules."""
-    if src_w <= 0 or src_h <= 0:
-        return int(preset_obj.width), int(preset_obj.height), "4:3"
-    from Reely_Core.NBSC_Plus.nbsc_codec import NBSCVideoCodec
-
-    cfg = preset_obj.to_dict()
-    if src_h > src_w:
-        if auto_rotate_vertical:
-            tw, th, _ = NBSCVideoCodec.compute_aspect_geometry(src_h, src_w, cfg)
-            return int(th), int(tw), "9:16"
-        tw, th, _ = NBSCVideoCodec.compute_aspect_geometry(src_w, src_h, cfg)
-        return int(tw), int(th), "9:16"
-
-    tw, th, _ = NBSCVideoCodec.compute_aspect_geometry(src_w, src_h, cfg)
-    ratio = float(tw) / float(max(1, th))
-    aspect_tag = "16:9" if ratio >= 1.55 else ("1:1" if ratio <= 1.15 else "4:3")
-    return int(tw), int(th), aspect_tag
+    """Return `(disp_w, disp_h, aspect_tag)` for freeform `[width x height]`."""
+    tw = max(16, int(width))
+    th = max(16, int(height))
+    if src_w > 0 and src_h > 0 and src_h > src_w:
+        if auto_rotate_vertical and tw >= th:
+            return th, tw, "9:16"
+        return tw, th, "9:16"
+    return tw, th, _classify_aspect_str(tw, th)
 
 
 # ---------------------------------------------------------------------
@@ -336,30 +470,86 @@ def build_gtk4_video_encoding_page(
     PREVIEW_CANVAS_H = 234
 
     init_prof = CalibrationManager.load()
-    init_tier_key = normalize_tape_tier(init_prof.tape_type)
+    cal_tier_key = normalize_tape_tier(init_prof.tape_type)
+    saved_prefs, loaded_from_disk = load_nbsc_encode_prefs(app, fallback_tape_type=cal_tier_key)
+
+    init_tier_key = normalize_tape_tier(saved_prefs.get("tape_type", cal_tier_key))
     init_tier = get_tier_limits(init_tier_key)
     all_preset_objs = [NBSC_PRESETS[k] for k in PRESET_ORDER]
-    init_preset_key = recommend_safe_preset(all_preset_objs, init_tier_key, audio_mode="vbi_video_first")
+
+    eff_init_override = (
+        bool(saved_prefs.get("override_empirical_limits", False) or initial_override)
+        if loaded_from_disk
+        else bool(initial_override)
+    )
+    init_preset_key = str(saved_prefs.get("preset_key", "") or "")
+    if init_preset_key and init_preset_key not in PRESET_ORDER:
+        init_preset_key = ""
+
+    init_w = int(saved_prefs.get("width", 80))
+    init_h = int(saved_prefs.get("height", 60))
+    init_fps = float(saved_prefs.get("target_fps", 15.0))
+    init_ch = 2 if int(saved_prefs.get("channels", 1)) >= 2 else 1
+    init_bw_lo = float(saved_prefs.get("bw_low_hz", get_default_bandwidth_hz(init_tier_key)[0]))
+    init_bw_hi = float(saved_prefs.get("bw_high_hz", get_default_bandwidth_hz(init_tier_key)[1]))
+    init_bw_custom = bool(saved_prefs.get("bw_custom", False))
+    init_movie_res = str(saved_prefs.get("movie_res_mode", "auto") or "auto").strip().lower()
+    if init_movie_res not in MOVIE_RES_ORDER:
+        init_movie_res = "auto"
+
+    init_movie_mode = bool(saved_prefs.get("movie_mode", False))
+    init_movie_ch2 = bool(init_movie_mode and saved_prefs.get("movie_detail_ch2", False))
+    init_audio_mode = str(saved_prefs.get("audio_mode", "vbi_video_first"))
+    init_vbi_key = str(saved_prefs.get("vbi_audio_key", init_tier.default_vbi_key))
+    init_movie_audio_mode = normalize_movie_audio_mode(saved_prefs.get("movie_audio_mode", MOVIE_AUDIO_DEFAULT))
+    init_vbi_labels = (
+        [MOVIE_AUDIO_LABELS[k] for k in MOVIE_AUDIO_ORDER]
+        if init_movie_mode
+        else _format_vbi_labels(init_tier_key, eff_init_override)
+    )
+    init_preset_labels = _format_preset_labels(
+        init_tier_key,
+        init_audio_mode,
+        eff_init_override,
+        vbi_audio_key=init_vbi_key,
+        bw_low_hz=init_bw_lo,
+        bw_high_hz=init_bw_hi,
+    )
 
     state: Dict[str, Any] = {
         "tape_type": init_tier_key,
-        "audio_mode": "vbi_video_first",
+        "audio_mode": init_audio_mode,
         "preset_key": init_preset_key,
-        "vbi_key": init_tier.default_vbi_key,
-        "override": bool(initial_override),
+        "width": init_w,
+        "height": init_h,
+        "target_fps": init_fps,
+        "channels": init_ch,
+        "bw_low_hz": init_bw_lo,
+        "bw_high_hz": init_bw_hi,
+        "bw_custom": init_bw_custom,
+        "vbi_key": init_vbi_key,
+        "override": eff_init_override,
+        "movie_res_mode": init_movie_res,
+        "movie_audio_mode": init_movie_audio_mode,
+        "vbi_dd_is_movie": init_movie_mode,
+        "vbi_dd_labels": tuple(init_vbi_labels),
+        "preset_dd_labels": tuple(init_preset_labels),
+        "prev_movie_mode": init_movie_mode,
         "media": [],
         "videos": [],
         "images": [],
         "wavs": [],
         "syncing": False,
         "last_allowed": True,
+        "last_physics": {},
+        "last_advisory": [],
         "alive": True,
         "preview_gen": 0,
         "preview_timer_id": None,
         "preview_src_key": None,
         "preview_raw_surface": None,
         "preview_crushed_surface": None,
-        "preview_dims": (NBSC_PRESETS[init_preset_key].width, NBSC_PRESETS[init_preset_key].height),
+        "preview_dims": (init_w, init_h),
         "preview_src_label": "Example: Built-in Test Bars",
     }
 
@@ -404,7 +594,6 @@ def build_gtk4_video_encoding_page(
     v_enc.add_css_class("card-panel")
     scroll.set_child(v_enc)
 
-    # Top horizontal split: left controls column + right fixed preview card
     top_split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
     top_split.set_hexpand(True)
     top_split.set_valign(Gtk.Align.START)
@@ -423,8 +612,8 @@ def build_gtk4_video_encoding_page(
 
     sub_lbl = Gtk.Label(
         label=(
-            "Encode videos or still images to NBSC+ analog tape audio with databank-derived "
-            "tape-tier ceilings and non-blocking empirical safety guards."
+            "Set freeform [Width x Height], [Target FPS], [Channels], and deck [Low Hz – High Hz] "
+            "bandwidth with live achievable FPS telemetry and automatic settings memory."
         ),
         xalign=0,
     )
@@ -447,9 +636,16 @@ def build_gtk4_video_encoding_page(
     enc_card.set_hexpand(False)
     enc_card.set_halign(Gtk.Align.START)
 
-    enc_hdr = Gtk.Label(label="ENCODE SOURCE, TAPE TIER & PRESET", xalign=0)
+    enc_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    enc_hdr = Gtk.Label(label="ENCODE SOURCE, FREEFORM GEOMETRY & BANDWIDTH", xalign=0)
     enc_hdr.add_css_class("sub-card-title")
-    enc_card.append(enc_hdr)
+    enc_hdr.set_hexpand(True)
+    enc_hdr_row.append(enc_hdr)
+    btn_reset_defaults = Gtk.Button(label="Reset to Defaults")
+    btn_reset_defaults.add_css_class("secondary-btn")
+    btn_reset_defaults.set_tooltip_text("Restore default NBSC+ resolution, FPS, channels, and deck bandwidth")
+    enc_hdr_row.append(btn_reset_defaults)
+    enc_card.append(enc_hdr_row)
 
     # Source Media Picker + Self-Sufficient Import
     src_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -483,6 +679,19 @@ def build_gtk4_video_encoding_page(
     tier_row.append(btn_mode_split)
     enc_card.append(tier_row)
 
+    movie_audio_hint_lbl = Gtk.Label(
+        label=(
+            "Movie Mode Audio: controlled by 'Movie Audio (FDM)' in Advanced below "
+            "(or muted when 'Ch2 Extra Detail' is checked)."
+        ),
+        xalign=0,
+    )
+    movie_audio_hint_lbl.add_css_class("muted-text")
+    movie_audio_hint_lbl.set_wrap(True)
+    movie_audio_hint_lbl.set_max_width_chars(88)
+    movie_audio_hint_lbl.set_visible(init_movie_mode)
+    enc_card.append(movie_audio_hint_lbl)
+
     # Empirical Boundary Banner
     tier_cap_lbl = Gtk.Label(label="", xalign=0)
     tier_cap_lbl.add_css_class("muted-text")
@@ -491,57 +700,198 @@ def build_gtk4_video_encoding_page(
     tier_cap_lbl.set_max_width_chars(88)
     enc_card.append(tier_cap_lbl)
 
-    # Preset Primary Selector (label above dropdown for exact width parity)
-    enc_card.append(Gtk.Label(label="NBSC+ Preset:", xalign=0))
-    nbsc_preset_dd = Gtk.DropDown(
-        model=Gtk.StringList.new(_format_preset_labels(init_tier_key, "vbi_video_first", bool(initial_override)))
+    # Primary Freeform [Width] x [Height] | [Target FPS] | [Channels] Controls
+    free_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    free_row.set_halign(Gtk.Align.START)
+
+    width_spin = Gtk.SpinButton.new_with_range(32, 384, 8)
+    width_spin.set_value(float(init_w))
+    width_spin.add_css_class("telemetry-mono")
+    free_row.append(_make_adv_field("Width (px)", width_spin))
+
+    height_spin = Gtk.SpinButton.new_with_range(24, 320, 4)
+    height_spin.set_value(float(init_h))
+    height_spin.add_css_class("telemetry-mono")
+    free_row.append(_make_adv_field("Height (px)", height_spin))
+
+    fps_spin = Gtk.SpinButton.new_with_range(0.5, 30.0, 1.0)
+    fps_spin.set_digits(1)
+    fps_spin.set_value(float(init_fps))
+    fps_spin.add_css_class("telemetry-mono")
+    free_row.append(_make_adv_field("Target FPS", fps_spin))
+
+    ch_pill_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+    btn_ch_mono = Gtk.Button(label="Mono (1ch)")
+    btn_ch_stereo = Gtk.Button(label="Stereo (2ch)")
+    btn_ch_mono.add_css_class("cat-pill-active")
+    btn_ch_stereo.add_css_class("cat-pill-btn")
+    ch_pill_box.append(btn_ch_mono)
+    ch_pill_box.append(btn_ch_stereo)
+    free_row.append(_make_adv_field("Channels", ch_pill_box))
+    enc_card.append(free_row)
+
+    # Custom Deck Bandwidth Range: [Low Hz] – [High Hz] + Tier Safe Reference
+    bw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    bw_row.set_halign(Gtk.Align.START)
+
+    bw_low_spin = Gtk.SpinButton.new_with_range(10, 400, 5)
+    bw_low_spin.set_value(float(init_bw_lo))
+    bw_low_spin.add_css_class("telemetry-mono")
+    bw_row.append(_make_adv_field("Low Hz (HPF)", bw_low_spin))
+
+    bw_high_spin = Gtk.SpinButton.new_with_range(2000, 22000, 250)
+    bw_high_spin.set_value(float(init_bw_hi))
+    bw_high_spin.add_css_class("telemetry-mono")
+    bw_row.append(_make_adv_field("High Hz (LPF)", bw_high_spin))
+
+    btn_match_tier_bw = Gtk.Button(label="Match Tape Default")
+    btn_match_tier_bw.add_css_class("secondary-btn")
+    btn_match_tier_bw.set_valign(Gtk.Align.END)
+    bw_row.append(btn_match_tier_bw)
+
+    bw_ref_lbl = Gtk.Label(label=format_default_bandwidth_label(init_tier_key), xalign=0)
+    bw_ref_lbl.add_css_class("muted-text")
+    bw_ref_lbl.add_css_class("telemetry-mono")
+    bw_ref_lbl.set_valign(Gtk.Align.END)
+    bw_ref_lbl.set_wrap(True)
+    bw_ref_lbl.set_max_width_chars(46)
+    bw_row.append(bw_ref_lbl)
+    enc_card.append(bw_row)
+
+    # Honest Live Physics Readout + Non-Blocking Trade-Off / Bandwidth Warnings
+    physics_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+    physics_box.add_css_class("dev-panel")
+    physics_lbl = Gtk.Label(label="", xalign=0)
+    physics_lbl.add_css_class("telemetry-mono")
+    physics_lbl.set_wrap(True)
+    physics_lbl.set_max_width_chars(88)
+    physics_box.append(physics_lbl)
+
+    advisory_lbl = Gtk.Label(label="", xalign=0)
+    advisory_lbl.add_css_class("dcd-warning-banner")
+    advisory_lbl.set_wrap(True)
+    advisory_lbl.set_max_width_chars(88)
+    advisory_lbl.set_visible(False)
+    physics_box.append(advisory_lbl)
+    enc_card.append(physics_box)
+
+    # Secondary / Optional Quick-Fill Preset Selector
+    enc_card.append(Gtk.Label(label="Quick-Fill Preset (Optional):", xalign=0))
+    nbsc_preset_dd = Gtk.DropDown(model=Gtk.StringList.new(init_preset_labels))
+    nbsc_preset_dd.set_selected(
+        (PRESET_ORDER.index(init_preset_key) + 1) if init_preset_key in PRESET_ORDER else 0
     )
-    nbsc_preset_dd.set_selected(PRESET_ORDER.index(init_preset_key))
     _configure_capped_dropdown(nbsc_preset_dd, DROPDOWN_W, max_chars=74)
     enc_card.append(nbsc_preset_dd)
 
     # Progressive disclosure drawer for advanced sync, video flags, VBI audio & tape sim
     adv_expander = Gtk.Expander(label="Advanced Encoding, Sync & Tape Simulation Parameters")
-    adv_expander.set_expanded(False)
+    adv_expander.set_expanded(init_movie_mode)
     adv_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     adv_box.set_margin_top(6)
 
     flags_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
     nbsc_color_chk = Gtk.CheckButton(label="NTSC Color")
-    nbsc_color_chk.set_active(True)
+    nbsc_color_chk.set_active(bool(saved_prefs.get("color", True)))
     flags_row.append(nbsc_color_chk)
 
-    autocrop_chk = Gtk.CheckButton(label="Auto-Crop Black Bars (cropdetect)")
-    autocrop_chk.set_active(False)
+    autocrop_chk = Gtk.CheckButton(label="Auto-Crop Black Bars")
+    autocrop_chk.set_active(bool(saved_prefs.get("auto_crop_black_bars", False)))
     flags_row.append(autocrop_chk)
 
     autorot_chk = Gtk.CheckButton(label="Auto-Rotate Vertical (9:16)")
-    autorot_chk.set_active(True)
+    autorot_chk.set_active(bool(saved_prefs.get("auto_rotate_vertical", True)))
     flags_row.append(autorot_chk)
+
+    override_chk = Gtk.CheckButton(label="Override Limits")
+    override_chk.set_active(eff_init_override)
+    flags_row.append(override_chk)
     adv_box.append(flags_row)
+
+    movie_flags_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    movie_mode_chk = Gtk.CheckButton(label="Movie Mode (Lookahead + ROI Checkerboard)")
+    movie_mode_chk.set_active(bool(saved_prefs.get("movie_mode", False)))
+    movie_mode_chk.set_tooltip_text(
+        "Asymmetric Movie Mode: enables Auto-Crop, porch >= 5, automatic vertical blend on decode, and 2x horizontal ROI checkerboarding."
+    )
+    movie_flags_row.append(movie_mode_chk)
+
+    movie_ch2_chk = Gtk.CheckButton(label="Ch2 Extra Detail (Silent / Hi-Res)")
+    movie_ch2_chk.set_active(bool(saved_prefs.get("movie_detail_ch2", False)))
+    movie_ch2_chk.set_sensitive(bool(movie_mode_chk.get_active()))
+    movie_flags_row.append(movie_ch2_chk)
+
+    movie_restore_dar_chk = Gtk.CheckButton(label="Restore DAR on Decode (Bicubic Vertical)")
+    movie_restore_dar_chk.set_active(bool(saved_prefs.get("movie_restore_dar", True)))
+    movie_restore_dar_chk.set_tooltip_text(
+        "Upscale vertical height with Catmull-Rom bicubic interpolation on decode (e.g. 160x60 -> 160x90 or 160x68)."
+    )
+    movie_flags_row.append(movie_restore_dar_chk)
+    adv_box.append(movie_flags_row)
+
+    movie_res_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    movie_res_dd = Gtk.DropDown(
+        model=Gtk.StringList.new([MOVIE_RES_LABELS[k] for k in MOVIE_RES_ORDER])
+    )
+    movie_res_dd.set_selected(
+        MOVIE_RES_ORDER.index(state["movie_res_mode"])
+        if state["movie_res_mode"] in MOVIE_RES_ORDER
+        else 0
+    )
+    _configure_capped_dropdown(movie_res_dd, 360, max_chars=46)
+    movie_res_dd.set_sensitive(bool(movie_mode_chk.get_active()))
+    movie_res_row.append(_make_adv_field("Movie Resolution", movie_res_dd))
+    adv_box.append(movie_res_row)
 
     adv_dd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     nbsc_sim_keys = list(TAPE_SIM_PROFILES)
     nbsc_sim_dd = Gtk.DropDown(model=Gtk.StringList.new(nbsc_sim_keys))
-    nbsc_sim_dd.set_selected(0)
-    _configure_capped_dropdown(nbsc_sim_dd, 175, max_chars=20)
+    init_sim = str(saved_prefs.get("tape_sim_profile", "clean"))
+    nbsc_sim_dd.set_selected(nbsc_sim_keys.index(init_sim) if init_sim in nbsc_sim_keys else 0)
+    _configure_capped_dropdown(nbsc_sim_dd, 155, max_chars=18)
     adv_dd_row.append(_make_adv_field("Tape Sim", nbsc_sim_dd))
 
     nbsc_mode_keys = list(ENCODING_MODE_KEYS)
     nbsc_mode_dd = Gtk.DropDown(
         model=Gtk.StringList.new([ENCODING_MODE_MAP[k] for k in nbsc_mode_keys])
     )
-    init_enc_mode = init_prof.encoding_target_mode if init_prof.encoding_target_mode in nbsc_mode_keys else init_tier.default_encoding_mode
+    pref_enc_mode = str(saved_prefs.get("encoding_mode", ""))
+    init_enc_mode = (
+        pref_enc_mode
+        if pref_enc_mode in nbsc_mode_keys
+        else (init_prof.encoding_target_mode if init_prof.encoding_target_mode in nbsc_mode_keys else init_tier.default_encoding_mode)
+    )
     nbsc_mode_dd.set_selected(nbsc_mode_keys.index(init_enc_mode))
-    _configure_capped_dropdown(nbsc_mode_dd, 270, max_chars=30)
+    _configure_capped_dropdown(nbsc_mode_dd, 240, max_chars=26)
     adv_dd_row.append(_make_adv_field("Encoding Target", nbsc_mode_dd))
 
     vbi_keys = tuple(item[0] for item in VBI_AUDIO_OPTIONS)
-    vbi_dd = Gtk.DropDown(model=Gtk.StringList.new(_format_vbi_labels(init_tier_key, bool(initial_override))))
-    vbi_dd.set_selected(vbi_keys.index(init_tier.default_vbi_key))
-    _configure_capped_dropdown(vbi_dd, 240, max_chars=26)
-    adv_dd_row.append(_make_adv_field("VBI Audio", vbi_dd))
+    vbi_dd = Gtk.DropDown(model=Gtk.StringList.new(init_vbi_labels))
+    if init_movie_mode:
+        vbi_dd.set_selected(MOVIE_AUDIO_ORDER.index(state["movie_audio_mode"]))
+        vbi_dd.set_sensitive(not init_movie_ch2)
+    else:
+        vbi_dd.set_selected(vbi_keys.index(state["vbi_key"]) if state["vbi_key"] in vbi_keys else 0)
+        vbi_dd.set_sensitive(init_audio_mode == "vbi_video_first")
+    _configure_capped_dropdown(vbi_dd, 265, max_chars=32)
+    vbi_field_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+    vbi_field_box.set_valign(Gtk.Align.START)
+    vbi_lbl_gtk = Gtk.Label(
+        label="Movie Audio (FDM)" if init_movie_mode else "VBI Audio",
+        xalign=0,
+    )
+    vbi_lbl_gtk.add_css_class("adv-field-label")
+    vbi_field_box.append(vbi_lbl_gtk)
+    vbi_field_box.append(vbi_dd)
+    adv_dd_row.append(vbi_field_box)
     adv_box.append(adv_dd_row)
+
+    sig_ids: Dict[str, Optional[int]] = {
+        "vbi": None,
+        "preset": None,
+        "tape": None,
+        "movie_res": None,
+    }
 
     def _max_duration_opt() -> Optional[float]:
         val = float(max_dur_spin.get_value())
@@ -549,31 +899,31 @@ def build_gtk4_video_encoding_page(
 
     adv_num_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
     max_dur_spin = Gtk.SpinButton.new_with_range(0, 7200, 5)
-    max_dur_spin.set_value(0)
+    max_dur_spin.set_value(float(saved_prefs.get("max_duration_sec", 0) or 0))
     max_dur_spin.set_tooltip_text("Optional trim limit in seconds (0 = full input video duration)")
     max_dur_spin.add_css_class("telemetry-mono")
     adv_num_row.append(_make_adv_field("Max Dur (s, 0=Full)", max_dur_spin))
 
     hs_spin = Gtk.SpinButton.new_with_range(
-        4 if initial_override else init_tier.min_hs_samples,
+        4 if eff_init_override else init_tier.min_hs_samples,
         30,
         2,
     )
-    hs_spin.set_value(float(init_tier.default_hs_samples))
+    hs_spin.set_value(float(saved_prefs.get("hs_samples", init_tier.default_hs_samples)))
     hs_spin.add_css_class("telemetry-mono")
     adv_num_row.append(_make_adv_field("H-Sync (smp)", hs_spin))
 
     porch_spin = Gtk.SpinButton.new_with_range(
-        2 if initial_override else init_tier.min_porch_samples,
+        2 if eff_init_override else init_tier.min_porch_samples,
         15,
         1,
     )
-    porch_spin.set_value(float(init_tier.default_porch_samples))
+    porch_spin.set_value(float(saved_prefs.get("porch_samples", init_tier.default_porch_samples)))
     porch_spin.add_css_class("telemetry-mono")
     adv_num_row.append(_make_adv_field("Porch (smp)", porch_spin))
 
-    cap_db_spin = Gtk.SpinButton.new_with_range(-24, 0 if initial_override else int(init_tier.audio_cap_db), 1)
-    cap_db_spin.set_value(float(init_tier.audio_cap_db))
+    cap_db_spin = Gtk.SpinButton.new_with_range(-24, 0 if eff_init_override else int(init_tier.audio_cap_db), 1)
+    cap_db_spin.set_value(float(saved_prefs.get("audio_cap_db", init_tier.audio_cap_db)))
     cap_db_spin.add_css_class("telemetry-mono")
     adv_num_row.append(_make_adv_field("Audio Cap (dB)", cap_db_spin))
     adv_box.append(adv_num_row)
@@ -605,7 +955,7 @@ def build_gtk4_video_encoding_page(
     mid_spacer = Gtk.Box()
     mid_spacer.set_hexpand(True)
 
-    # Top-Right Zero-Reflow Preset Resolution Preview Box
+    # Top-Right Zero-Reflow Resolution Preview Box
     preview_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     preview_card.add_css_class("nbsc-preview-card")
     preview_card.set_size_request(PREVIEW_OUTER_W, PREVIEW_OUTER_H)
@@ -615,7 +965,7 @@ def build_gtk4_video_encoding_page(
     preview_card.set_valign(Gtk.Align.START)
 
     preview_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-    preview_hdr_lbl = Gtk.Label(label="PRESET RESOLUTION PREVIEW", xalign=0)
+    preview_hdr_lbl = Gtk.Label(label="RESOLUTION PREVIEW", xalign=0)
     preview_hdr_lbl.add_css_class("sub-card-title")
     preview_hdr_lbl.set_hexpand(True)
     preview_aspect_lbl = Gtk.Label(label="4:3", xalign=1.0)
@@ -744,22 +1094,98 @@ def build_gtk4_video_encoding_page(
 
     def _current_preset_key() -> str:
         idx = int(nbsc_preset_dd.get_selected())
-        return PRESET_ORDER[idx] if 0 <= idx < len(PRESET_ORDER) else state["preset_key"]
+        if idx <= 0 or (idx - 1) >= len(PRESET_ORDER):
+            return ""
+        return PRESET_ORDER[idx - 1]
 
     def _current_vbi_key() -> str:
+        if state.get("vbi_dd_is_movie", False):
+            return state["vbi_key"]
         idx = int(vbi_dd.get_selected())
         return vbi_keys[idx] if 0 <= idx < len(vbi_keys) else state["vbi_key"]
 
+    def _current_sim_key() -> str:
+        idx = int(nbsc_sim_dd.get_selected())
+        return nbsc_sim_keys[idx] if 0 <= idx < len(nbsc_sim_keys) else "clean"
+
+    def _current_enc_mode() -> str:
+        idx = int(nbsc_mode_dd.get_selected())
+        return nbsc_mode_keys[idx] if 0 <= idx < len(nbsc_mode_keys) else "hifi"
+
+    def _persist_current_prefs() -> None:
+        if state.get("booting"):
+            return
+        save_nbsc_encode_prefs(
+            {
+                "preset_key": state["preset_key"],
+                "width": int(state["width"]),
+                "height": int(state["height"]),
+                "target_fps": float(state["target_fps"]),
+                "channels": int(state["channels"]),
+                "tape_type": state["tape_type"],
+                "audio_mode": state["audio_mode"],
+                "vbi_audio_key": state["vbi_key"],
+                "bw_low_hz": float(state["bw_low_hz"]),
+                "bw_high_hz": float(state["bw_high_hz"]),
+                "bw_custom": bool(state["bw_custom"]),
+                "hs_samples": int(round(hs_spin.get_value())),
+                "porch_samples": int(round(porch_spin.get_value())),
+                "audio_cap_db": float(cap_db_spin.get_value()),
+                "encoding_mode": _current_enc_mode(),
+                "color": bool(nbsc_color_chk.get_active()),
+                "auto_crop_black_bars": bool(autocrop_chk.get_active()),
+                "auto_rotate_vertical": bool(autorot_chk.get_active()),
+                "tape_sim_profile": _current_sim_key(),
+                "override_empirical_limits": bool(state["override"]),
+                "max_duration_sec": int(round(max_dur_spin.get_value())),
+                "movie_mode": bool(movie_mode_chk.get_active()),
+                "movie_detail_ch2": bool(movie_ch2_chk.get_active()),
+                "movie_res_mode": str(state["movie_res_mode"]),
+                "movie_restore_dar": bool(movie_restore_dar_chk.get_active()),
+                "movie_audio_mode": str(state["movie_audio_mode"]),
+            },
+            app,
+        )
+
+    def _resolve_movie_eval_geom(tk_key: str) -> Tuple[int, int, bool, Optional[float]]:
+        sel_path = _selected_src_media()
+        raw_surf = state.get("preview_raw_surface") if (sel_path and sel_path == state.get("preview_src_key")) else None
+        sw = int(raw_surf.get_width()) if raw_surf is not None else 16
+        sh = int(raw_surf.get_height()) if raw_surf is not None else 9
+        tx_w, eff_h, is_scope = resolve_movie_resolution(
+            state["movie_res_mode"],
+            sw,
+            sh,
+            tape_type=tk_key,
+            custom_w=int(state["width"]),
+            custom_h=int(state["height"]),
+        )
+        src_dar = (float(sw) / float(max(1, sh))) if raw_surf is not None else None
+        return int(tx_w), int(eff_h), bool(is_scope), src_dar
+
     def _render_preview_now() -> None:
-        preset = NBSC_PRESETS.get(state["preset_key"], NBSC_PRESETS[init_preset_key])
         color = bool(nbsc_color_chk.get_active())
         auto_rot = bool(autorot_chk.get_active())
         sel_path = _selected_src_media()
         raw_surf = state.get("preview_raw_surface") if (sel_path and sel_path == state.get("preview_src_key")) else None
 
+        phys = state.get("last_physics") or {}
+        if bool(movie_mode_chk.get_active()):
+            req_w = max(16, int(phys.get("output_width", int(state["width"]) * 2)))
+            if bool(movie_restore_dar_chk.get_active()):
+                req_h = max(16, int(phys.get("dar_height", phys.get("height", state["height"]))))
+            else:
+                req_h = max(16, int(phys.get("height", state["height"])))
+        else:
+            req_w = max(16, int(state["width"]))
+            req_h = max(16, int(state["height"]))
+        ach_fps = float(phys.get("encoded_fps", state["target_fps"]))
+        eff_ch = int(phys.get("channels", state["channels"]))
+
         if raw_surf is not None:
-            tw, th, aspect_tag = _compute_preview_dims(
-                preset,
+            tw, th, aspect_tag = _compute_freeform_preview_dims(
+                req_w,
+                req_h,
                 int(raw_surf.get_width()),
                 int(raw_surf.get_height()),
                 auto_rot,
@@ -767,7 +1193,7 @@ def build_gtk4_video_encoding_page(
             crushed = _crush_surface_to_preset(raw_surf, tw, th, color)
             src_caption = f"Source: {os.path.basename(sel_path)}"
         else:
-            tw, th, aspect_tag = int(preset.width), int(preset.height), "4:3"
+            tw, th, aspect_tag = req_w, req_h, _classify_aspect_str(req_w, req_h)
             surf = cairo.ImageSurface(cairo.FORMAT_RGB24, tw, th)
             stride = surf.get_stride()
             buf = _generate_reference_bars_bgra(tw, th, color=color, stride=stride)
@@ -781,9 +1207,9 @@ def build_gtk4_video_encoding_page(
             else:
                 src_caption = "Example: Built-in Test Bars"
 
-        ch_lbl = "Stereo" if int(preset.channels) == 2 else "Mono"
+        ch_lbl = "Stereo" if eff_ch == 2 else "Mono"
         col_lbl = "NTSC Color" if color else "B&W"
-        fps_str = f"{preset.fps:.1f}".rstrip("0").rstrip(".")
+        fps_str = f"{ach_fps:.2f}".rstrip("0").rstrip(".")
         state["preview_crushed_surface"] = crushed
         state["preview_dims"] = (tw, th)
         state["preview_src_label"] = src_caption
@@ -829,7 +1255,10 @@ def build_gtk4_video_encoding_page(
                     if state["alive"] and req_gen == state["preview_gen"]:
                         state["preview_src_key"] = sel_path
                         state["preview_raw_surface"] = surf
-                        _render_preview_now()
+                        if bool(movie_mode_chk.get_active()):
+                            _update_policy_ui(repopulate_models=False, save_prefs=False)
+                        else:
+                            _render_preview_now()
                     return False
 
                 if state["alive"]:
@@ -853,7 +1282,99 @@ def build_gtk4_video_encoding_page(
 
     scroll.connect("destroy", _on_destroy)
 
-    def _update_policy_ui(repopulate_models: bool = False) -> None:
+    def _sync_dropdown_model(
+        dd: Any,
+        sig_key: str,
+        new_labels: Sequence[str],
+        target_idx: int,
+        cache_key: str,
+    ) -> None:
+        labels_tuple = tuple(new_labels)
+        if not labels_tuple:
+            return
+        idx_clamped = max(0, min(len(labels_tuple) - 1, int(target_idx)))
+        sid = sig_ids.get(sig_key)
+        if state.get(cache_key) == labels_tuple:
+            if int(dd.get_selected()) != idx_clamped:
+                if sid is not None:
+                    dd.handler_block(sid)
+                dd.freeze_notify()
+                try:
+                    dd.set_selected(idx_clamped)
+                finally:
+                    dd.thaw_notify()
+                    if sid is not None:
+                        dd.handler_unblock(sid)
+            return
+
+        if sid is not None:
+            dd.handler_block(sid)
+        dd.freeze_notify()
+        try:
+            dd.set_model(Gtk.StringList.new(list(labels_tuple)))
+            dd.set_selected(idx_clamped)
+            state[cache_key] = labels_tuple
+        finally:
+            dd.thaw_notify()
+            if sid is not None:
+                dd.handler_unblock(sid)
+
+    def _select_dropdown_index(dd: Any, sig_key: str, target_idx: int) -> None:
+        sid = sig_ids.get(sig_key)
+        idx_clamped = max(0, int(target_idx))
+        if int(dd.get_selected()) == idx_clamped:
+            return
+        if sid is not None:
+            dd.handler_block(sid)
+        dd.freeze_notify()
+        try:
+            dd.set_selected(idx_clamped)
+        finally:
+            dd.thaw_notify()
+            if sid is not None:
+                dd.handler_unblock(sid)
+
+    def _ensure_movie_audio_dropdown_synced(*_a: Any) -> None:
+        is_mov_on = bool(movie_mode_chk.get_active())
+        is_mov_ch2 = bool(is_mov_on and movie_ch2_chk.get_active())
+        tk_key = state["tape_type"]
+        override = bool(state["override"])
+        a_mode = state["audio_mode"]
+        expected_labels = (
+            tuple(MOVIE_AUDIO_LABELS[k] for k in MOVIE_AUDIO_ORDER)
+            if is_mov_on
+            else tuple(_format_vbi_labels(tk_key, override))
+        )
+        expected_lbl = "Movie Audio (FDM)" if is_mov_on else "VBI Audio"
+        model = vbi_dd.get_model()
+        actual_labels = (
+            tuple(model.get_string(i) for i in range(model.get_n_items()))
+            if model is not None
+            else ()
+        )
+        if is_mov_on:
+            cur_ma = normalize_movie_audio_mode(state["movie_audio_mode"])
+            state["movie_audio_mode"] = cur_ma
+            target_idx = MOVIE_AUDIO_ORDER.index(cur_ma)
+            vbi_dd.set_sensitive(not is_mov_ch2)
+        else:
+            cur_vk = state["vbi_key"]
+            target_idx = vbi_keys.index(cur_vk) if cur_vk in vbi_keys else 0
+            vbi_dd.set_sensitive(a_mode == "vbi_video_first")
+
+        if (
+            state.get("vbi_dd_is_movie") != is_mov_on
+            or vbi_lbl_gtk.get_text() != expected_lbl
+            or actual_labels != expected_labels
+        ):
+            vbi_lbl_gtk.set_text(expected_lbl)
+            state["vbi_dd_labels"] = ()
+            _sync_dropdown_model(vbi_dd, "vbi", expected_labels, target_idx, "vbi_dd_labels")
+            state["vbi_dd_is_movie"] = is_mov_on
+
+    def _update_policy_ui(repopulate_models: bool = False, save_prefs: bool = True) -> None:
+        if state["syncing"]:
+            return
         state["syncing"] = True
         try:
             tk_key = state["tape_type"]
@@ -861,7 +1382,8 @@ def build_gtk4_video_encoding_page(
             override = bool(state["override"])
             tier = get_tier_limits(tk_key)
 
-            # Badge styling
+            override_chk.set_active(override)
+
             for cls_n in ("cal-badge-active", "cal-badge-bypassed"):
                 cap_badge_lbl.remove_css_class(cls_n)
             if override:
@@ -871,22 +1393,56 @@ def build_gtk4_video_encoding_page(
                 cap_badge_lbl.set_text("EMPIRICAL CAPS: ACTIVE")
                 cap_badge_lbl.add_css_class("cal-badge-active")
 
-            # Audio mode pill styling
             for cls_n in ("cat-pill-active", "cat-pill-btn"):
                 btn_mode_vbi.remove_css_class(cls_n)
                 btn_mode_split.remove_css_class(cls_n)
+                btn_ch_mono.remove_css_class(cls_n)
+                btn_ch_stereo.remove_css_class(cls_n)
+
+            is_mov_on = bool(movie_mode_chk.get_active())
+            is_mov_ch2 = bool(is_mov_on and movie_ch2_chk.get_active())
+
+            btn_mode_vbi.set_sensitive(not is_mov_on)
+            btn_mode_split.set_sensitive(not is_mov_on)
+            if is_mov_on:
+                mov_tip = (
+                    "Movie Mode uses Movie Audio (FDM) in Advanced below (or silent Ch2 Extra Detail). "
+                    "Turn off Movie Mode to switch standard VBI / Channel-Split modes."
+                )
+                btn_mode_vbi.set_tooltip_text(mov_tip)
+                btn_mode_split.set_tooltip_text(mov_tip)
+                if is_mov_ch2:
+                    movie_audio_hint_lbl.set_text(
+                        "Movie Mode Audio: muted ('Ch2 Extra Detail' allocates Ch2 to Hi-Res detail)."
+                    )
+                else:
+                    movie_audio_hint_lbl.set_text(
+                        "Movie Mode Audio: controlled by 'Movie Audio (FDM)' in Advanced below "
+                        "(or muted when 'Ch2 Extra Detail' is checked)."
+                    )
+                movie_audio_hint_lbl.set_visible(True)
+            else:
+                btn_mode_vbi.set_tooltip_text(None)
+                btn_mode_split.set_tooltip_text(None)
+                movie_audio_hint_lbl.set_visible(False)
+
             if a_mode == "vbi_video_first":
                 btn_mode_vbi.add_css_class("cat-pill-active")
                 btn_mode_split.add_css_class("cat-pill-btn")
-                vbi_dd.set_sensitive(True)
             else:
                 btn_mode_vbi.add_css_class("cat-pill-btn")
                 btn_mode_split.add_css_class("cat-pill-active")
-                vbi_dd.set_sensitive(False)
+
+            if int(state["channels"]) >= 2:
+                btn_ch_stereo.add_css_class("cat-pill-active")
+                btn_ch_mono.add_css_class("cat-pill-btn")
+            else:
+                btn_ch_mono.add_css_class("cat-pill-active")
+                btn_ch_stereo.add_css_class("cat-pill-btn")
 
             tier_cap_lbl.set_text(format_tier_summary(tk_key, audio_mode=a_mode, override_limits=override))
+            bw_ref_lbl.set_text(format_default_bandwidth_label(tk_key))
 
-            # Update SpinButton bounds smoothly
             min_hs = 4 if override else tier.min_hs_samples
             min_porch = 2 if override else tier.min_porch_samples
             max_db = 0 if override else int(round(tier.audio_cap_db))
@@ -904,38 +1460,119 @@ def build_gtk4_video_encoding_page(
             cap_db_spin.set_range(-24.0, float(max_db))
             cap_db_spin.set_value(float(db_val))
 
+            width_spin.set_value(float(state["width"]))
+            height_spin.set_value(float(state["height"]))
+            fps_spin.set_value(float(state["target_fps"]))
+            bw_low_spin.set_value(float(state["bw_low_hz"]))
+            bw_high_spin.set_value(float(state["bw_high_hz"]))
+
+            if is_mov_on:
+                vbi_lbl_gtk.set_text("Movie Audio (FDM)")
+                vbi_dd.set_sensitive(not is_mov_ch2)
+                if repopulate_models or (not state.get("vbi_dd_is_movie", False)):
+                    cur_ma = normalize_movie_audio_mode(state["movie_audio_mode"])
+                    state["movie_audio_mode"] = cur_ma
+                    _sync_dropdown_model(
+                        vbi_dd,
+                        "vbi",
+                        [MOVIE_AUDIO_LABELS[k] for k in MOVIE_AUDIO_ORDER],
+                        MOVIE_AUDIO_ORDER.index(cur_ma),
+                        "vbi_dd_labels",
+                    )
+                    state["vbi_dd_is_movie"] = True
+            else:
+                vbi_lbl_gtk.set_text("VBI Audio")
+                vbi_dd.set_sensitive(a_mode == "vbi_video_first")
+                if repopulate_models or state.get("vbi_dd_is_movie", False):
+                    cur_vk = state["vbi_key"]
+                    _sync_dropdown_model(
+                        vbi_dd,
+                        "vbi",
+                        _format_vbi_labels(tk_key, override),
+                        vbi_keys.index(cur_vk) if cur_vk in vbi_keys else 0,
+                        "vbi_dd_labels",
+                    )
+                    state["vbi_dd_is_movie"] = False
+
             if repopulate_models:
-                cur_pk = state["preset_key"]
-                nbsc_preset_dd.set_model(
-                    Gtk.StringList.new(_format_preset_labels(tk_key, a_mode, override))
-                )
-                nbsc_preset_dd.set_selected(PRESET_ORDER.index(cur_pk) if cur_pk in PRESET_ORDER else 0)
-
                 cur_vk = state["vbi_key"]
-                vbi_dd.set_model(Gtk.StringList.new(_format_vbi_labels(tk_key, override)))
-                vbi_dd.set_selected(vbi_keys.index(cur_vk) if cur_vk in vbi_keys else 0)
+                cur_pk = state["preset_key"]
+                _sync_dropdown_model(
+                    nbsc_preset_dd,
+                    "preset",
+                    _format_preset_labels(
+                        tk_key,
+                        a_mode,
+                        override,
+                        vbi_audio_key=cur_vk,
+                        bw_low_hz=float(state["bw_low_hz"]),
+                        bw_high_hz=float(state["bw_high_hz"]),
+                    ),
+                    (PRESET_ORDER.index(cur_pk) + 1) if cur_pk in PRESET_ORDER else 0,
+                    "preset_dd_labels",
+                )
 
-            p_key = _current_preset_key()
             v_key = _current_vbi_key()
-            state["preset_key"] = p_key
             state["vbi_key"] = v_key
+            is_mov_dar = bool(movie_restore_dar_chk.get_active())
+            is_mov_custom = bool(state["movie_res_mode"] == "custom")
+            movie_ch2_chk.set_sensitive(is_mov_on)
+            movie_res_dd.set_sensitive(is_mov_on)
+            width_spin.set_sensitive((not is_mov_on) or is_mov_custom)
+            height_spin.set_sensitive((not is_mov_on) or is_mov_custom)
 
-            eval_res = evaluate_encode_config(
-                preset=NBSC_PRESETS[p_key],
+            if is_mov_on:
+                eff_w, eff_h, eff_scope, eff_src_dar = _resolve_movie_eval_geom(tk_key)
+                if not override and porch_val < 5:
+                    porch_val = 5
+                    porch_spin.set_value(5.0)
+            else:
+                eff_w = int(state["width"])
+                eff_h = int(state["height"])
+                eff_scope = False
+                eff_src_dar = None
+
+            eval_res = evaluate_freeform_encode_config(
+                width=eff_w,
+                height=eff_h,
+                target_fps=float(state["target_fps"]),
+                channels=int(state["channels"]),
+                color=bool(nbsc_color_chk.get_active()),
                 tape_type=tk_key,
                 audio_mode=a_mode,
                 hs_samples=int(round(hs_spin.get_value())),
                 porch_samples=int(round(porch_spin.get_value())),
                 vbi_audio_key=v_key,
                 audio_cap_db=float(cap_db_spin.get_value()),
+                bw_low_hz=float(state["bw_low_hz"]),
+                bw_high_hz=float(state["bw_high_hz"]),
+                encoding_mode=_current_enc_mode(),
                 override_limits=override,
+                movie_mode=is_mov_on,
+                movie_detail_ch2=is_mov_ch2,
+                movie_restore_dar=is_mov_dar,
+                movie_cinemascope=eff_scope,
+                src_dar=eff_src_dar,
+                movie_audio_mode=state["movie_audio_mode"],
             )
+            phys = eval_res["physics"]
+            advisory = eval_res["advisory_warnings"]
             state["last_allowed"] = bool(eval_res["allowed"])
+            state["last_physics"] = phys
+            state["last_advisory"] = list(advisory)
+
+            physics_lbl.set_text(f"LIVE PHYSICS: {phys['summary']}")
+            if advisory:
+                advisory_lbl.set_text(" | ".join(advisory))
+                advisory_lbl.set_visible(True)
+            else:
+                advisory_lbl.set_text("")
+                advisory_lbl.set_visible(False)
 
             if not eval_res["allowed"]:
                 warn_lbl.set_text(
                     "Empirical Limit Exceeded: " + " ".join(eval_res["violations"])
-                    + " Select a safe preset or enable 'Override Empirical Tape Limits (Experimental)' in Settings."
+                    + " Adjust freeform settings, click 'Use Safe Preset', or enable 'Override Limits'."
                 )
                 btn_fix_safe.set_visible(True)
                 warn_box.set_visible(True)
@@ -953,12 +1590,59 @@ def build_gtk4_video_encoding_page(
                 btn_crush_nbsc.set_sensitive(True)
         finally:
             state["syncing"] = False
+        if save_prefs:
+            _persist_current_prefs()
         _render_preview_now()
+
+    def set_preset(preset_key: str) -> None:
+        if preset_key and preset_key in PRESET_ORDER:
+            p = NBSC_PRESETS[preset_key]
+            state["preset_key"] = preset_key
+            state["width"] = int(p.width)
+            state["height"] = int(p.height)
+            state["target_fps"] = float(p.fps)
+            state["channels"] = int(p.channels)
+        else:
+            state["preset_key"] = ""
+        _update_policy_ui(repopulate_models=True)
+
+    def set_resolution(width: int, height: int) -> None:
+        state["width"] = max(32, min(384, int(width)))
+        state["height"] = max(24, min(320, int(height)))
+        state["preset_key"] = ""
+        _update_policy_ui(repopulate_models=True)
+
+    def set_target_fps(fps: float) -> None:
+        state["target_fps"] = round(max(0.5, min(60.0, float(fps))), 2)
+        state["preset_key"] = ""
+        _update_policy_ui(repopulate_models=True)
+
+    def set_channels(channels: int) -> None:
+        state["channels"] = 2 if int(channels) >= 2 else 1
+        state["preset_key"] = ""
+        _update_policy_ui(repopulate_models=True)
+
+    def set_bandwidth(low_hz: float, high_hz: float, custom: bool = True) -> None:
+        lo = max(10.0, min(400.0, float(low_hz)))
+        hi = max(lo + 500.0, min(22000.0, float(high_hz)))
+        state["bw_low_hz"] = round(lo, 1)
+        state["bw_high_hz"] = round(hi, 1)
+        state["bw_custom"] = bool(custom)
+        _update_policy_ui(repopulate_models=True)
+
+    def match_tier_bandwidth(*_a: Any) -> None:
+        def_lo, def_hi = get_default_bandwidth_hz(state["tape_type"])
+        set_bandwidth(def_lo, def_hi, custom=False)
+        set_status(f"Matched deck bandwidth to {TAPE_TIER_SHORT_LABELS[state['tape_type']]}: {def_lo:.0f}–{def_hi:.0f} Hz.")
 
     def set_tape_type(tape_type: str) -> None:
         tk_key = normalize_tape_tier(tape_type)
         state["tape_type"] = tk_key
         tier = get_tier_limits(tk_key)
+        if not state["bw_custom"]:
+            def_lo, def_hi = get_default_bandwidth_hz(tk_key)
+            state["bw_low_hz"] = def_lo
+            state["bw_high_hz"] = def_hi
         state["syncing"] = True
         try:
             tape_dd.set_selected(TAPE_TIER_ORDER.index(tk_key))
@@ -985,6 +1669,7 @@ def build_gtk4_video_encoding_page(
         if state["override"] == new_val:
             return
         state["override"] = new_val
+        _sync_bridge_override(bridge, new_val)
         _update_policy_ui(repopulate_models=True)
 
     def select_safe_preset(*_a: Any) -> None:
@@ -992,7 +1677,12 @@ def build_gtk4_video_encoding_page(
         a_mode = state["audio_mode"]
         tier = get_tier_limits(tk_key)
         safe_pk = recommend_safe_preset(all_preset_objs, tk_key, audio_mode=a_mode)
+        p = NBSC_PRESETS[safe_pk]
         state["preset_key"] = safe_pk
+        state["width"] = int(p.width)
+        state["height"] = int(p.height)
+        state["target_fps"] = float(p.fps)
+        state["channels"] = 1 if a_mode == "channel_split_music_first" else int(p.channels)
         state["vbi_key"] = tier.default_vbi_key
         state["syncing"] = True
         try:
@@ -1002,35 +1692,168 @@ def build_gtk4_video_encoding_page(
         finally:
             state["syncing"] = False
         _update_policy_ui(repopulate_models=True)
-        set_status(f"Applied empirical safe preset '{NBSC_PRESETS[safe_pk].short_label}' for {tier.short_label}.")
+        set_status(f"Applied safe config ({p.width}x{p.height}) for {tier.short_label}.")
+
+    def reset_to_defaults(*_a: Any) -> None:
+        prof = CalibrationManager.load()
+        defs = reset_nbsc_encode_prefs(app, fallback_tape_type=normalize_tape_tier(prof.tape_type))
+        state["tape_type"] = defs["tape_type"]
+        state["audio_mode"] = defs["audio_mode"]
+        state["preset_key"] = defs["preset_key"]
+        state["width"] = int(defs["width"])
+        state["height"] = int(defs["height"])
+        state["target_fps"] = float(defs["target_fps"])
+        state["channels"] = int(defs["channels"])
+        state["bw_low_hz"] = float(defs["bw_low_hz"])
+        state["bw_high_hz"] = float(defs["bw_high_hz"])
+        state["bw_custom"] = False
+        state["vbi_key"] = defs["vbi_audio_key"]
+        state["override"] = bool(defs["override_empirical_limits"])
+        state["movie_res_mode"] = str(defs.get("movie_res_mode", "auto") or "auto")
+        if state["movie_res_mode"] not in MOVIE_RES_ORDER:
+            state["movie_res_mode"] = "auto"
+        state["movie_audio_mode"] = normalize_movie_audio_mode(defs.get("movie_audio_mode", MOVIE_AUDIO_DEFAULT))
+        state["prev_movie_mode"] = bool(defs["movie_mode"])
+        _sync_bridge_override(bridge, state["override"])
+        state["syncing"] = True
+        try:
+            tape_dd.set_selected(TAPE_TIER_ORDER.index(state["tape_type"]))
+            nbsc_color_chk.set_active(bool(defs["color"]))
+            autocrop_chk.set_active(bool(defs["auto_crop_black_bars"]))
+            autorot_chk.set_active(bool(defs["auto_rotate_vertical"]))
+            override_chk.set_active(bool(state["override"]))
+            movie_mode_chk.set_active(bool(defs["movie_mode"]))
+            movie_ch2_chk.set_active(bool(defs["movie_detail_ch2"]))
+            movie_restore_dar_chk.set_active(bool(defs.get("movie_restore_dar", True)))
+            movie_res_dd.set_selected(MOVIE_RES_ORDER.index(state["movie_res_mode"]))
+            nbsc_sim_dd.set_selected(0)
+            if defs["encoding_mode"] in nbsc_mode_keys:
+                nbsc_mode_dd.set_selected(nbsc_mode_keys.index(defs["encoding_mode"]))
+            max_dur_spin.set_value(float(defs["max_duration_sec"]))
+            hs_spin.set_value(float(defs["hs_samples"]))
+            porch_spin.set_value(float(defs["porch_samples"]))
+            cap_db_spin.set_value(float(defs["audio_cap_db"]))
+        finally:
+            state["syncing"] = False
+        _update_policy_ui(repopulate_models=True)
+        set_status("NBSC+ Video Encoding preferences reset to defaults.")
 
     def _on_tape_dd(*_a: Any) -> None:
         if state["syncing"]:
             return
         idx = int(tape_dd.get_selected())
         if 0 <= idx < len(TAPE_TIER_ORDER):
-            set_tape_type(TAPE_TIER_ORDER[idx])
+            tk_key = TAPE_TIER_ORDER[idx]
+            if tk_key == state["tape_type"]:
+                return
+            set_tape_type(tk_key)
             set_status(f"Video Encoding Tape Type: {TAPE_TIER_SHORT_LABELS[state['tape_type']]}")
 
     def _on_preset_dd(*_a: Any) -> None:
         if state["syncing"]:
             return
-        idx = int(nbsc_preset_dd.get_selected())
-        if 0 <= idx < len(PRESET_ORDER):
-            state["preset_key"] = PRESET_ORDER[idx]
-            _update_policy_ui(repopulate_models=False)
+        pk = _current_preset_key()
+        if pk == state["preset_key"]:
+            if not pk:
+                return
+            if pk in PRESET_ORDER:
+                p = NBSC_PRESETS[pk]
+                if (
+                    int(state["width"]) == int(p.width)
+                    and int(state["height"]) == int(p.height)
+                    and abs(float(state["target_fps"]) - float(p.fps)) < 1e-6
+                    and int(state["channels"]) == int(p.channels)
+                ):
+                    return
+        if pk and pk in PRESET_ORDER:
+            p = NBSC_PRESETS[pk]
+            state["preset_key"] = pk
+            state["width"] = int(p.width)
+            state["height"] = int(p.height)
+            state["target_fps"] = float(p.fps)
+            state["channels"] = int(p.channels)
+        else:
+            state["preset_key"] = ""
+        _update_policy_ui(repopulate_models=False)
+
+    def _on_freeform_geom_changed(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        state["width"] = int(round(width_spin.get_value()))
+        state["height"] = int(round(height_spin.get_value()))
+        state["target_fps"] = round(float(fps_spin.get_value()), 2)
+        state["preset_key"] = ""
+        state["syncing"] = True
+        try:
+            _select_dropdown_index(nbsc_preset_dd, "preset", 0)
+        finally:
+            state["syncing"] = False
+        _update_policy_ui(repopulate_models=False)
+
+    def _on_bw_spin_changed(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        lo = float(bw_low_spin.get_value())
+        hi = float(bw_high_spin.get_value())
+        if hi <= lo + 500.0:
+            hi = lo + 500.0
+        state["bw_low_hz"] = round(lo, 1)
+        state["bw_high_hz"] = round(hi, 1)
+        state["bw_custom"] = True
+        _update_policy_ui(repopulate_models=True)
 
     def _on_vbi_dd(*_a: Any) -> None:
         if state["syncing"]:
             return
         idx = int(vbi_dd.get_selected())
-        if 0 <= idx < len(vbi_keys):
-            state["vbi_key"] = vbi_keys[idx]
-            _update_policy_ui(repopulate_models=False)
+        if state.get("vbi_dd_is_movie", False):
+            if 0 <= idx < len(MOVIE_AUDIO_ORDER):
+                new_ma = MOVIE_AUDIO_ORDER[idx]
+                if new_ma == state["movie_audio_mode"]:
+                    return
+                state["movie_audio_mode"] = new_ma
+                _update_policy_ui(repopulate_models=False)
+        elif 0 <= idx < len(vbi_keys):
+            new_vk = vbi_keys[idx]
+            if new_vk == state["vbi_key"]:
+                return
+            state["vbi_key"] = new_vk
+            _update_policy_ui(repopulate_models=True)
 
     def _on_spin_changed(*_a: Any) -> None:
         if state["syncing"]:
             return
+        _update_policy_ui(repopulate_models=False)
+
+    def _on_override_chk_toggled(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        set_override(bool(override_chk.get_active()))
+
+    def _on_movie_mode_toggled(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        is_on = bool(movie_mode_chk.get_active())
+        was_on = bool(state.get("prev_movie_mode", False))
+        state["prev_movie_mode"] = is_on
+        if is_on and not was_on:
+            state["syncing"] = True
+            try:
+                autocrop_chk.set_active(True)
+                if not state["override"] and int(round(porch_spin.get_value())) < 5:
+                    porch_spin.set_value(5.0)
+            finally:
+                state["syncing"] = False
+        _update_policy_ui(repopulate_models=True)
+
+    def _on_movie_res_dd(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        idx = int(movie_res_dd.get_selected())
+        new_res = MOVIE_RES_ORDER[idx] if 0 <= idx < len(MOVIE_RES_ORDER) else "auto"
+        if new_res == state["movie_res_mode"]:
+            return
+        state["movie_res_mode"] = new_res
         _update_policy_ui(repopulate_models=False)
 
     def _update_wav_tag_hint(*_a: Any) -> None:
@@ -1053,7 +1876,7 @@ def build_gtk4_video_encoding_page(
         state["videos"] = videos
         state["images"] = images
         src_labels = [
-            f"[{'VIDEO' if VideoCrusher.is_video_file(p) else 'IMAGE'}] {os.path.basename(p)} ({os.path.getsize(p):,} B)"
+            f"[{_media_kind_tag(p)}] {os.path.basename(p)} ({os.path.getsize(p):,} B)"
             for p in media
         ]
         src_dd.set_model(Gtk.StringList.new(src_labels))
@@ -1074,17 +1897,31 @@ def build_gtk4_video_encoding_page(
         _schedule_source_frame_fetch()
 
     src_dd.connect("notify::selected", lambda *_: _schedule_source_frame_fetch())
-    nbsc_color_chk.connect("toggled", lambda *_: _render_preview_now())
-    autorot_chk.connect("toggled", lambda *_: _render_preview_now())
+    adv_expander.connect("notify::expanded", _ensure_movie_audio_dropdown_synced)
+    nbsc_color_chk.connect("toggled", _on_spin_changed)
+    autocrop_chk.connect("toggled", _on_spin_changed)
+    autorot_chk.connect("toggled", _on_spin_changed)
+    override_chk.connect("toggled", _on_override_chk_toggled)
+    movie_mode_chk.connect("toggled", _on_movie_mode_toggled)
+    movie_ch2_chk.connect("toggled", _on_spin_changed)
+    movie_restore_dar_chk.connect("toggled", _on_spin_changed)
+    sig_ids["movie_res"] = movie_res_dd.connect("notify::selected", _on_movie_res_dd)
+    nbsc_sim_dd.connect("notify::selected", _on_spin_changed)
+    nbsc_mode_dd.connect("notify::selected", _on_spin_changed)
+    max_dur_spin.connect("value-changed", _on_spin_changed)
     nbsc_wav_dd.connect("notify::selected", _update_wav_tag_hint)
 
     def sync_from_calibration(prof: CalibrationProfile) -> None:
         if prof is None:
             return
+        tk_key = normalize_tape_tier(getattr(prof, "tape_type", "type_i"))
+        state["tape_type"] = tk_key
+        if not state["bw_custom"]:
+            def_lo, def_hi = get_default_bandwidth_hz(tk_key)
+            state["bw_low_hz"] = def_lo
+            state["bw_high_hz"] = def_hi
         state["syncing"] = True
         try:
-            tk_key = normalize_tape_tier(getattr(prof, "tape_type", "type_i"))
-            state["tape_type"] = tk_key
             if tk_key in TAPE_TIER_ORDER:
                 tape_dd.set_selected(TAPE_TIER_ORDER.index(tk_key))
             enc_m = getattr(prof, "encoding_target_mode", "hifi")
@@ -1094,32 +1931,39 @@ def build_gtk4_video_encoding_page(
             state["syncing"] = False
         _update_policy_ui(repopulate_models=True)
 
-    tape_dd.connect("notify::selected", _on_tape_dd)
+    sig_ids["tape"] = tape_dd.connect("notify::selected", _on_tape_dd)
     btn_mode_vbi.connect("clicked", lambda *_: (set_audio_mode("vbi_video_first"), set_status("Audio Mode: Video-First (VBI Digital Audio)")))
     btn_mode_split.connect("clicked", lambda *_: (set_audio_mode("channel_split_music_first"), set_status("Audio Mode: Music-First (Channel Split L/R)")))
-    nbsc_preset_dd.connect("notify::selected", _on_preset_dd)
-    vbi_dd.connect("notify::selected", _on_vbi_dd)
+    btn_ch_mono.connect("clicked", lambda *_: set_channels(1))
+    btn_ch_stereo.connect("clicked", lambda *_: set_channels(2))
+    width_spin.connect("value-changed", _on_freeform_geom_changed)
+    height_spin.connect("value-changed", _on_freeform_geom_changed)
+    fps_spin.connect("value-changed", _on_freeform_geom_changed)
+    bw_low_spin.connect("value-changed", _on_bw_spin_changed)
+    bw_high_spin.connect("value-changed", _on_bw_spin_changed)
+    btn_match_tier_bw.connect("clicked", match_tier_bandwidth)
+    btn_reset_defaults.connect("clicked", reset_to_defaults)
+    sig_ids["preset"] = nbsc_preset_dd.connect("notify::selected", _on_preset_dd)
+    sig_ids["vbi"] = vbi_dd.connect("notify::selected", _on_vbi_dd)
     hs_spin.connect("value-changed", _on_spin_changed)
     porch_spin.connect("value-changed", _on_spin_changed)
     cap_db_spin.connect("value-changed", _on_spin_changed)
     btn_fix_safe.connect("clicked", select_safe_preset)
 
-    btn_nbsc_encode.connect(
-        "clicked",
-        lambda *_: bridge.encode_video_nbsc(
+    def _on_click_encode(*_a: Any) -> None:
+        _persist_current_prefs()
+        is_mov = bool(movie_mode_chk.get_active())
+        eff_w, eff_h = (
+            _resolve_movie_eval_geom(state["tape_type"])[:2]
+            if is_mov
+            else (int(state["width"]), int(state["height"]))
+        )
+        bridge.encode_video_nbsc(
             _selected_src_media(),
-            preset=_current_preset_key(),
+            preset=state["preset_key"] or "r10_standard",
             color=bool(nbsc_color_chk.get_active()),
-            tape_sim_profile=(
-                nbsc_sim_keys[nbsc_sim_dd.get_selected()]
-                if nbsc_sim_dd.get_selected() < len(nbsc_sim_keys)
-                else "clean"
-            ),
-            encoding_mode=(
-                nbsc_mode_keys[nbsc_mode_dd.get_selected()]
-                if nbsc_mode_dd.get_selected() < len(nbsc_mode_keys)
-                else "hifi"
-            ),
+            tape_sim_profile=_current_sim_key(),
+            encoding_mode=_current_enc_mode(),
             tape_type=state["tape_type"],
             audio_mode=state["audio_mode"],
             hs_samples=int(round(hs_spin.get_value())),
@@ -1130,22 +1974,34 @@ def build_gtk4_video_encoding_page(
             auto_crop_black_bars=bool(autocrop_chk.get_active()),
             auto_rotate_vertical=bool(autorot_chk.get_active()),
             max_duration_sec=_max_duration_opt(),
-        ),
-    )
-    btn_crush_nbsc.connect(
-        "clicked",
-        lambda *_: bridge.crush_video(
+            custom_width=eff_w,
+            custom_height=eff_h,
+            target_fps=float(state["target_fps"]),
+            channels=int(state["channels"]),
+            bw_low_hz=float(state["bw_low_hz"]),
+            bw_high_hz=float(state["bw_high_hz"]),
+            movie_mode=is_mov,
+            movie_detail_ch2=bool(is_mov and movie_ch2_chk.get_active()),
+            movie_res_mode=str(state["movie_res_mode"]),
+            movie_audio_mode=str(state["movie_audio_mode"]),
+        )
+
+    def _on_click_crush_nbsc(*_a: Any) -> None:
+        _persist_current_prefs()
+        is_mov = bool(movie_mode_chk.get_active())
+        eff_w, eff_h = (
+            _resolve_movie_eval_geom(state["tape_type"])[:2]
+            if is_mov
+            else (int(state["width"]), int(state["height"]))
+        )
+        bridge.crush_video(
             _selected_src_video(),
             get_profile_key(),
             force_monochrome=False,
             auto_nbsc=True,
-            nbsc_preset=_current_preset_key(),
+            nbsc_preset=state["preset_key"] or "r10_standard",
             nbsc_color=bool(nbsc_color_chk.get_active()),
-            nbsc_encoding_mode=(
-                nbsc_mode_keys[nbsc_mode_dd.get_selected()]
-                if nbsc_mode_dd.get_selected() < len(nbsc_mode_keys)
-                else "hifi"
-            ),
+            nbsc_encoding_mode=_current_enc_mode(),
             nbsc_tape_type=state["tape_type"],
             nbsc_audio_mode=state["audio_mode"],
             nbsc_hs_samples=int(round(hs_spin.get_value())),
@@ -1156,9 +2012,27 @@ def build_gtk4_video_encoding_page(
             nbsc_auto_crop=bool(autocrop_chk.get_active()),
             nbsc_auto_rotate_vertical=bool(autorot_chk.get_active()),
             nbsc_max_duration_sec=_max_duration_opt(),
+            nbsc_width=eff_w,
+            nbsc_height=eff_h,
+            nbsc_fps=float(state["target_fps"]),
+            nbsc_channels=int(state["channels"]),
+            nbsc_bw_low_hz=float(state["bw_low_hz"]),
+            nbsc_bw_high_hz=float(state["bw_high_hz"]),
+            nbsc_movie_mode=is_mov,
+            nbsc_movie_detail_ch2=bool(is_mov and movie_ch2_chk.get_active()),
+            nbsc_movie_res_mode=str(state["movie_res_mode"]),
+            nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
+        )
+
+    btn_nbsc_encode.connect("clicked", _on_click_encode)
+    btn_crush_nbsc.connect("clicked", _on_click_crush_nbsc)
+    btn_nbsc_decode.connect(
+        "clicked",
+        lambda *_: bridge.decode_nbsc_wav(
+            _selected_wav(),
+            movie_restore_dar=bool(movie_restore_dar_chk.get_active()),
         ),
     )
-    btn_nbsc_decode.connect("clicked", lambda *_: bridge.decode_nbsc_wav(_selected_wav()))
 
     def _emit_io_log(msg: str) -> None:
         if append_log is not None:
@@ -1283,7 +2157,12 @@ def build_gtk4_video_encoding_page(
     btn_nbsc_exp_wav.connect("clicked", _on_nbsc_export_wav)
     btn_nbsc_exp_mp4.connect("clicked", _on_nbsc_export_mp4)
 
-    _update_policy_ui(repopulate_models=True)
+    state["booting"] = True
+    try:
+        _update_policy_ui(repopulate_models=True, save_prefs=False)
+        _ensure_movie_audio_dropdown_synced()
+    finally:
+        state["booting"] = False
     refresh_media()
     stack.add_named(scroll, "video_encode")
 
@@ -1292,23 +2171,54 @@ def build_gtk4_video_encoding_page(
         "set_override": set_override,
         "set_tape_type": set_tape_type,
         "set_audio_mode": set_audio_mode,
-        "set_preset": lambda pk: (
-            state.__setitem__("preset_key", pk if pk in PRESET_ORDER else state["preset_key"]),
-            _update_policy_ui(repopulate_models=True),
-        ),
+        "set_preset": set_preset,
+        "set_resolution": set_resolution,
+        "set_target_fps": set_target_fps,
+        "set_channels": set_channels,
+        "set_bandwidth": set_bandwidth,
+        "match_tier_bandwidth": match_tier_bandwidth,
+        "reset_to_defaults": reset_to_defaults,
         "sync_from_calibration": sync_from_calibration,
         "select_safe_preset": select_safe_preset,
         "get_state": lambda: {
             "tape_type": state["tape_type"],
             "audio_mode": state["audio_mode"],
             "preset_key": state["preset_key"],
+            "width": int(state["width"]),
+            "height": int(state["height"]),
+            "target_fps": float(state["target_fps"]),
+            "achievable_fps": float((state.get("last_physics") or {}).get("encoded_fps", state["target_fps"])),
+            "bw_sustained_fps": float((state.get("last_physics") or {}).get("bw_sustained_fps", state["target_fps"])),
+            "channels": int(state["channels"]),
+            "bw_low_hz": float(state["bw_low_hz"]),
+            "bw_high_hz": float(state["bw_high_hz"]),
+            "bw_custom": bool(state["bw_custom"]),
             "vbi_key": state["vbi_key"],
             "override": state["override"],
+            "color": bool(nbsc_color_chk.get_active()),
+            "tape_sim_profile": _current_sim_key(),
             "auto_crop_black_bars": bool(autocrop_chk.get_active()),
             "auto_rotate_vertical": bool(autorot_chk.get_active()),
             "max_duration_sec": _max_duration_opt(),
+            "movie_mode": bool(movie_mode_chk.get_active()),
+            "movie_detail_ch2": bool(movie_ch2_chk.get_active()),
+            "movie_res_mode": str(state["movie_res_mode"]),
+            "movie_restore_dar": bool(movie_restore_dar_chk.get_active()),
+            "movie_audio_mode": str(state["movie_audio_mode"]),
+            "vbi_dd_label": vbi_lbl_gtk.get_text(),
+            "vbi_dd_sensitive": bool(vbi_dd.get_sensitive()),
+            "vbi_dd_items": [
+                vbi_dd.get_model().get_string(i)
+                for i in range(vbi_dd.get_model().get_n_items())
+            ],
+            "adv_expanded": bool(adv_expander.get_expanded()),
+            "mode_vbi_sensitive": bool(btn_mode_vbi.get_sensitive()),
+            "mode_split_sensitive": bool(btn_mode_split.get_sensitive()),
             "encode_sensitive": bool(btn_nbsc_encode.get_sensitive()),
             "warn_visible": bool(warn_box.get_visible()),
+            "advisory_visible": bool(advisory_lbl.get_visible()),
+            "advisory_warnings": list(state.get("last_advisory", [])),
+            "physics_text": physics_lbl.get_text(),
             "cap_badge_text": cap_badge_lbl.get_text(),
             "preview_dims": state["preview_dims"],
             "preview_box_req": preview_card.get_size_request(),
@@ -1317,6 +2227,16 @@ def build_gtk4_video_encoding_page(
                 nbsc_preset_dd.get_model().get_string(i)
                 for i in range(nbsc_preset_dd.get_model().get_n_items())
             ],
+        },
+        "widgets": {
+            "movie_mode_chk": movie_mode_chk,
+            "movie_ch2_chk": movie_ch2_chk,
+            "vbi_dd": vbi_dd,
+            "vbi_lbl": vbi_lbl_gtk,
+            "adv_expander": adv_expander,
+            "btn_mode_vbi": btn_mode_vbi,
+            "btn_mode_split": btn_mode_split,
+            "movie_audio_hint_lbl": movie_audio_hint_lbl,
         },
     }
 
@@ -1345,22 +2265,43 @@ def build_tk_video_encoding_page(
     from tkinter import ttk
 
     init_prof = CalibrationManager.load()
-    init_tier_key = normalize_tape_tier(init_prof.tape_type)
+    cal_tier_key = normalize_tape_tier(init_prof.tape_type)
+    saved_prefs, loaded_from_disk = load_nbsc_encode_prefs(app, fallback_tape_type=cal_tier_key)
+    init_tier_key = normalize_tape_tier(saved_prefs.get("tape_type", cal_tier_key))
     init_tier = get_tier_limits(init_tier_key)
     all_preset_objs = [NBSC_PRESETS[k] for k in PRESET_ORDER]
-    init_preset_key = recommend_safe_preset(all_preset_objs, init_tier_key, audio_mode="vbi_video_first")
+
+    eff_init_override = (
+        bool(saved_prefs.get("override_empirical_limits", False) or initial_override)
+        if loaded_from_disk
+        else bool(initial_override)
+    )
+    init_preset_key = str(saved_prefs.get("preset_key", "") or "")
+    if init_preset_key and init_preset_key not in PRESET_ORDER:
+        init_preset_key = ""
+    init_movie_res_tk = str(saved_prefs.get("movie_res_mode", "auto") or "auto").strip().lower()
+    if init_movie_res_tk not in MOVIE_RES_ORDER:
+        init_movie_res_tk = "auto"
 
     state: Dict[str, Any] = {
         "tape_type": init_tier_key,
-        "audio_mode": "vbi_video_first",
+        "audio_mode": str(saved_prefs.get("audio_mode", "vbi_video_first")),
         "preset_key": init_preset_key,
-        "vbi_key": init_tier.default_vbi_key,
-        "override": bool(initial_override),
+        "vbi_key": str(saved_prefs.get("vbi_audio_key", init_tier.default_vbi_key)),
+        "bw_custom": bool(saved_prefs.get("bw_custom", False)),
+        "override": eff_init_override,
+        "movie_res_mode": init_movie_res_tk,
+        "movie_audio_mode": normalize_movie_audio_mode(saved_prefs.get("movie_audio_mode", MOVIE_AUDIO_DEFAULT)),
+        "vbi_dd_is_movie": False,
+        "prev_movie_mode": bool(saved_prefs.get("movie_mode", False)),
+        "last_physics": {},
+        "last_advisory": [],
         "media": [],
         "videos": [],
         "images": [],
         "wavs": [],
         "syncing": False,
+        "booting": False,
     }
 
     make_tk_section_header(parent_page, "Video Encoding -- NBSC+ Analog Cassette Workspace", "video_encode")
@@ -1369,7 +2310,7 @@ def build_tk_video_encoding_page(
     top_status_row.pack(fill="x", pady=(0, 4))
     ttk.Label(
         top_status_row,
-        text="Encode video/images to NBSC+ cassette WAV using empirical databank tape ceilings.",
+        text="Freeform [Resolution] [FPS] [Channels] & [Low–High Hz] deck bandwidth with live physics.",
         style="Muted.TLabel",
     ).pack(side="left")
     badge_var = tk.StringVar(value="[EMPIRICAL CAPS: ACTIVE]")
@@ -1386,7 +2327,7 @@ def build_tk_video_encoding_page(
 
     ttk.Label(parent_page, text="Source Video / Image in 'Convert/':", style="Card.TLabel").pack(anchor="w")
     src_list = tk.Listbox(
-        parent_page, height=4, bg=bg_input, fg=fg_main,
+        parent_page, height=3, bg=bg_input, fg=fg_main,
         selectbackground=accent, selectforeground="#ffffff", relief="flat",
     )
     src_list.pack(fill="x", pady=3)
@@ -1396,71 +2337,192 @@ def build_tk_video_encoding_page(
     vbi_keys = tuple(item[0] for item in VBI_AUDIO_OPTIONS)
 
     row_tier = ttk.Frame(parent_page, style="Card.TFrame")
-    row_tier.pack(fill="x", pady=3)
+    row_tier.pack(fill="x", pady=2)
     ttk.Label(row_tier, text="Tape Type:", style="Card.TLabel").pack(side="left", padx=(0, 4))
     tape_var = tk.StringVar(value=tape_key_to_label[init_tier_key])
     tape_combo = ttk.Combobox(
         row_tier, textvariable=tape_var,
         values=[TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER],
-        state="readonly", width=22,
+        state="readonly", width=20,
     )
-    tape_combo.pack(side="left", padx=(0, 10))
+    tape_combo.pack(side="left", padx=(0, 8))
 
     ttk.Label(row_tier, text="Audio Mode:", style="Card.TLabel").pack(side="left", padx=(0, 4))
     btn_mode_vbi = tk.Button(row_tier, text=AUDIO_MUX_LABELS["vbi_video_first"], bg=accent, fg="#ffffff", relief="flat", padx=8, pady=2)
     btn_mode_vbi.pack(side="left", padx=(0, 4))
     btn_mode_split = tk.Button(row_tier, text=AUDIO_MUX_LABELS["channel_split_music_first"], bg="#1c1c22", fg=fg_muted, relief="flat", padx=8, pady=2)
-    btn_mode_split.pack(side="left")
+    btn_mode_split.pack(side="left", padx=(0, 8))
+    btn_reset_tk = ttk.Button(row_tier, text="Reset Defaults", style="Secondary.TButton")
+    btn_reset_tk.pack(side="right")
 
     tier_summary_var = tk.StringVar(value="")
-    ttk.Label(parent_page, textvariable=tier_summary_var, style="Muted.TLabel", wraplength=700).pack(anchor="w", pady=(2, 4))
+    ttk.Label(parent_page, textvariable=tier_summary_var, style="Muted.TLabel", wraplength=740).pack(anchor="w", pady=(1, 3))
 
+    # Freeform [Width] x [Height] | [Target FPS] | [Channels]
+    row_free = ttk.Frame(parent_page, style="Card.TFrame")
+    row_free.pack(fill="x", pady=2)
+    ttk.Label(row_free, text="Width:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    width_var = tk.IntVar(value=int(saved_prefs.get("width", 80)))
+    width_spin_tk = tk.Spinbox(row_free, from_=32, to=384, increment=8, textvariable=width_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    width_spin_tk.pack(side="left", padx=(0, 4))
+
+    ttk.Label(row_free, text="Height:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    height_var = tk.IntVar(value=int(saved_prefs.get("height", 60)))
+    height_spin_tk = tk.Spinbox(row_free, from_=24, to=320, increment=4, textvariable=height_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    height_spin_tk.pack(side="left", padx=(0, 8))
+
+    ttk.Label(row_free, text="Target FPS:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    fps_var = tk.DoubleVar(value=float(saved_prefs.get("target_fps", 15.0)))
+    fps_spin_tk = tk.Spinbox(row_free, from_=0.5, to=30.0, increment=1.0, textvariable=fps_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    fps_spin_tk.pack(side="left", padx=(0, 8))
+
+    ttk.Label(row_free, text="Channels:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    ch_var = tk.StringVar(value="Stereo" if int(saved_prefs.get("channels", 1)) >= 2 else "Mono")
+    ch_combo = ttk.Combobox(row_free, textvariable=ch_var, values=["Mono", "Stereo"], state="readonly", width=8)
+    ch_combo.pack(side="left", padx=(0, 10))
+
+    override_var = tk.BooleanVar(value=eff_init_override)
+    ttk.Checkbutton(row_free, text="Override Limits", style="Sub.TCheckbutton", variable=override_var).pack(side="left")
+
+    # Bandwidth Range [Low Hz] – [High Hz]
+    row_bw = ttk.Frame(parent_page, style="Card.TFrame")
+    row_bw.pack(fill="x", pady=2)
+    def_lo0, def_hi0 = get_default_bandwidth_hz(init_tier_key)
+    ttk.Label(row_bw, text="Low Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    bw_lo_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_low_hz", def_lo0)))))
+    bw_lo_spin_tk = tk.Spinbox(row_bw, from_=10, to=400, increment=5, textvariable=bw_lo_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    bw_lo_spin_tk.pack(side="left", padx=(0, 6))
+
+    ttk.Label(row_bw, text="High Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    bw_hi_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_high_hz", def_hi0)))))
+    bw_hi_spin_tk = tk.Spinbox(row_bw, from_=2000, to=22000, increment=250, textvariable=bw_hi_var, width=6, bg=bg_input, fg=fg_main, relief="flat")
+    bw_hi_spin_tk.pack(side="left", padx=(0, 6))
+
+    btn_match_bw_tk = ttk.Button(row_bw, text="Match Tier", style="Secondary.TButton")
+    btn_match_bw_tk.pack(side="left", padx=(0, 8))
+
+    bw_ref_var = tk.StringVar(value=format_default_bandwidth_label(init_tier_key))
+    ttk.Label(row_bw, textvariable=bw_ref_var, style="Muted.TLabel").pack(side="left")
+
+    physics_var = tk.StringVar(value="")
+    ttk.Label(parent_page, textvariable=physics_var, style="Card.TLabel", wraplength=740).pack(anchor="w", pady=(2, 1))
+    advisory_var = tk.StringVar(value="")
+    ttk.Label(parent_page, textvariable=advisory_var, style="Muted.TLabel", wraplength=740).pack(anchor="w", pady=(0, 2))
+
+    # Optional Quick-Fill Preset + Video Flags
     row_preset = ttk.Frame(parent_page, style="Card.TFrame")
     row_preset.pack(fill="x", pady=2)
-    ttk.Label(row_preset, text="NBSC+ Preset:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    ttk.Label(row_preset, text="Quick-Fill Preset (Optional):", style="Card.TLabel").pack(side="left", padx=(0, 4))
     preset_var = tk.StringVar(value="")
-    preset_combo = ttk.Combobox(row_preset, textvariable=preset_var, values=[], state="readonly", width=44)
+    preset_combo = ttk.Combobox(row_preset, textvariable=preset_var, values=[], state="readonly", width=36)
     preset_combo.pack(side="left", padx=(0, 8))
-    color_var = tk.BooleanVar(value=True)
-    ttk.Checkbutton(row_preset, text="NTSC Color", style="Sub.TCheckbutton", variable=color_var).pack(side="left", padx=(0, 8))
-    autocrop_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(row_preset, text="Auto-Crop Black Bars", style="Sub.TCheckbutton", variable=autocrop_var).pack(side="left", padx=(0, 8))
-    autorot_var = tk.BooleanVar(value=True)
-    ttk.Checkbutton(row_preset, text="Auto-Rotate Vertical (9:16)", style="Sub.TCheckbutton", variable=autorot_var).pack(side="left")
+    color_var = tk.BooleanVar(value=bool(saved_prefs.get("color", True)))
+    ttk.Checkbutton(row_preset, text="NTSC Color", style="Sub.TCheckbutton", variable=color_var).pack(side="left", padx=(0, 6))
+    autocrop_var = tk.BooleanVar(value=bool(saved_prefs.get("auto_crop_black_bars", False)))
+    ttk.Checkbutton(row_preset, text="Auto-Crop", style="Sub.TCheckbutton", variable=autocrop_var).pack(side="left", padx=(0, 6))
+    autorot_var = tk.BooleanVar(value=bool(saved_prefs.get("auto_rotate_vertical", True)))
+    ttk.Checkbutton(row_preset, text="Auto-Rotate 9:16", style="Sub.TCheckbutton", variable=autorot_var).pack(side="left")
+
+    row_movie = ttk.Frame(parent_page, style="Card.TFrame")
+    row_movie.pack(fill="x", pady=2)
+    movie_mode_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_mode", False)))
+    ttk.Checkbutton(
+        row_movie,
+        text="Movie Mode (Lookahead + ROI Checkerboard)",
+        style="Sub.TCheckbutton",
+        variable=movie_mode_var,
+    ).pack(side="left", padx=(0, 8))
+    movie_ch2_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_detail_ch2", False)))
+    movie_ch2_chk_tk = ttk.Checkbutton(
+        row_movie,
+        text="Ch2 Extra Detail (Silent / Hi-Res)",
+        style="Sub.TCheckbutton",
+        variable=movie_ch2_var,
+    )
+    movie_ch2_chk_tk.pack(side="left", padx=(0, 8))
+    movie_ch2_chk_tk.configure(state="normal" if movie_mode_var.get() else "disabled")
+    movie_restore_dar_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_restore_dar", True)))
+    ttk.Checkbutton(
+        row_movie,
+        text="Restore DAR on Decode (Bicubic Vertical)",
+        style="Sub.TCheckbutton",
+        variable=movie_restore_dar_var,
+    ).pack(side="left")
+
+    row_movie_res = ttk.Frame(parent_page, style="Card.TFrame")
+    row_movie_res.pack(fill="x", pady=2)
+    ttk.Label(row_movie_res, text="Movie Resolution:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    movie_res_var = tk.StringVar(value=MOVIE_RES_LABELS[state["movie_res_mode"]])
+    movie_res_combo = ttk.Combobox(
+        row_movie_res,
+        textvariable=movie_res_var,
+        values=[MOVIE_RES_LABELS[k] for k in MOVIE_RES_ORDER],
+        state="readonly" if movie_mode_var.get() else "disabled",
+        width=42,
+    )
+    movie_res_combo.pack(side="left")
 
     row_sync = ttk.Frame(parent_page, style="Card.TFrame")
     row_sync.pack(fill="x", pady=2)
     ttk.Label(row_sync, text="Tape Sim:", style="Card.TLabel").pack(side="left", padx=(0, 4))
-    sim_var = tk.StringVar(value="clean")
+    sim_var = tk.StringVar(value=str(saved_prefs.get("tape_sim_profile", "clean")))
     ttk.Combobox(row_sync, textvariable=sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=18).pack(side="left", padx=(0, 8))
     ttk.Label(row_sync, text="Target:", style="Card.TLabel").pack(side="left", padx=(0, 4))
     mode_var = tk.StringVar(
-        value=init_prof.encoding_target_mode if init_prof.encoding_target_mode in ENCODING_MODE_KEYS else init_tier.default_encoding_mode
+        value=str(saved_prefs.get("encoding_mode", init_prof.encoding_target_mode if init_prof.encoding_target_mode in ENCODING_MODE_KEYS else init_tier.default_encoding_mode))
     )
     ttk.Combobox(row_sync, textvariable=mode_var, values=list(ENCODING_MODE_KEYS), state="readonly", width=11).pack(side="left", padx=(0, 8))
 
     ttk.Label(row_sync, text="H-Sync:", style="Card.TLabel").pack(side="left", padx=(0, 2))
-    hs_var = tk.IntVar(value=init_tier.default_hs_samples)
+    hs_var = tk.IntVar(value=int(saved_prefs.get("hs_samples", init_tier.default_hs_samples)))
     hs_spin = tk.Spinbox(row_sync, from_=init_tier.min_hs_samples, to=30, increment=2, textvariable=hs_var, width=4, bg=bg_input, fg=fg_main, relief="flat")
     hs_spin.pack(side="left", padx=(0, 6))
 
     ttk.Label(row_sync, text="Porch:", style="Card.TLabel").pack(side="left", padx=(0, 2))
-    porch_var = tk.IntVar(value=init_tier.default_porch_samples)
+    porch_var = tk.IntVar(value=int(saved_prefs.get("porch_samples", init_tier.default_porch_samples)))
     porch_spin = tk.Spinbox(row_sync, from_=init_tier.min_porch_samples, to=15, increment=1, textvariable=porch_var, width=4, bg=bg_input, fg=fg_main, relief="flat")
     porch_spin.pack(side="left")
 
     row_audio = ttk.Frame(parent_page, style="Card.TFrame")
     row_audio.pack(fill="x", pady=2)
-    ttk.Label(row_audio, text="VBI Audio:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    init_mov_tk = bool(movie_mode_var.get())
+    init_mov_ch2_tk = bool(init_mov_tk and movie_ch2_var.get())
+    vbi_lbl_tk = ttk.Label(
+        row_audio,
+        text="Movie Audio (FDM):" if init_mov_tk else "VBI Audio:",
+        style="Card.TLabel",
+    )
+    vbi_lbl_tk.pack(side="left", padx=(0, 4))
+    init_vbi_vals_tk = (
+        [MOVIE_AUDIO_LABELS[k] for k in MOVIE_AUDIO_ORDER]
+        if init_mov_tk
+        else _format_vbi_labels(init_tier_key, eff_init_override)
+    )
+    state["vbi_dd_is_movie"] = init_mov_tk
+    state["vbi_dd_labels"] = tuple(init_vbi_vals_tk)
     vbi_var = tk.StringVar(value="")
-    vbi_combo = ttk.Combobox(row_audio, textvariable=vbi_var, values=[], state="readonly", width=36)
+    vbi_combo = ttk.Combobox(
+        row_audio,
+        textvariable=vbi_var,
+        values=init_vbi_vals_tk,
+        state=(
+            ("disabled" if init_mov_ch2_tk else "readonly")
+            if init_mov_tk
+            else ("readonly" if state["audio_mode"] == "vbi_video_first" else "disabled")
+        ),
+        width=36,
+    )
+    if init_mov_tk:
+        vbi_combo.current(MOVIE_AUDIO_ORDER.index(state["movie_audio_mode"]))
+    else:
+        vbi_combo.current(vbi_keys.index(state["vbi_key"]) if state["vbi_key"] in vbi_keys else 0)
     vbi_combo.pack(side="left", padx=(0, 8))
     ttk.Label(row_audio, text="Audio Cap (dB):", style="Card.TLabel").pack(side="left", padx=(0, 4))
-    cap_db_var = tk.IntVar(value=int(round(init_tier.audio_cap_db)))
+    cap_db_var = tk.IntVar(value=int(round(float(saved_prefs.get("audio_cap_db", init_tier.audio_cap_db)))))
     cap_spin = tk.Spinbox(row_audio, from_=-24, to=int(round(init_tier.audio_cap_db)), increment=1, textvariable=cap_db_var, width=4, bg=bg_input, fg=fg_main, relief="flat")
     cap_spin.pack(side="left", padx=(0, 8))
     ttk.Label(row_audio, text="Max Dur (s, 0=Full):", style="Card.TLabel").pack(side="left", padx=(0, 4))
-    max_dur_var = tk.IntVar(value=0)
+    max_dur_var = tk.IntVar(value=int(saved_prefs.get("max_duration_sec", 0) or 0))
     max_dur_spin_tk = tk.Spinbox(row_audio, from_=0, to=7200, increment=5, textvariable=max_dur_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
     max_dur_spin_tk.pack(side="left")
 
@@ -1468,8 +2530,11 @@ def build_tk_video_encoding_page(
         val = float(max_dur_var.get())
         return None if val <= 0.0 else val
 
+    def _tk_channels_int() -> int:
+        return 2 if ch_var.get().strip().lower() == "stereo" else 1
+
     warn_var = tk.StringVar(value="")
-    warn_lbl = ttk.Label(parent_page, textvariable=warn_var, style="Muted.TLabel", wraplength=700)
+    warn_lbl = ttk.Label(parent_page, textvariable=warn_var, style="Muted.TLabel", wraplength=740)
     warn_lbl.pack(anchor="w", pady=(2, 2))
 
     ribbon = make_tk_ribbon(parent_page)
@@ -1489,7 +2554,7 @@ def build_tk_video_encoding_page(
     btn_decode = ttk.Button(wav_row, text="Decode -> .mp4", style="Secondary.TButton")
     btn_decode.pack(side="left")
     wav_hint_var = tk.StringVar(value="")
-    ttk.Label(parent_page, textvariable=wav_hint_var, style="Muted.TLabel", wraplength=700).pack(anchor="w", pady=(0, 2))
+    ttk.Label(parent_page, textvariable=wav_hint_var, style="Muted.TLabel", wraplength=740).pack(anchor="w", pady=(0, 2))
 
     def _selected_src_media() -> str:
         sel = src_list.curselection()
@@ -1512,13 +2577,51 @@ def build_tk_video_encoding_page(
             return wavs[idx]
         return wavs[0] if wavs else ""
 
-    def _update_policy_ui(repopulate: bool = False) -> None:
+    def _persist_tk_prefs() -> None:
+        if state.get("booting"):
+            return
+        save_nbsc_encode_prefs(
+            {
+                "preset_key": state["preset_key"],
+                "width": int(width_var.get()),
+                "height": int(height_var.get()),
+                "target_fps": float(fps_var.get()),
+                "channels": _tk_channels_int(),
+                "tape_type": state["tape_type"],
+                "audio_mode": state["audio_mode"],
+                "vbi_audio_key": state["vbi_key"],
+                "bw_low_hz": float(bw_lo_var.get()),
+                "bw_high_hz": float(bw_hi_var.get()),
+                "bw_custom": bool(state["bw_custom"]),
+                "hs_samples": int(hs_var.get()),
+                "porch_samples": int(porch_var.get()),
+                "audio_cap_db": float(cap_db_var.get()),
+                "encoding_mode": mode_var.get(),
+                "color": bool(color_var.get()),
+                "auto_crop_black_bars": bool(autocrop_var.get()),
+                "auto_rotate_vertical": bool(autorot_var.get()),
+                "tape_sim_profile": sim_var.get(),
+                "override_empirical_limits": bool(state["override"]),
+                "max_duration_sec": int(max_dur_var.get()),
+                "movie_mode": bool(movie_mode_var.get()),
+                "movie_detail_ch2": bool(movie_ch2_var.get()),
+                "movie_res_mode": str(state["movie_res_mode"]),
+                "movie_restore_dar": bool(movie_restore_dar_var.get()),
+                "movie_audio_mode": str(state["movie_audio_mode"]),
+            },
+            app,
+        )
+
+    def _update_policy_ui(repopulate: bool = False, save_prefs: bool = True) -> None:
+        if state["syncing"]:
+            return
         state["syncing"] = True
         try:
             tk_key = state["tape_type"]
             a_mode = state["audio_mode"]
             override = bool(state["override"])
             tier = get_tier_limits(tk_key)
+            override_var.set(override)
 
             if override:
                 badge_var.set("[CAPS BYPASSED (EXPERIMENTAL)]")
@@ -1527,16 +2630,20 @@ def build_tk_video_encoding_page(
                 badge_var.set("[EMPIRICAL CAPS: ACTIVE]")
                 tk_cap_badge.configure(bg="#064e3b", fg="#6ee7b7")
 
+            is_mov_on = bool(movie_mode_var.get())
+            is_mov_ch2 = bool(is_mov_on and movie_ch2_var.get())
+
+            btn_mode_vbi.configure(state="disabled" if is_mov_on else "normal")
+            btn_mode_split.configure(state="disabled" if is_mov_on else "normal")
             if a_mode == "vbi_video_first":
                 btn_mode_vbi.configure(bg=accent, fg="#ffffff")
                 btn_mode_split.configure(bg="#1c1c22", fg=fg_muted)
-                vbi_combo.configure(state="readonly")
             else:
                 btn_mode_vbi.configure(bg="#1c1c22", fg=fg_muted)
                 btn_mode_split.configure(bg=accent, fg="#ffffff")
-                vbi_combo.configure(state="disabled")
 
             tier_summary_var.set(format_tier_summary(tk_key, audio_mode=a_mode, override_limits=override))
+            bw_ref_var.set(format_default_bandwidth_label(tk_key))
 
             min_hs = 4 if override else tier.min_hs_samples
             min_porch = 2 if override else tier.min_porch_samples
@@ -1548,27 +2655,93 @@ def build_tk_video_encoding_page(
             porch_var.set(max(min_porch, min(15, int(porch_var.get()))))
             cap_db_var.set(max(-24, min(max_db, int(cap_db_var.get()))))
 
+            if is_mov_on:
+                vbi_lbl_tk.configure(text="Movie Audio (FDM):")
+                vbi_combo.configure(state="disabled" if is_mov_ch2 else "readonly")
+                ma_vals = tuple(MOVIE_AUDIO_LABELS[k] for k in MOVIE_AUDIO_ORDER)
+                if state.get("vbi_dd_labels") != ma_vals:
+                    vbi_combo["values"] = list(ma_vals)
+                    state["vbi_dd_labels"] = ma_vals
+                cur_ma = normalize_movie_audio_mode(state["movie_audio_mode"])
+                state["movie_audio_mode"] = cur_ma
+                ma_idx = MOVIE_AUDIO_ORDER.index(cur_ma)
+                if vbi_combo.current() != ma_idx:
+                    vbi_combo.current(ma_idx)
+                state["vbi_dd_is_movie"] = True
+            else:
+                vbi_lbl_tk.configure(text="VBI Audio:")
+                vbi_combo.configure(state="readonly" if a_mode == "vbi_video_first" else "disabled")
+                v_labels = tuple(_format_vbi_labels(tk_key, override))
+                if state.get("vbi_dd_labels") != v_labels:
+                    vbi_combo["values"] = list(v_labels)
+                    state["vbi_dd_labels"] = v_labels
+                v_idx = vbi_keys.index(state["vbi_key"]) if state["vbi_key"] in vbi_keys else 0
+                if vbi_combo.current() != v_idx:
+                    vbi_combo.current(v_idx)
+                state["vbi_dd_is_movie"] = False
+
             if repopulate:
-                p_labels = _format_preset_labels(tk_key, a_mode, override)
+                p_labels = _format_preset_labels(
+                    tk_key,
+                    a_mode,
+                    override,
+                    vbi_audio_key=state["vbi_key"],
+                    bw_low_hz=float(bw_lo_var.get()),
+                    bw_high_hz=float(bw_hi_var.get()),
+                )
                 preset_combo["values"] = p_labels
-                p_idx = PRESET_ORDER.index(state["preset_key"]) if state["preset_key"] in PRESET_ORDER else 0
+                p_idx = (PRESET_ORDER.index(state["preset_key"]) + 1) if state["preset_key"] in PRESET_ORDER else 0
                 preset_combo.current(p_idx)
 
-                v_labels = _format_vbi_labels(tk_key, override)
-                vbi_combo["values"] = v_labels
-                v_idx = vbi_keys.index(state["vbi_key"]) if state["vbi_key"] in vbi_keys else 0
-                vbi_combo.current(v_idx)
+            is_mov_dar = bool(movie_restore_dar_var.get())
+            is_mov_custom = bool(state["movie_res_mode"] == "custom")
+            movie_ch2_chk_tk.configure(state="normal" if is_mov_on else "disabled")
+            movie_res_combo.configure(state="readonly" if is_mov_on else "disabled")
+            width_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
+            height_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
 
-            eval_res = evaluate_encode_config(
-                preset=NBSC_PRESETS[state["preset_key"]],
+            if is_mov_on:
+                if not override and int(porch_var.get()) < 5:
+                    porch_var.set(5)
+                eff_w, eff_h, eff_scope = resolve_movie_resolution(
+                    state["movie_res_mode"],
+                    16,
+                    9,
+                    tape_type=tk_key,
+                    custom_w=int(width_var.get()),
+                    custom_h=int(height_var.get()),
+                )
+            else:
+                eff_w, eff_h, eff_scope = int(width_var.get()), int(height_var.get()), False
+
+            eval_res = evaluate_freeform_encode_config(
+                width=eff_w,
+                height=eff_h,
+                target_fps=float(fps_var.get()),
+                channels=_tk_channels_int(),
+                color=bool(color_var.get()),
                 tape_type=tk_key,
                 audio_mode=a_mode,
                 hs_samples=int(hs_var.get()),
                 porch_samples=int(porch_var.get()),
                 vbi_audio_key=state["vbi_key"],
                 audio_cap_db=float(cap_db_var.get()),
+                bw_low_hz=float(bw_lo_var.get()),
+                bw_high_hz=float(bw_hi_var.get()),
+                encoding_mode=mode_var.get(),
                 override_limits=override,
+                movie_mode=is_mov_on,
+                movie_detail_ch2=is_mov_ch2,
+                movie_restore_dar=is_mov_dar,
+                movie_cinemascope=eff_scope,
+                movie_audio_mode=state["movie_audio_mode"],
             )
+            phys = eval_res["physics"]
+            state["last_physics"] = phys
+            state["last_advisory"] = list(eval_res["advisory_warnings"])
+            physics_var.set(f"LIVE PHYSICS: {phys['summary']}")
+            advisory_var.set(" | ".join(eval_res["advisory_warnings"]))
+
             if not eval_res["allowed"]:
                 warn_var.set("Empirical Limit Exceeded: " + " ".join(eval_res["violations"]))
                 btn_encode.configure(state="disabled")
@@ -1583,12 +2756,18 @@ def build_tk_video_encoding_page(
                 btn_crush_nbsc.configure(state="normal")
         finally:
             state["syncing"] = False
+        if save_prefs:
+            _persist_tk_prefs()
 
     def set_tape_type(tape_type: str) -> None:
         tk_key = normalize_tape_tier(tape_type)
         state["tape_type"] = tk_key
         tier = get_tier_limits(tk_key)
         tape_var.set(tape_key_to_label[tk_key])
+        if not state["bw_custom"]:
+            def_lo, def_hi = get_default_bandwidth_hz(tk_key)
+            bw_lo_var.set(int(round(def_lo)))
+            bw_hi_var.set(int(round(def_hi)))
         hs_var.set(tier.default_hs_samples)
         porch_var.set(tier.default_porch_samples)
         cap_db_var.set(int(round(tier.audio_cap_db)))
@@ -1605,18 +2784,81 @@ def build_tk_video_encoding_page(
         if state["override"] == new_val:
             return
         state["override"] = new_val
+        _sync_bridge_override(bridge, new_val)
+        _update_policy_ui(repopulate=True)
+
+    def set_preset(preset_key: str) -> None:
+        if preset_key and preset_key in PRESET_ORDER:
+            p = NBSC_PRESETS[preset_key]
+            state["preset_key"] = preset_key
+            width_var.set(int(p.width))
+            height_var.set(int(p.height))
+            fps_var.set(float(p.fps))
+            ch_var.set("Stereo" if int(p.channels) >= 2 else "Mono")
+        else:
+            state["preset_key"] = ""
         _update_policy_ui(repopulate=True)
 
     def select_safe_preset() -> None:
         safe_pk = recommend_safe_preset(all_preset_objs, state["tape_type"], audio_mode=state["audio_mode"])
         tier = get_tier_limits(state["tape_type"])
+        p = NBSC_PRESETS[safe_pk]
         state["preset_key"] = safe_pk
+        width_var.set(int(p.width))
+        height_var.set(int(p.height))
+        fps_var.set(float(p.fps))
+        ch_var.set("Mono" if state["audio_mode"] == "channel_split_music_first" else ("Stereo" if int(p.channels) >= 2 else "Mono"))
         state["vbi_key"] = tier.default_vbi_key
         hs_var.set(tier.default_hs_samples)
         porch_var.set(tier.default_porch_samples)
         cap_db_var.set(int(round(tier.audio_cap_db)))
         _update_policy_ui(repopulate=True)
-        set_status(f"Applied safe preset '{NBSC_PRESETS[safe_pk].short_label}'.")
+        set_status(f"Applied safe config ({p.width}x{p.height}).")
+
+    def reset_to_defaults_tk() -> None:
+        prof = CalibrationManager.load()
+        defs = reset_nbsc_encode_prefs(app, fallback_tape_type=normalize_tape_tier(prof.tape_type))
+        state["tape_type"] = defs["tape_type"]
+        state["audio_mode"] = defs["audio_mode"]
+        state["preset_key"] = ""
+        state["vbi_key"] = defs["vbi_audio_key"]
+        state["bw_custom"] = False
+        state["override"] = bool(defs["override_empirical_limits"])
+        _sync_bridge_override(bridge, state["override"])
+        tape_var.set(tape_key_to_label[state["tape_type"]])
+        width_var.set(int(defs["width"]))
+        height_var.set(int(defs["height"]))
+        fps_var.set(float(defs["target_fps"]))
+        ch_var.set("Stereo" if int(defs["channels"]) >= 2 else "Mono")
+        bw_lo_var.set(int(round(defs["bw_low_hz"])))
+        bw_hi_var.set(int(round(defs["bw_high_hz"])))
+        color_var.set(bool(defs["color"]))
+        autocrop_var.set(bool(defs["auto_crop_black_bars"]))
+        autorot_var.set(bool(defs["auto_rotate_vertical"]))
+        movie_mode_var.set(bool(defs["movie_mode"]))
+        movie_ch2_var.set(bool(defs["movie_detail_ch2"]))
+        state["movie_res_mode"] = str(defs.get("movie_res_mode", "auto") or "auto")
+        if state["movie_res_mode"] not in MOVIE_RES_ORDER:
+            state["movie_res_mode"] = "auto"
+        state["movie_audio_mode"] = normalize_movie_audio_mode(defs.get("movie_audio_mode", MOVIE_AUDIO_DEFAULT))
+        state["prev_movie_mode"] = bool(defs["movie_mode"])
+        movie_res_var.set(MOVIE_RES_LABELS[state["movie_res_mode"]])
+        movie_restore_dar_var.set(bool(defs.get("movie_restore_dar", True)))
+        sim_var.set(defs["tape_sim_profile"])
+        mode_var.set(defs["encoding_mode"])
+        hs_var.set(int(defs["hs_samples"]))
+        porch_var.set(int(defs["porch_samples"]))
+        cap_db_var.set(int(round(defs["audio_cap_db"])))
+        max_dur_var.set(int(defs["max_duration_sec"]))
+        _update_policy_ui(repopulate=True)
+        set_status("NBSC+ Video Encoding preferences reset to defaults.")
+
+    def _match_bw_tk() -> None:
+        def_lo, def_hi = get_default_bandwidth_hz(state["tape_type"])
+        state["bw_custom"] = False
+        bw_lo_var.set(int(round(def_lo)))
+        bw_hi_var.set(int(round(def_hi)))
+        _update_policy_ui(repopulate=True)
 
     def refresh_media() -> None:
         prev_src = _selected_src_media() if src_list.curselection() else ""
@@ -1626,7 +2868,7 @@ def build_tk_video_encoding_page(
         state["images"] = images
         src_list.delete(0, "end")
         for p in media:
-            tag = "VIDEO" if VideoCrusher.is_video_file(p) else "IMAGE"
+            tag = _media_kind_tag(p)
             src_list.insert("end", f"[{tag}] {os.path.basename(p)} ({os.path.getsize(p):,} B)")
         if prev_src and prev_src in media:
             src_list.selection_set(media.index(prev_src))
@@ -1666,6 +2908,10 @@ def build_tk_video_encoding_page(
         tk_key = normalize_tape_tier(getattr(prof, "tape_type", "type_i"))
         state["tape_type"] = tk_key
         tape_var.set(tape_key_to_label[tk_key])
+        if not state["bw_custom"]:
+            def_lo, def_hi = get_default_bandwidth_hz(tk_key)
+            bw_lo_var.set(int(round(def_lo)))
+            bw_hi_var.set(int(round(def_hi)))
         enc_m = getattr(prof, "encoding_target_mode", "hifi")
         if enc_m in ENCODING_MODE_KEYS:
             mode_var.set(enc_m)
@@ -1674,70 +2920,180 @@ def build_tk_video_encoding_page(
     tape_combo.bind("<<ComboboxSelected>>", lambda _e: set_tape_type(tape_label_to_key.get(tape_var.get(), "type_i")))
     btn_mode_vbi.configure(command=lambda: set_audio_mode("vbi_video_first"))
     btn_mode_split.configure(command=lambda: set_audio_mode("channel_split_music_first"))
+    btn_reset_tk.configure(command=reset_to_defaults_tk)
+    btn_match_bw_tk.configure(command=_match_bw_tk)
+
+    def _on_tk_freeform(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        state["preset_key"] = ""
+        preset_combo.current(0)
+        _update_policy_ui(repopulate=False)
+
+    def _on_tk_bw(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        state["bw_custom"] = True
+        _update_policy_ui(repopulate=True)
 
     def _on_tk_preset(_e: Any) -> None:
         if state["syncing"]:
             return
         idx = preset_combo.current()
-        if 0 <= idx < len(PRESET_ORDER):
-            state["preset_key"] = PRESET_ORDER[idx]
+        if 1 <= idx <= len(PRESET_ORDER):
+            set_preset(PRESET_ORDER[idx - 1])
+        else:
+            state["preset_key"] = ""
             _update_policy_ui(repopulate=False)
 
     def _on_tk_vbi(_e: Any) -> None:
         if state["syncing"]:
             return
         idx = vbi_combo.current()
-        if 0 <= idx < len(vbi_keys):
+        if state.get("vbi_dd_is_movie", False):
+            if 0 <= idx < len(MOVIE_AUDIO_ORDER):
+                state["movie_audio_mode"] = MOVIE_AUDIO_ORDER[idx]
+                _update_policy_ui(repopulate=False)
+        elif 0 <= idx < len(vbi_keys):
             state["vbi_key"] = vbi_keys[idx]
-            _update_policy_ui(repopulate=False)
+            _update_policy_ui(repopulate=True)
 
+    def _on_tk_movie_mode_changed(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        is_on = bool(movie_mode_var.get())
+        was_on = bool(state.get("prev_movie_mode", False))
+        state["prev_movie_mode"] = is_on
+        if is_on and not was_on:
+            state["syncing"] = True
+            try:
+                autocrop_var.set(True)
+                if not state["override"] and int(porch_var.get()) < 5:
+                    porch_var.set(5)
+            finally:
+                state["syncing"] = False
+        _update_policy_ui(repopulate=True)
+
+    def _on_tk_movie_res(_e: Any) -> None:
+        if state["syncing"]:
+            return
+        idx = movie_res_combo.current()
+        state["movie_res_mode"] = MOVIE_RES_ORDER[idx] if 0 <= idx < len(MOVIE_RES_ORDER) else "auto"
+        _update_policy_ui(repopulate=False)
+
+    ch_combo.bind("<<ComboboxSelected>>", _on_tk_freeform)
+    width_spin_tk.configure(command=_on_tk_freeform)
+    height_spin_tk.configure(command=_on_tk_freeform)
+    fps_spin_tk.configure(command=_on_tk_freeform)
+    bw_lo_spin_tk.configure(command=_on_tk_bw)
+    bw_hi_spin_tk.configure(command=_on_tk_bw)
+    override_var.trace_add("write", lambda *_: None if state["syncing"] else set_override(bool(override_var.get())))
+    movie_mode_var.trace_add("write", _on_tk_movie_mode_changed)
+    movie_ch2_var.trace_add("write", lambda *_: None if state["syncing"] else _update_policy_ui(repopulate=True))
+    movie_restore_dar_var.trace_add("write", lambda *_: None if state["syncing"] else _update_policy_ui(repopulate=False))
+    movie_res_combo.bind("<<ComboboxSelected>>", _on_tk_movie_res)
     preset_combo.bind("<<ComboboxSelected>>", _on_tk_preset)
     vbi_combo.bind("<<ComboboxSelected>>", _on_tk_vbi)
     btn_fix_safe.configure(command=select_safe_preset)
 
-    btn_encode.configure(
-        command=lambda: bridge.encode_video_nbsc(
-            _selected_src_media(),
-            preset=state["preset_key"],
-            color=bool(color_var.get()),
-            tape_sim_profile=sim_var.get(),
-            encoding_mode=mode_var.get(),
+    def _tk_eff_encode_geom() -> Tuple[int, int]:
+        if not bool(movie_mode_var.get()):
+            return int(width_var.get()), int(height_var.get())
+        ew, eh, _ = resolve_movie_resolution(
+            state["movie_res_mode"],
+            16,
+            9,
             tape_type=state["tape_type"],
-            audio_mode=state["audio_mode"],
-            hs_samples=int(hs_var.get()),
-            porch_samples=int(porch_var.get()),
-            vbi_audio_key=state["vbi_key"],
-            audio_cap_db=float(cap_db_var.get()),
-            override_empirical_limits=bool(state["override"]),
-            auto_crop_black_bars=bool(autocrop_var.get()),
-            auto_rotate_vertical=bool(autorot_var.get()),
-            max_duration_sec=_tk_max_duration_opt(),
+            custom_w=int(width_var.get()),
+            custom_h=int(height_var.get()),
+        )
+        return int(ew), int(eh)
+
+    btn_encode.configure(
+        command=lambda: (
+            _persist_tk_prefs(),
+            bridge.encode_video_nbsc(
+                _selected_src_media(),
+                preset=state["preset_key"] or "r10_standard",
+                color=bool(color_var.get()),
+                tape_sim_profile=sim_var.get(),
+                encoding_mode=mode_var.get(),
+                tape_type=state["tape_type"],
+                audio_mode=state["audio_mode"],
+                hs_samples=int(hs_var.get()),
+                porch_samples=int(porch_var.get()),
+                vbi_audio_key=state["vbi_key"],
+                audio_cap_db=float(cap_db_var.get()),
+                override_empirical_limits=bool(state["override"]),
+                auto_crop_black_bars=bool(autocrop_var.get()),
+                auto_rotate_vertical=bool(autorot_var.get()),
+                max_duration_sec=_tk_max_duration_opt(),
+                custom_width=_tk_eff_encode_geom()[0],
+                custom_height=_tk_eff_encode_geom()[1],
+                target_fps=float(fps_var.get()),
+                channels=_tk_channels_int(),
+                bw_low_hz=float(bw_lo_var.get()),
+                bw_high_hz=float(bw_hi_var.get()),
+                movie_mode=bool(movie_mode_var.get()),
+                movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
+                movie_res_mode=str(state["movie_res_mode"]),
+                movie_audio_mode=str(state["movie_audio_mode"]),
+            ),
         )
     )
     btn_crush_nbsc.configure(
-        command=lambda: bridge.crush_video(
-            _selected_src_video(),
-            get_profile_key(),
-            force_monochrome=False,
-            auto_nbsc=True,
-            nbsc_preset=state["preset_key"],
-            nbsc_color=bool(color_var.get()),
-            nbsc_encoding_mode=mode_var.get(),
-            nbsc_tape_type=state["tape_type"],
-            nbsc_audio_mode=state["audio_mode"],
-            nbsc_hs_samples=int(hs_var.get()),
-            nbsc_porch_samples=int(porch_var.get()),
-            nbsc_vbi_audio_key=state["vbi_key"],
-            nbsc_audio_cap_db=float(cap_db_var.get()),
-            nbsc_override_limits=bool(state["override"]),
-            nbsc_auto_crop=bool(autocrop_var.get()),
-            nbsc_auto_rotate_vertical=bool(autorot_var.get()),
-            nbsc_max_duration_sec=_tk_max_duration_opt(),
+        command=lambda: (
+            _persist_tk_prefs(),
+            bridge.crush_video(
+                _selected_src_video(),
+                get_profile_key(),
+                force_monochrome=False,
+                auto_nbsc=True,
+                nbsc_preset=state["preset_key"] or "r10_standard",
+                nbsc_color=bool(color_var.get()),
+                nbsc_encoding_mode=mode_var.get(),
+                nbsc_tape_type=state["tape_type"],
+                nbsc_audio_mode=state["audio_mode"],
+                nbsc_hs_samples=int(hs_var.get()),
+                nbsc_porch_samples=int(porch_var.get()),
+                nbsc_vbi_audio_key=state["vbi_key"],
+                nbsc_audio_cap_db=float(cap_db_var.get()),
+                nbsc_override_limits=bool(state["override"]),
+                nbsc_auto_crop=bool(autocrop_var.get()),
+                nbsc_auto_rotate_vertical=bool(autorot_var.get()),
+                nbsc_max_duration_sec=_tk_max_duration_opt(),
+                nbsc_width=_tk_eff_encode_geom()[0],
+                nbsc_height=_tk_eff_encode_geom()[1],
+                nbsc_fps=float(fps_var.get()),
+                nbsc_channels=_tk_channels_int(),
+                nbsc_bw_low_hz=float(bw_lo_var.get()),
+                nbsc_bw_high_hz=float(bw_hi_var.get()),
+                nbsc_movie_mode=bool(movie_mode_var.get()),
+                nbsc_movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
+                nbsc_movie_res_mode=str(state["movie_res_mode"]),
+                nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
+            ),
         )
     )
-    btn_decode.configure(command=lambda: bridge.decode_nbsc_wav(_selected_wav()))
+    btn_decode.configure(
+        command=lambda: bridge.decode_nbsc_wav(
+            _selected_wav(),
+            movie_restore_dar=bool(movie_restore_dar_var.get()),
+        )
+    )
 
-    _update_policy_ui(repopulate=True)
+    state["booting"] = True
+    try:
+        _update_policy_ui(repopulate=True, save_prefs=False)
+        if bool(movie_mode_var.get()):
+            expected_ma = tuple(MOVIE_AUDIO_LABELS[k] for k in MOVIE_AUDIO_ORDER)
+            if tuple(vbi_combo["values"]) != expected_ma:
+                vbi_combo["values"] = list(expected_ma)
+                state["vbi_dd_labels"] = expected_ma
+                vbi_combo.current(MOVIE_AUDIO_ORDER.index(normalize_movie_audio_mode(state["movie_audio_mode"])))
+                state["vbi_dd_is_movie"] = True
+    finally:
+        state["booting"] = False
     refresh_media()
 
     return {
@@ -1745,16 +3101,31 @@ def build_tk_video_encoding_page(
         "set_override": set_override,
         "set_tape_type": set_tape_type,
         "set_audio_mode": set_audio_mode,
+        "set_preset": set_preset,
+        "reset_to_defaults": reset_to_defaults_tk,
         "sync_from_calibration": sync_from_calibration,
         "select_safe_preset": select_safe_preset,
         "get_state": lambda: {
             "tape_type": state["tape_type"],
             "audio_mode": state["audio_mode"],
             "preset_key": state["preset_key"],
+            "width": int(width_var.get()),
+            "height": int(height_var.get()),
+            "target_fps": float(fps_var.get()),
+            "achievable_fps": float((state.get("last_physics") or {}).get("encoded_fps", fps_var.get())),
+            "channels": _tk_channels_int(),
+            "bw_low_hz": float(bw_lo_var.get()),
+            "bw_high_hz": float(bw_hi_var.get()),
+            "bw_custom": bool(state["bw_custom"]),
             "vbi_key": state["vbi_key"],
             "override": state["override"],
             "auto_crop_black_bars": bool(autocrop_var.get()),
             "auto_rotate_vertical": bool(autorot_var.get()),
             "max_duration_sec": _tk_max_duration_opt(),
+            "movie_mode": bool(movie_mode_var.get()),
+            "movie_detail_ch2": bool(movie_ch2_var.get()),
+            "movie_res_mode": str(state["movie_res_mode"]),
+            "movie_restore_dar": bool(movie_restore_dar_var.get()),
+            "movie_audio_mode": str(state["movie_audio_mode"]),
         },
     }

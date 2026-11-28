@@ -55,7 +55,10 @@ def strip_vault_suffix(path_or_name: str) -> str:
         idx = bn.lower().find(_VAULT_MARKER_LOWER)
         return bn[:idx] or "nbsc_clip"
     clean = bn[:-1] if bn.lower().endswith(".wav.") else bn
-    return os.path.splitext(clean)[0]
+    root, ext = os.path.splitext(clean)
+    if ext and re.match(r"^\.\d+fps(?:_|$)", ext, re.IGNORECASE):
+        return clean
+    return root
 
 
 def _split_vault_tokens(raw_tail: str) -> List[str]:
@@ -180,8 +183,11 @@ def resolve_import_subdir_for_file(
     _, ext = os.path.splitext(norm_bn)
     ext_l = ext.lower()
 
-    if ext_l in _VIDEO_EXTS and "Video" in allowed:
-        return "Video"
+    if ext_l in _VIDEO_EXTS:
+        if "Video" in allowed:
+            return "Video"
+        if "movies" in allowed:
+            return "movies"
     if ext_l in _IMAGE_EXTS and "Images" in allowed:
         return "Images"
     if ext_l in _MUSIC_EXTS and "Music" in allowed:

@@ -8,9 +8,14 @@ tape tier without modifying production DSP defaults or databank artifacts.
 from dataclasses import dataclass
 import json
 import os
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from Reely_Core.core.paths import DATABANK_DIR
+from Reely_Core.core.paths import (
+    DATABANK_DIR,
+    NBSC_ENCODE_PREFS_FILE,
+    nbsc_encode_prefs_path_for,
+)
 
 TAPE_TIER_ORDER: Tuple[str, ...] = (
     "type_i",
@@ -642,3 +647,377 @@ def recommended_phase_policy(tape_type: Optional[str]) -> Dict[str, Any]:
     else:
         policy["databank_verified"] = False
     return policy
+
+
+# =====================================================================
+# FREEFORM BANDWIDTH BOUNDARIES, LIVE PHYSICS POLICY & PREFS MEMORY
+# =====================================================================
+
+TAPE_TIER_DEFAULT_BANDWIDTH_HZ: Dict[str, Tuple[float, float]] = {
+    "type_i": (35.0, 11600.0),
+    "type_ii": (35.0, 14500.0),
+    "type_iv": (35.0, 15800.0),
+    "worn_portable": (60.0, 6800.0),
+}
+
+
+def get_default_bandwidth_hz(tape_type: Optional[str]) -> Tuple[float, float]:
+    """Return the safe average `(low_hz, high_hz)` cassette deck boundary for `tape_type`."""
+    tier_key = normalize_tape_tier(tape_type)
+    return TAPE_TIER_DEFAULT_BANDWIDTH_HZ.get(tier_key, (35.0, 11600.0))
+
+
+def format_default_bandwidth_label(tape_type: Optional[str]) -> str:
+    """Format a concise UI reference string for the selected Tape Type's safe bandwidth."""
+    tier = get_tier_limits(tape_type)
+    lo_hz, hi_hz = get_default_bandwidth_hz(tier.tier_key)
+    return f"Safe Avg ({tier.short_label}): {lo_hz:.0f} Hz – {hi_hz / 1000.0:.1f} kHz (Head LP {tier.head_lp_hz / 1000.0:.1f} kHz)"
+
+
+def evaluate_bandwidth_warnings(
+    bw_low_hz: float,
+    bw_high_hz: float,
+    tape_type: Optional[str] = None,
+) -> List[str]:
+    """
+    Return non-blocking advisory warnings when `[bw_low_hz, bw_high_hz]` exceeds
+    typical cassette deck head response or AC-coupled low-frequency limits.
+    Never blocks or locks out the user.
+    """
+    notes: List[str] = []
+    lo = float(bw_low_hz)
+    hi = float(bw_high_hz)
+    tier = get_tier_limits(tape_type) if tape_type is not None else None
+    _def_lo, def_hi = get_default_bandwidth_hz(tier.tier_key if tier else "type_ii")
+
+    if hi > 16000.0:
+        notes.append(
+            f"High Hz ({hi:.0f} Hz) exceeds typical cassette limits (~16 kHz) — expect HF head roll-off or tape saturation."
+        )
+    elif tier is not None and hi > max(def_hi, float(tier.head_lp_hz)) + 400.0:
+        notes.append(
+            f"High Hz ({hi:.0f} Hz) exceeds {tier.short_label} safe average ({def_hi:.0f} Hz) — fine detail may roll off on tape."
+        )
+
+    if lo < 28.0:
+        notes.append(
+            f"Low Hz ({lo:.0f} Hz) is too low for typical AC-coupled tape decks (< 28 Hz) — expect LF head-bump hum or baseline droop."
+        )
+    elif lo > 110.0:
+        notes.append(
+            f"Low Hz ({lo:.0f} Hz) cuts into NBSC+ scanline fundamentals (> 110 Hz) — expect horizontal shading or line tilt."
+        )
+    return notes
+
+
+def evaluate_freeform_encode_config(
+    *,
+    width: int,
+    height: int,
+    target_fps: float,
+    channels: int = 1,
+    color: bool = True,
+    tape_type: Optional[str] = "type_ii",
+    audio_mode: str = "vbi_video_first",
+    hs_samples: Optional[int] = None,
+    porch_samples: Optional[int] = None,
+    vbi_audio_key: str = "none",
+    audio_cap_db: float = -10.0,
+    bw_low_hz: Optional[float] = None,
+    bw_high_hz: Optional[float] = None,
+    encoding_mode: str = "hifi",
+    override_limits: bool = False,
+    movie_mode: bool = False,
+    movie_detail_ch2: bool = False,
+    movie_restore_dar: bool = True,
+    movie_cinemascope: bool = False,
+    src_dar: Optional[float] = None,
+    movie_audio_mode: str = "fdm_4k_guarded",
+) -> Dict[str, Any]:
+    """
+    Evaluate a freeform `[Width x Height] @ [Target FPS] [Channels]` + `[Low Hz – High Hz]`
+    configuration, returning both empirical compliance (`allowed`, `violations`, `warnings`)
+    and exact live protocol/bandwidth physics (`physics`, `advisory_warnings`).
+    """
+    from Reely_Core.NBSC_Plus.nbsc_protocol import compute_nbsc_live_physics
+
+    tier = get_tier_limits(tape_type)
+    def_lo, def_hi = get_default_bandwidth_hz(tier.tier_key)
+    eff_lo = float(def_lo if bw_low_hz is None else bw_low_hz)
+    eff_hi = float(def_hi if bw_high_hz is None else bw_high_hz)
+    eff_hs = int(tier.default_hs_samples if hs_samples is None else hs_samples)
+    is_movie = bool(movie_mode)
+    eff_porch = int(tier.default_porch_samples if porch_samples is None else porch_samples)
+    if is_movie and porch_samples is None:
+        eff_porch = max(5, eff_porch)
+    eff_movie_ch2 = bool(is_movie and movie_detail_ch2)
+    eff_audio_mode = "vbi_video_first" if is_movie else audio_mode
+    eff_vbi_key = "none" if is_movie else vbi_audio_key
+    eff_ch_emp = (2 if eff_movie_ch2 else 1) if is_movie else (2 if int(channels) >= 2 else 1)
+
+    physics = compute_nbsc_live_physics(
+        int(width),
+        int(height),
+        float(target_fps),
+        channels=int(channels),
+        color=bool(color),
+        audio_mode=eff_audio_mode,
+        vbi_audio_key=eff_vbi_key,
+        hs_samples=eff_hs,
+        porch_samples=eff_porch,
+        vs_samples=192 if float(target_fps) < 10.0 else max(96, tier.min_vs_samples),
+        bw_low_hz=eff_lo,
+        bw_high_hz=eff_hi,
+        encoding_mode=encoding_mode,
+        tape_type=tier.tier_key,
+        movie_mode=is_movie,
+        movie_detail_ch2=eff_movie_ch2,
+        movie_restore_dar=bool(movie_restore_dar),
+        movie_cinemascope=bool(movie_cinemascope),
+        src_dar=src_dar,
+        movie_audio_mode=movie_audio_mode,
+    )
+
+    # Check empirical tier guardrails against requested geometry & channels
+    synthetic_preset = {
+        "width": int(width),
+        "height": int(height),
+        "fps": float(target_fps),
+        "channels": eff_ch_emp,
+    }
+    emp = evaluate_encode_config(
+        preset=synthetic_preset,
+        tape_type=tier.tier_key,
+        audio_mode=eff_audio_mode,
+        hs_samples=hs_samples,
+        porch_samples=porch_samples,
+        vbi_audio_key=eff_vbi_key,
+        audio_cap_db=audio_cap_db,
+        override_limits=bool(override_limits),
+    )
+
+    advisory: List[str] = []
+    if physics["dims_snapped"]:
+        advisory.append(
+            f"Resolution {int(width)}x{int(height)} aligns to {physics['width']}x{physics['height']} for NBSC+ scanline/chroma framing."
+        )
+    if physics["fps_clamped"]:
+        ch_tag = "Stereo" if physics["channels"] == 2 else "Mono"
+        advisory.append(
+            f"Will clamp to {physics['encoded_fps']:.2f} fps (48 kHz protocol slot ceiling for {physics['width']}x{physics['height']} {ch_tag}; requested {float(target_fps):g} fps)."
+        )
+    if physics["bw_exceeded"]:
+        advisory.append(
+            f"Bandwidth exceeded ({physics['req_bw_hz'] / 1000.0:.1f} kHz pixel rate > {eff_hi / 1000.0:.1f} kHz High Hz; clean ceiling ~{physics['bw_sustained_fps']:.2f} fps) — expect soft/smeared detail."
+        )
+    advisory.extend(evaluate_bandwidth_warnings(eff_lo, eff_hi, tier.tier_key))
+
+    out = dict(emp)
+    out["physics"] = physics
+    out["advisory_warnings"] = advisory
+    out["bw_low_hz"] = physics["bw_low_hz"]
+    out["bw_high_hz"] = physics["bw_high_hz"]
+    return out
+
+
+DEFAULT_NBSC_ENCODE_PREFS: Dict[str, Any] = {
+    "preset_key": "",
+    "width": 80,
+    "height": 60,
+    "target_fps": 15.0,
+    "channels": 1,
+    "tape_type": "type_ii",
+    "audio_mode": "vbi_video_first",
+    "vbi_audio_key": "adpcm_6k",
+    "bw_low_hz": 35.0,
+    "bw_high_hz": 14500.0,
+    "bw_custom": False,
+    "hs_samples": 10,
+    "porch_samples": 4,
+    "audio_cap_db": -12.0,
+    "encoding_mode": "hifi",
+    "color": True,
+    "auto_crop_black_bars": False,
+    "auto_rotate_vertical": True,
+    "tape_sim_profile": "clean",
+    "override_empirical_limits": False,
+    "max_duration_sec": 0,
+    "movie_mode": False,
+    "movie_detail_ch2": False,
+    "movie_res_mode": "auto",
+    "movie_restore_dar": True,
+    "movie_audio_mode": "fdm_4k_guarded",
+}
+
+
+def default_nbsc_encode_prefs(tape_type: Optional[str] = None) -> Dict[str, Any]:
+    """Build clean default NBSC+ GUI preferences (optionally seeded for `tape_type`)."""
+    prefs = dict(DEFAULT_NBSC_ENCODE_PREFS)
+    tk_key = normalize_tape_tier(tape_type or prefs["tape_type"])
+    tier = get_tier_limits(tk_key)
+    lo_hz, hi_hz = get_default_bandwidth_hz(tk_key)
+    prefs["tape_type"] = tk_key
+    prefs["bw_low_hz"] = lo_hz
+    prefs["bw_high_hz"] = hi_hz
+    prefs["bw_custom"] = False
+    prefs["hs_samples"] = int(tier.default_hs_samples)
+    prefs["porch_samples"] = int(tier.default_porch_samples)
+    prefs["audio_cap_db"] = float(tier.audio_cap_db)
+    prefs["vbi_audio_key"] = str(tier.default_vbi_key)
+    prefs["encoding_mode"] = str(tier.default_encoding_mode)
+    if tier.allow_stereo_video and tk_key in ("type_ii", "type_iv"):
+        prefs["width"] = 104
+        prefs["height"] = 78
+        prefs["channels"] = 2
+    else:
+        prefs["width"] = 80
+        prefs["height"] = 60
+        prefs["channels"] = 1
+    return prefs
+
+
+def resolve_nbsc_encode_prefs_path(app_or_path: Any = None) -> str:
+    """
+    Resolve the JSON file path for persistent NBSC+ GUI preferences.
+    Supports explicit file/dir paths, real `CassetteApp` instances, and isolated test stubs.
+    """
+    if isinstance(app_or_path, str) and app_or_path.strip():
+        p = app_or_path.strip()
+        if p.lower().endswith(".json"):
+            return p
+        return os.path.join(p, "nbsc_encode_prefs.json")
+    if app_or_path is not None:
+        logs_d = getattr(app_or_path, "logs_dir", None)
+        if isinstance(logs_d, str) and logs_d:
+            return os.path.join(logs_d, "nbsc_encode_prefs.json")
+        root_d = getattr(app_or_path, "root_dir", None)
+        if isinstance(root_d, str) and root_d:
+            return nbsc_encode_prefs_path_for(root_d)
+        exp_d = getattr(app_or_path, "export_dir", None)
+        if isinstance(exp_d, str) and exp_d:
+            return os.path.join(exp_d, ".nbsc_encode_prefs.json")
+    return NBSC_ENCODE_PREFS_FILE
+
+
+def _sanitize_nbsc_prefs(raw: Dict[str, Any], fallback_tape_type: Optional[str] = None) -> Dict[str, Any]:
+    tk_raw = raw.get("tape_type", fallback_tape_type or DEFAULT_NBSC_ENCODE_PREFS["tape_type"])
+    prefs = default_nbsc_encode_prefs(str(tk_raw))
+    try:
+        if "preset_key" in raw and isinstance(raw["preset_key"], str):
+            prefs["preset_key"] = raw["preset_key"].strip()
+        if "width" in raw:
+            prefs["width"] = max(32, min(384, int(round(float(raw["width"])))))
+        if "height" in raw:
+            prefs["height"] = max(24, min(320, int(round(float(raw["height"])))))
+        if "target_fps" in raw:
+            prefs["target_fps"] = round(max(0.5, min(60.0, float(raw["target_fps"]))), 2)
+        if "channels" in raw:
+            prefs["channels"] = 2 if int(raw["channels"]) >= 2 else 1
+        if "audio_mode" in raw and str(raw["audio_mode"]) in AUDIO_MUX_KEYS:
+            prefs["audio_mode"] = str(raw["audio_mode"])
+        if "vbi_audio_key" in raw and str(raw["vbi_audio_key"]) in VBI_AUDIO_META:
+            prefs["vbi_audio_key"] = str(raw["vbi_audio_key"])
+        if "bw_custom" in raw:
+            prefs["bw_custom"] = bool(raw["bw_custom"])
+        if "bw_low_hz" in raw:
+            prefs["bw_low_hz"] = round(max(10.0, min(500.0, float(raw["bw_low_hz"]))), 1)
+        if "bw_high_hz" in raw:
+            prefs["bw_high_hz"] = round(max(2000.0, min(22000.0, float(raw["bw_high_hz"]))), 1)
+        if prefs["bw_high_hz"] <= prefs["bw_low_hz"] + 500.0:
+            prefs["bw_high_hz"] = max(2000.0, prefs["bw_low_hz"] + 1000.0)
+        if "hs_samples" in raw:
+            hs_i = max(4, min(30, int(round(float(raw["hs_samples"])))))
+            prefs["hs_samples"] = hs_i if (hs_i % 2 == 0) else min(30, hs_i + 1)
+        if "porch_samples" in raw:
+            prefs["porch_samples"] = max(2, min(15, int(round(float(raw["porch_samples"])))))
+        if "audio_cap_db" in raw:
+            prefs["audio_cap_db"] = round(max(-30.0, min(-1.0, float(raw["audio_cap_db"]))), 1)
+        if "encoding_mode" in raw and str(raw["encoding_mode"]) in ("hifi", "worn_deck"):
+            prefs["encoding_mode"] = str(raw["encoding_mode"])
+        if "color" in raw:
+            prefs["color"] = bool(raw["color"])
+        if "auto_crop_black_bars" in raw:
+            prefs["auto_crop_black_bars"] = bool(raw["auto_crop_black_bars"])
+        if "auto_rotate_vertical" in raw:
+            prefs["auto_rotate_vertical"] = bool(raw["auto_rotate_vertical"])
+        if "tape_sim_profile" in raw and isinstance(raw["tape_sim_profile"], str) and raw["tape_sim_profile"].strip():
+            prefs["tape_sim_profile"] = raw["tape_sim_profile"].strip()
+        if "override_empirical_limits" in raw:
+            prefs["override_empirical_limits"] = bool(raw["override_empirical_limits"])
+        if "max_duration_sec" in raw and raw["max_duration_sec"] is not None:
+            prefs["max_duration_sec"] = max(0, min(7200, int(round(float(raw["max_duration_sec"])))))
+        if "movie_mode" in raw:
+            prefs["movie_mode"] = bool(raw["movie_mode"])
+        if "movie_detail_ch2" in raw:
+            prefs["movie_detail_ch2"] = bool(raw["movie_detail_ch2"])
+        if "movie_res_mode" in raw and isinstance(raw["movie_res_mode"], str):
+            mr = raw["movie_res_mode"].strip().lower()
+            if mr in ("auto", "160x60_anamorphic", "128x72_16_9", "160x90_16_9", "160x120_4_3", "128x96_4_3", "custom"):
+                prefs["movie_res_mode"] = mr
+        if "movie_restore_dar" in raw:
+            prefs["movie_restore_dar"] = bool(raw["movie_restore_dar"])
+        if "movie_audio_mode" in raw and isinstance(raw["movie_audio_mode"], str):
+            ma = raw["movie_audio_mode"].strip().lower()
+            if ma in ("fdm_4k", "fdm_4k_guarded", "fdm_5k"):
+                prefs["movie_audio_mode"] = ma
+    except Exception:
+        return default_nbsc_encode_prefs(fallback_tape_type)
+    return prefs
+
+
+def load_nbsc_encode_prefs(
+    app_or_path: Any = None,
+    *,
+    fallback_tape_type: Optional[str] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Load persistent NBSC+ GUI settings from JSON (`pure-stdlib` only).
+    Returns `(prefs_dict, loaded_from_disk)`; safely falls back to defaults if
+    the config file is missing, empty, or corrupted.
+    """
+    path = resolve_nbsc_encode_prefs_path(app_or_path)
+    if not os.path.isfile(path):
+        return default_nbsc_encode_prefs(fallback_tape_type), False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return default_nbsc_encode_prefs(fallback_tape_type), False
+        return _sanitize_nbsc_prefs(data, fallback_tape_type=fallback_tape_type), True
+    except Exception:
+        return default_nbsc_encode_prefs(fallback_tape_type), False
+
+
+def save_nbsc_encode_prefs(prefs: Dict[str, Any], app_or_path: Any = None) -> bool:
+    """Atomically persist NBSC+ GUI settings to JSON (`pure-stdlib` only)."""
+    path = resolve_nbsc_encode_prefs_path(app_or_path)
+    clean = _sanitize_nbsc_prefs(prefs if isinstance(prefs, dict) else {})
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".nbsc_prefs_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(clean, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp_path, path)
+            return True
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    except Exception:
+        return False
+
+
+def reset_nbsc_encode_prefs(
+    app_or_path: Any = None,
+    *,
+    fallback_tape_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reset NBSC+ GUI preferences back to clean defaults and persist immediately."""
+    defaults = default_nbsc_encode_prefs(fallback_tape_type)
+    save_nbsc_encode_prefs(defaults, app_or_path)
+    return defaults

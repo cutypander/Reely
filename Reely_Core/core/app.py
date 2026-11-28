@@ -200,6 +200,7 @@ class CassetteApp:
         self.convert_images_dir = os.path.join(self.to_convert_dir, "Images")
         self.convert_music_dir = os.path.join(self.to_convert_dir, "Music")
         self.convert_video_dir = os.path.join(self.to_convert_dir, "Video")
+        self.convert_movies_dir = os.path.join(self.to_convert_dir, "movies")
         self.received_dir = os.path.join(self.to_convert_dir, "Loop_folder")
 
         self.export_dir = os.path.join(root_dir, "Export")
@@ -226,6 +227,10 @@ class CassetteApp:
                 os.makedirs(d, exist_ok=True)
             except OSError:
                 pass
+        try:
+            os.makedirs(self.convert_movies_dir, exist_ok=True)
+        except OSError:
+            pass
 
         self._stage_initial_cassette_hierarchy()
         self.logger = Logger(self.logs_dir)
@@ -264,6 +269,7 @@ class CassetteApp:
         return {
             "root_dir": self.root_dir,
             "to_convert_dir": self.to_convert_dir,
+            "convert_movies_dir": self.convert_movies_dir,
             "export_dir": self.export_dir,
             "received_dir": self.received_dir,
             "converted_dir": self.converted_dir,
@@ -1693,6 +1699,60 @@ def run_cli_main() -> None:
     p_mus.add_argument("--play", action="store_true", help="Synthesize and play SID audio internally")
     p_mus.add_argument("--stop", action="store_true", help="Stop any active background audio playback process")
 
+    # Freeform NBSC+ Video Encoding & Decoding Subcommand
+    p_nbsc = sub.add_parser(
+        "nbsc",
+        help="Encode or decode NBSC+ analog cassette video with freeform [Resolution] [FPS] [Channels] & [Low–High Hz] bandwidth",
+    )
+    p_nbsc.add_argument("media", help="Input video/image file to encode, or NBSC+ .wav file when --decode is set")
+    p_nbsc.add_argument("-o", "--output", default=None, help="Output .wav (encode) or .mp4 (decode) path")
+    p_nbsc.add_argument("--decode", action="store_true", help="Decode an NBSC+ .wav back into a playable .mp4")
+    p_nbsc.add_argument("--res", default=None, help="Freeform resolution WxH (e.g. 80x48, 80x60, 96x72, 120x64, 128x96)")
+    p_nbsc.add_argument("--width", type=int, default=None, help="Freeform horizontal width in pixels (32..384)")
+    p_nbsc.add_argument("--height", type=int, default=None, help="Freeform vertical height in pixels (24..320)")
+    p_nbsc.add_argument("--fps", type=float, default=None, help="Target frame rate in FPS (0.5..30)")
+    p_nbsc.add_argument("--channels", choices=["1", "2", "mono", "stereo"], default=None, help="Video channels: mono (1) or stereo (2)")
+    p_nbsc.add_argument("--preset", default=None, help="Optional secondary preset key to seed defaults")
+    p_nbsc.add_argument("--tape-type", choices=["type_i", "type_ii", "type_iv", "worn_portable"], default=None, help="Tape tier")
+    p_nbsc.add_argument(
+        "--audio-mode",
+        choices=["vbi_video_first", "channel_split_music_first"],
+        default=None,
+        help="Audio multiplex mode",
+    )
+    p_nbsc.add_argument(
+        "--vbi-audio",
+        choices=["none", "adpcm_4k", "adpcm_6k", "adpcm_8k", "ulaw_6k"],
+        default=None,
+        help="VBI digital audio rate",
+    )
+    p_nbsc.add_argument("--low-hz", type=float, default=None, help="Custom high-pass Low Hz cutoff (e.g. 35)")
+    p_nbsc.add_argument("--high-hz", type=float, default=None, help="Custom low-pass High Hz ceiling (e.g. 14500)")
+    p_nbsc.add_argument("--mono-color", action="store_true", help="Encode monochrome B&W luma only")
+    p_nbsc.add_argument("--auto-crop", action="store_true", help="Auto-crop letterbox/pillarbox black bars")
+    p_nbsc.add_argument("--no-auto-crop", action="store_true", help="Disable Movie Mode default black-bar auto-cropping")
+    p_nbsc.add_argument("--no-auto-rotate", action="store_true", help="Disable 90-deg upright auto-rotation for vertical clips")
+    p_nbsc.add_argument("--sim", default="clean", help="Optional tape simulator profile (default: clean)")
+    p_nbsc.add_argument("--max-duration", type=float, default=None, help="Optional clip duration cap in seconds")
+    p_nbsc.add_argument("--start-sec", type=float, default=None, help="Optional source start offset in seconds")
+    p_nbsc.add_argument("--movie-mode", action="store_true", help="Enable opt-in NBSC+ Movie Mode (area downscale + 3-frame lookahead + ROI checkerboard)")
+    p_nbsc.add_argument(
+        "--movie-res",
+        choices=["auto", "160x60_anamorphic", "128x72_16_9", "160x90_16_9", "160x120_4_3", "128x96_4_3", "custom"],
+        default="auto",
+        help="Movie Mode resolution preset or 'auto' (best fit for source)",
+    )
+    p_nbsc.add_argument("--no-restore-dar", action="store_true", help="Keep raw tape height on Movie Mode decode instead of bicubic DAR restoration")
+    p_nbsc.add_argument("--movie-detail-ch2", action="store_true", help="Allocate Ch2 to extra Movie Mode checkerboard detail instead of analog audio (silent)")
+    p_nbsc.add_argument(
+        "--movie-audio",
+        choices=["fdm_4k", "fdm_4k_guarded", "fdm_5k"],
+        default="fdm_4k_guarded",
+        help="Movie Mode low-bitrate single-track FDM audio mode (default: fdm_4k_guarded)",
+    )
+    p_nbsc.add_argument("--override-limits", action="store_true", help="Bypass empirical tier limits (experimental)")
+    p_nbsc.add_argument("--dry-physics", action="store_true", help="Print live physics readout & warnings without encoding")
+
     sub.add_parser("test", help="Run loopback integrity self-test")
 
     args = parser.parse_args()
@@ -1874,6 +1934,228 @@ def run_cli_main() -> None:
                         print(f"Playing translated SID ({args.duration:.0f}s) via {player}...")
         else:
             app.action_music_translator()
+    elif args.cmd == "nbsc":
+        from Reely_Core.NBSC_Plus.nbsc_codec import NBSCVideoCodec, CassetteTapeSimulator
+        from Reely_Core.NBSC_Plus.nbsc_protocol import get_preset
+        from Reely_Core.core.empirical_limits import (
+            evaluate_freeform_encode_config,
+            format_default_bandwidth_label,
+            get_default_bandwidth_hz,
+            get_tier_limits,
+            load_nbsc_encode_prefs,
+        )
+        from Reely_Core.Data_Archival.vault_tags import (
+            build_nbsc_vault_filename,
+            format_honest_nbsc_stem,
+            parse_vault_filename,
+        )
+
+        if args.decode:
+            out_dir = getattr(app, "formatted_video_dir", None) or app.converted_dir
+            os.makedirs(out_dir, exist_ok=True)
+            tag_info = parse_vault_filename(args.media)
+            stem = tag_info.base_name or os.path.splitext(os.path.basename(args.media))[0]
+            out_mp4 = args.output or os.path.join(out_dir, f"{stem}_decoded_nbsc.mp4")
+            meta = NBSCVideoCodec.decode_nbsc_wav_to_mp4(
+                args.media, out_mp4, movie_restore_dar=not bool(args.no_restore_dar)
+            )
+            print(
+                f"Decoded NBSC+ WAV -> {out_mp4} ({meta['width']}x{meta['height']} @ "
+                f"{meta.get('fps', 2)} FPS, {meta['frames_decoded']} frames)"
+            )
+            return
+
+        prefs, _ = load_nbsc_encode_prefs(app)
+        p_key = args.preset or prefs.get("preset_key") or ""
+        p_obj = get_preset(p_key) if p_key else None
+        tape_type = args.tape_type or prefs.get("tape_type", "type_ii")
+        tier = get_tier_limits(tape_type)
+        audio_mode = args.audio_mode or prefs.get("audio_mode", "vbi_video_first")
+        vbi_key = args.vbi_audio or prefs.get("vbi_audio_key", tier.default_vbi_key)
+
+        w_val = int(p_obj.width) if p_obj else int(prefs.get("width", 80))
+        h_val = int(p_obj.height) if p_obj else int(prefs.get("height", 60))
+        if args.res and "x" in args.res.lower():
+            rw, rh = args.res.lower().split("x", 1)
+            w_val, h_val = int(rw.strip()), int(rh.strip())
+        if args.width is not None:
+            w_val = int(args.width)
+        if args.height is not None:
+            h_val = int(args.height)
+
+        fps_val = float(args.fps) if args.fps is not None else (float(p_obj.fps) if p_obj else float(prefs.get("target_fps", 15.0)))
+        if args.channels is not None:
+            ch_val = 2 if str(args.channels).lower() in ("2", "stereo") else 1
+        elif p_obj is not None:
+            ch_val = int(p_obj.channels)
+        else:
+            ch_val = int(prefs.get("channels", 1))
+
+        def_lo, def_hi = get_default_bandwidth_hz(tape_type)
+        lo_hz = float(args.low_hz) if args.low_hz is not None else (float(prefs["bw_low_hz"]) if prefs.get("bw_custom") else def_lo)
+        hi_hz = float(args.high_hz) if args.high_hz is not None else (float(prefs["bw_high_hz"]) if prefs.get("bw_custom") else def_hi)
+        use_override = bool(args.override_limits or prefs.get("override_empirical_limits", False))
+        use_movie = bool(args.movie_mode)
+        use_movie_ch2 = bool(use_movie and args.movie_detail_ch2)
+        movie_audio_cli = str(getattr(args, "movie_audio", "fdm_4k_guarded") or "fdm_4k_guarded")
+        movie_res_mode = str(getattr(args, "movie_res", "auto") or "auto")
+        restore_dar = not bool(getattr(args, "no_restore_dar", False))
+        auto_crop_on = (not bool(getattr(args, "no_auto_crop", False))) if use_movie else bool(args.auto_crop)
+        color_on = not bool(args.mono_color)
+
+        has_cli_w = (args.res is not None) or (args.width is not None) or (p_obj is not None)
+        has_cli_h = (args.res is not None) or (args.height is not None) or (p_obj is not None)
+        is_scope = False
+        src_dar_val: Optional[float] = None
+        if use_movie:
+            from Reely_Core.NBSC_Plus.nbsc_movie import resolve_movie_resolution
+
+            src_w_p, src_h_p = 16, 9
+            if os.path.isfile(args.media):
+                pr_m = NBSCVideoCodec.probe_media_geometry(args.media)
+                src_w_p = int(pr_m.get("dar_width", pr_m.get("width", 16)) or 16)
+                src_h_p = int(pr_m.get("dar_height", pr_m.get("height", 9)) or 9)
+                if auto_crop_on:
+                    c_inf = NBSCVideoCodec.detect_black_bar_crop(args.media, probe=pr_m)
+                    if c_inf is not None:
+                        src_w_p = int(c_inf["w"])
+                        src_h_p = int(c_inf["h"])
+            src_dar_val = float(src_w_p) / float(max(1, src_h_p))
+            eff_res_cli = "custom" if ((has_cli_w or has_cli_h) and movie_res_mode == "auto") else movie_res_mode
+            if eff_res_cli != "custom":
+                w_val, h_val, is_scope = resolve_movie_resolution(
+                    eff_res_cli,
+                    src_w_p,
+                    src_h_p,
+                    tape_type=tape_type,
+                    custom_w=w_val if has_cli_w else None,
+                    custom_h=h_val if has_cli_h else None,
+                )
+            else:
+                is_scope = src_dar_val >= 2.15
+            if args.fps is None and p_obj is None:
+                fps_val = 15.0
+            ch_val = 2 if use_movie_ch2 else 1
+            audio_mode = "vbi_video_first"
+            vbi_key = "none"
+
+        eff_porch = max(5, tier.default_porch_samples) if use_movie else tier.default_porch_samples
+        eval_res = evaluate_freeform_encode_config(
+            width=w_val,
+            height=h_val,
+            target_fps=fps_val,
+            channels=ch_val,
+            color=color_on,
+            tape_type=tape_type,
+            audio_mode=audio_mode,
+            hs_samples=tier.default_hs_samples,
+            porch_samples=eff_porch,
+            vbi_audio_key=vbi_key,
+            audio_cap_db=tier.audio_cap_db,
+            bw_low_hz=lo_hz,
+            bw_high_hz=hi_hz,
+            encoding_mode=tier.default_encoding_mode,
+            override_limits=use_override,
+            movie_mode=use_movie,
+            movie_detail_ch2=use_movie_ch2,
+            movie_restore_dar=restore_dar,
+            movie_cinemascope=is_scope,
+            src_dar=src_dar_val,
+            movie_audio_mode=movie_audio_cli,
+        )
+        phys = eval_res["physics"]
+        print(f"[NBSC+ Live Physics] {phys['summary']}")
+        print(f"[Tape Bandwidth Ref] {format_default_bandwidth_label(tape_type)} | Active: {lo_hz:.0f} Hz – {hi_hz:.0f} Hz")
+        for w_msg in eval_res["advisory_warnings"]:
+            print(f"[!] Trade-off Warning: {w_msg}")
+        for v_msg in eval_res["warnings"]:
+            print(f"[!] {v_msg}")
+        if not eval_res["allowed"]:
+            for v_msg in eval_res["violations"]:
+                print(f"[BLOCKED] {v_msg}")
+            sys.exit(2)
+        if args.dry_physics:
+            return
+
+        out_dir = getattr(app, "export_videos_dir", None) or app.export_dir
+        os.makedirs(out_dir, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(args.media))[0]
+        honest_h = int(phys.get("dar_height", phys["height"])) if (use_movie and restore_dar) else int(phys["height"])
+        honest_stem = format_honest_nbsc_stem(
+            stem,
+            width=int(phys.get("output_width", phys["width"])),
+            height=honest_h,
+            fps=phys["encoded_fps"],
+            channels=phys["channels"],
+            movie_mode=use_movie,
+        )
+        vault_name = build_nbsc_vault_filename(
+            honest_stem,
+            tape_type=tape_type,
+            fps=phys["encoded_fps"],
+            channels=phys["channels"],
+            audio_mode=audio_mode,
+            sim_profile=args.sim,
+        )
+        out_wav = args.output or os.path.join(out_dir, vault_name)
+        meta = NBSCVideoCodec.encode_video_to_nbsc_wav(
+            video_path=args.media,
+            output_wav_path=out_wav,
+            preset=p_key or "r10_standard",
+            color=color_on,
+            max_duration_sec=args.max_duration,
+            encoding_mode=tier.default_encoding_mode,
+            tape_type=tape_type,
+            audio_mode=audio_mode,
+            hs_samples_override=tier.default_hs_samples,
+            porch_samples_override=eff_porch,
+            vbi_audio_key=vbi_key,
+            audio_cap_db=tier.audio_cap_db,
+            override_empirical_limits=use_override,
+            auto_crop_black_bars=auto_crop_on,
+            auto_rotate_vertical=not bool(args.no_auto_rotate),
+            width_override=w_val if has_cli_w else None,
+            height_override=h_val if has_cli_h else None,
+            fps_override=fps_val,
+            channels_override=ch_val,
+            bw_low_hz=lo_hz,
+            bw_high_hz=hi_hz,
+            clamp_realtime_fps=True,
+            movie_mode=use_movie,
+            movie_detail_ch2=use_movie_ch2,
+            start_sec=args.start_sec,
+            movie_res_mode=eff_res_cli if use_movie else "auto",
+            movie_audio_mode=movie_audio_cli,
+        )
+        if args.output is None:
+            fin_h = int(meta.get("dar_height", meta["height"])) if (use_movie and restore_dar) else int(meta["height"])
+            final_stem = format_honest_nbsc_stem(
+                stem,
+                width=int(meta.get("output_width", meta["width"])),
+                height=fin_h,
+                fps=float(meta["fps"]),
+                channels=int(meta["channels"]),
+                movie_mode=use_movie,
+            )
+            final_name = build_nbsc_vault_filename(
+                final_stem,
+                tape_type=tape_type,
+                fps=float(meta["fps"]),
+                channels=int(meta["channels"]),
+                audio_mode=audio_mode,
+                sim_profile=args.sim,
+            )
+            final_wav = os.path.join(out_dir, final_name)
+            if final_wav != out_wav and os.path.isfile(out_wav):
+                os.replace(out_wav, final_wav)
+                out_wav = final_wav
+        if args.sim and args.sim != "clean":
+            CassetteTapeSimulator.simulate_wav(out_wav, out_wav, profile=args.sim)
+        print(
+            f"Encoded NBSC+ -> {out_wav} ({meta.get('output_width', meta['width'])}x{meta['height']} @ {meta['fps']:g} FPS, "
+            f"Ch={meta['channels']}, BW={meta['bw_low_hz']:.0f}-{meta['bw_high_hz']:.0f} Hz"
+            f"{', MovieMode=ON' if use_movie else ''})"
+        )
     elif args.cmd == "test":
         app.action_test()
     else:

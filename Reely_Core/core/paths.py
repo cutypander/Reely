@@ -19,6 +19,7 @@ RETRO_EMU_DIR = os.path.join(REELY_CORE_DIR, "Retro_Emu")
 LOGS_DIR = SETTINGS_DATA_DIR
 
 CONVERT_DIR = os.path.join(PROJECT_ROOT, "Convert")
+CONVERT_MOVIES_DIR = os.path.join(CONVERT_DIR, "movies")
 TO_CONVERT_DIR = CONVERT_DIR
 EXPORT_DIR = os.path.join(PROJECT_ROOT, "Export")
 FORMATTED_DIR = os.path.join(PROJECT_ROOT, "Formatted")
@@ -34,6 +35,7 @@ NBSC_RD_RESULTS_DIR = os.path.join(os.path.dirname(PROJECT_ROOT), "nbsc_rd_resul
 EXPERIMENT_MEDIA_DIR = os.path.join(os.path.dirname(PROJECT_ROOT), "To_experiment_with")
 
 GUI_SETTINGS_FILE = os.path.join(SETTINGS_DATA_DIR, "gui_settings.json")
+NBSC_ENCODE_PREFS_FILE = os.path.join(SETTINGS_DATA_DIR, "nbsc_encode_prefs.json")
 AUDIO_CONFIG_FILE = os.path.join(SETTINGS_DATA_DIR, "audio_config.json")
 LEGACY_AUDIO_CONFIG_FILE = os.path.join(PROJECT_ROOT, "audio_config.json")
 DECKS_FILE = os.path.join(DECKS_DATA_DIR, "decks.json")
@@ -65,6 +67,11 @@ def gui_settings_path_for(root_dir: str = PROJECT_ROOT) -> str:
     return os.path.join(settings_dir_for(root_dir), "gui_settings.json")
 
 
+def nbsc_encode_prefs_path_for(root_dir: str = PROJECT_ROOT) -> str:
+    """Return the canonical `nbsc_encode_prefs.json` path for `root_dir`."""
+    return os.path.join(settings_dir_for(root_dir), "nbsc_encode_prefs.json")
+
+
 def audio_config_path_for(root_dir: str = PROJECT_ROOT) -> str:
     """Return the canonical `audio_config.json` path for `root_dir`."""
     return os.path.join(settings_dir_for(root_dir), "audio_config.json")
@@ -88,6 +95,7 @@ def workspace_dirs_for(root_dir: str = PROJECT_ROOT) -> Tuple[str, ...]:
         os.path.join(root_dir, "Convert", "Loop_folder"),
         os.path.join(root_dir, "Convert", "Music"),
         os.path.join(root_dir, "Convert", "Video"),
+        os.path.join(root_dir, "Convert", "movies"),
         os.path.join(root_dir, "Export"),
         os.path.join(root_dir, "Export", "Images"),
         os.path.join(root_dir, "Export", "Loop_folder"),

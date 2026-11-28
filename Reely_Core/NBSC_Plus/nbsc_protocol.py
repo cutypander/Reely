@@ -50,7 +50,7 @@ ASPECT_FLAG_LABELS: Dict[int, str] = {
     ASPECT_1_1: "1:1",
 }
 
-# 3-bit Audio / VBI Digital Mode Flag packed in N2 FSK header (`audio_code`, 0..6)
+# 3-bit Audio / VBI Digital Mode Flag packed in N2 FSK header (`audio_code`, 0..7)
 AUDIO_CODE_NONE: int = 0
 AUDIO_CODE_SPLIT_ANALOG: int = 1
 AUDIO_CODE_VBI_ADPCM_4K: int = 2
@@ -58,6 +58,61 @@ AUDIO_CODE_VBI_ADPCM_6K: int = 3
 AUDIO_CODE_VBI_ADPCM_8K: int = 4
 AUDIO_CODE_VBI_ULAW_6K: int = 5
 AUDIO_CODE_VBI_DATA_PACKET: int = 6
+AUDIO_CODE_MOVIE_FDM: int = 7
+
+# 2-bit Movie Mode FDM Audio Flags (packed in bits 13..14 when movie_mode=True & audio_code=7)
+MOVIE_AUDIO_4K: int = 0
+MOVIE_AUDIO_4K_GUARDED: int = 1
+MOVIE_AUDIO_5K: int = 2
+
+MOVIE_AUDIO_ORDER: Tuple[str, ...] = ("fdm_4k", "fdm_4k_guarded", "fdm_5k")
+MOVIE_AUDIO_DEFAULT: str = "fdm_4k_guarded"
+MOVIE_AUDIO_LABELS: Dict[str, str] = {
+    "fdm_4k": "4 kHz (Max Video BW)",
+    "fdm_4k_guarded": "4 kHz Guarded (1 kHz Barrier)",
+    "fdm_5k": "5 kHz (Full Warm Audio)",
+}
+MOVIE_AUDIO_KEY_TO_CODE: Dict[str, int] = {
+    "fdm_4k": MOVIE_AUDIO_4K,
+    "fdm_4k_guarded": MOVIE_AUDIO_4K_GUARDED,
+    "fdm_5k": MOVIE_AUDIO_5K,
+}
+MOVIE_AUDIO_CODE_TO_KEY: Dict[int, str] = {v: k for k, v in MOVIE_AUDIO_KEY_TO_CODE.items()}
+MOVIE_AUDIO_CODE_META: Dict[int, Dict[str, Any]] = {
+    MOVIE_AUDIO_4K: {
+        "key": "fdm_4k",
+        "label": "4 kHz (Max Video BW)",
+        "audio_lp_hz": 3900.0,
+        "pilot_hz": 4050.0,
+        "nom_audio_hz": 4000,
+        "nom_video_lo_hz": 4000,
+    },
+    MOVIE_AUDIO_4K_GUARDED: {
+        "key": "fdm_4k_guarded",
+        "label": "4 kHz Guarded (1 kHz Barrier)",
+        "audio_lp_hz": 3950.0,
+        "pilot_hz": 5000.0,
+        "nom_audio_hz": 4000,
+        "nom_video_lo_hz": 5000,
+    },
+    MOVIE_AUDIO_5K: {
+        "key": "fdm_5k",
+        "label": "5 kHz (Full Warm Audio)",
+        "audio_lp_hz": 4850.0,
+        "pilot_hz": 5000.0,
+        "nom_audio_hz": 5000,
+        "nom_video_lo_hz": 5000,
+    },
+}
+
+
+def normalize_movie_audio_mode(mode: Optional[str]) -> str:
+    """Normalize a Movie Mode FDM audio selector key cleanly (pure-stdlib)."""
+    key = str(mode or MOVIE_AUDIO_DEFAULT).strip().lower()
+    if key in MOVIE_AUDIO_KEY_TO_CODE:
+        return key
+    return MOVIE_AUDIO_DEFAULT
+
 
 VBI_KEY_TO_AUDIO_CODE: Dict[str, int] = {
     "adpcm_4k": AUDIO_CODE_VBI_ADPCM_4K,
@@ -75,6 +130,7 @@ AUDIO_CODE_META: Dict[int, Tuple[str, str, int, str]] = {
     AUDIO_CODE_VBI_ADPCM_8K: ("adpcm_8k", "VBI 8k ADPCM", 8000, "adpcm"),
     AUDIO_CODE_VBI_ULAW_6K: ("ulaw_6k", "VBI 6k u-Law", 6000, "ulaw"),
     AUDIO_CODE_VBI_DATA_PACKET: ("vbi_data", "VBI Data", 0, "vbi_data"),
+    AUDIO_CODE_MOVIE_FDM: ("movie_fdm", "FDM Movie Audio", SAMPLE_RATE, "fdm"),
 }
 
 # 2-bit VBI Digital Phase Modulation Flag (Test #4 proven sweet spot, bits 13..14 of packed width)
@@ -82,6 +138,13 @@ VBI_MOD_FSK: int = 0
 VBI_MOD_DBPSK: int = 1
 VBI_MOD_DQPSK: int = 2
 VBI_DATA_PAYLOAD_BYTES: int = 16
+
+# NBSC+ Vision 3-Byte Dynamic Scene Metadata VBI Packet Constants
+VISION_MAGIC: bytes = b"NV1"
+VISION_AUDIO_TAG: int = 0x56  # 'V' tag preceding 3 Vision bytes in VBI audio trailer
+VISION_PKT_BYTES: int = 8     # b"NV1" (3B) + Vision payload (3B) + CRC-16-CCITT (2B)
+VISION_VBI_SAMPLES: int = 8 + VISION_PKT_BYTES * 8 * 2 + 8  # 144 samples (3.0 ms @ 48 kHz)
+MOVIE_PREFRAME_SAMPLES: int = 176  # Fixed Channel 1 pre-frame Movie Mode header slot before Line 0 H-Sync
 
 VBI_MOD_KEY_TO_CODE: Dict[str, int] = {
     "fsk": VBI_MOD_FSK,
@@ -642,6 +705,8 @@ class NBSCGeometry:
     vbi_audio_bits_per_ch: int = 0
     vbi_audio_samples_per_ch: int = 0
     vbi_data_samples_per_ch: int = 0
+    vbi_vision_samples_per_ch: int = 0
+    movie_preframe_samples: int = 0
 
 
 @dataclass(frozen=True)
@@ -668,6 +733,8 @@ class NBSCStreamHeader:
     audio_code: int = 0
     pal_chroma_alt: bool = False
     vbi_mod_mode: int = VBI_MOD_FSK
+    vision_vbi: bool = False
+    movie_mode: bool = False
 
     @property
     def is_rotated_vertical(self) -> bool:
@@ -678,16 +745,69 @@ class NBSCStreamHeader:
         return ASPECT_FLAG_LABELS.get(int(self.aspect_flag) & 0x03, "4:3")
 
     @property
+    def is_movie_cinemascope(self) -> bool:
+        """Flag (`2.39:1` cinemascope DAR) packed in bit 15 of `packed_w` when `movie_mode=True`."""
+        return bool(self.movie_mode and self.vision_vbi)
+
+    @property
+    def output_width(self) -> int:
+        return int(self.width) * (2 if self.movie_mode else 1)
+
+    def movie_dar_height(self, restore_dar: bool = True) -> int:
+        """Compute restored display height from Movie Mode DAR (`160x60 -> 160x90 / 160x120 / 160x68`)."""
+        h_tx = int(self.height)
+        if not self.movie_mode or not restore_dar:
+            return h_tx
+        out_w = self.output_width
+        af = int(self.aspect_flag) & 0x03
+        if self.is_movie_cinemascope:
+            dar = 2.39
+        elif af == ASPECT_4_3:
+            dar = 4.0 / 3.0
+        elif af in (ASPECT_16_9, ASPECT_9_16_ROTATED):
+            dar = 16.0 / 9.0
+        else:
+            dar = 1.0
+        raw_h = int(round((float(out_w) / dar) / 2.0)) * 2
+        max_h = min(320, (int(round(float(h_tx) * 2.25)) // 2) * 2)
+        target_h = max(h_tx, min(max_h, raw_h))
+        return target_h if target_h > h_tx + 2 else h_tx
+
+    def display_size(self, movie_restore_dar: bool = True) -> Tuple[int, int]:
+        """Return `(display_width, display_height)` accounting for Movie Mode DAR restoration and 90° rotation."""
+        out_w = self.output_width
+        h_eff = self.movie_dar_height(restore_dar=movie_restore_dar)
+        return (h_eff, out_w) if self.is_rotated_vertical else (out_w, h_eff)
+
+    @property
     def display_width(self) -> int:
-        return int(self.height) if self.is_rotated_vertical else int(self.width)
+        return int(self.height) if self.is_rotated_vertical else self.output_width
 
     @property
     def display_height(self) -> int:
-        return int(self.width) if self.is_rotated_vertical else int(self.height)
+        return self.output_width if self.is_rotated_vertical else int(self.height)
+
+    @property
+    def is_movie_fdm(self) -> bool:
+        return bool(self.movie_mode and int(self.audio_code) == AUDIO_CODE_MOVIE_FDM)
+
+    @property
+    def movie_fdm_code(self) -> int:
+        vm = int(self.vbi_mod_mode)
+        return vm if vm in MOVIE_AUDIO_CODE_META else MOVIE_AUDIO_4K_GUARDED
+
+    @property
+    def movie_fdm_key(self) -> str:
+        return MOVIE_AUDIO_CODE_TO_KEY.get(self.movie_fdm_code, MOVIE_AUDIO_DEFAULT)
+
+    @property
+    def movie_fdm_params(self) -> Dict[str, Any]:
+        return dict(MOVIE_AUDIO_CODE_META[self.movie_fdm_code])
 
     @property
     def has_audio(self) -> bool:
-        return AUDIO_CODE_SPLIT_ANALOG <= int(self.audio_code) <= AUDIO_CODE_VBI_ULAW_6K
+        ac = int(self.audio_code)
+        return (AUDIO_CODE_SPLIT_ANALOG <= ac <= AUDIO_CODE_VBI_ULAW_6K) or self.is_movie_fdm
 
     @property
     def has_vbi_data(self) -> bool:
@@ -708,6 +828,8 @@ class NBSCStreamHeader:
 
     @property
     def audio_label(self) -> str:
+        if self.is_movie_fdm:
+            return f"FDM {self.movie_fdm_params['label']}"
         meta = AUDIO_CODE_META.get(int(self.audio_code), AUDIO_CODE_META[AUDIO_CODE_NONE])
         return meta[1]
 
@@ -735,8 +857,17 @@ class NBSCStreamHeader:
             | ((1 if self.embed_vitc else 0) << 6)
             | ((af & 0x01) << 7)
         )
-        packed_w = (int(self.width) & 0x0FFF) | ((1 if self.pal_chroma_alt else 0) << 12) | (vm << 13)
-        packed_h = (int(self.height) & 0x0FFF) | (ac << 12)
+        packed_w = (
+            (int(self.width) & 0x0FFF)
+            | ((1 if self.pal_chroma_alt else 0) << 12)
+            | (vm << 13)
+            | ((1 if self.vision_vbi else 0) << 15)
+        )
+        packed_h = (
+            (int(self.height) & 0x0FFF)
+            | (ac << 12)
+            | ((1 if self.movie_mode else 0) << 15)
+        )
         spp_byte = (
             (((af >> 1) & 0x01) << 7)
             | ((int(self.spp_y) & 0x07) << 4)
@@ -790,8 +921,10 @@ class NBSCStreamHeader:
         width = int(packed_w) & 0x0FFF
         pal_chroma_alt = bool((int(packed_w) >> 12) & 0x01)
         vbi_mod_mode = (int(packed_w) >> 13) & 0x03
+        vision_vbi = bool((int(packed_w) >> 15) & 0x01)
         height = int(packed_h) & 0x0FFF
         audio_code = (int(packed_h) >> 12) & 0x07
+        movie_mode = bool((int(packed_h) >> 15) & 0x01)
         interlace = max(1, (flags >> 2) & 0x07)
         copy_rem = (tile_vs_byte >> 6) & 0x03
         vs_code = (tile_vs_byte >> 4) & 0x03
@@ -820,6 +953,8 @@ class NBSCStreamHeader:
             audio_code=audio_code,
             pal_chroma_alt=pal_chroma_alt,
             vbi_mod_mode=vbi_mod_mode,
+            vision_vbi=vision_vbi,
+            movie_mode=movie_mode,
         )
         return hdr if hdr.is_sane() else None
 
@@ -847,9 +982,10 @@ class NBSCStreamHeader:
             return False
         if not (0 <= int(self.aspect_flag) <= 3):
             return False
-        if not (0 <= int(self.audio_code) <= 6):
+        if not (0 <= int(self.audio_code) <= AUDIO_CODE_MOVIE_FDM):
             return False
-        if not (0 <= int(self.vbi_mod_mode) <= 2):
+        max_vm = 3 if self.movie_mode else 2
+        if not (0 <= int(self.vbi_mod_mode) <= max_vm):
             return False
         return True
 
@@ -859,14 +995,22 @@ class NBSCStreamHeader:
         act_y = tw * self.spp_y
         act_c = (cw * self.spp_c) if self.color else 0
         nom_line = self.hs_samples + 2 * self.porch_samples + act_y + act_c
-        lines_per_field_ch = max(1, (self.height // self.interlace) // self.channels)
+        if self.movie_mode:
+            lines_per_field_ch = max(1, self.height // self.interlace)
+            movie_preframe_samps = MOVIE_PREFRAME_SAMPLES
+        else:
+            lines_per_field_ch = max(1, (self.height // self.interlace) // self.channels)
+            movie_preframe_samps = 0
         sub_per_field_ch = lines_per_field_ch * self.n_tiles
-        nom_payload_span = self.vs_samples + sub_per_field_ch * nom_line + self.hs_samples
+        nom_payload_span = (
+            self.vs_samples + movie_preframe_samps + sub_per_field_ch * nom_line + self.hs_samples
+        )
 
         vbi_blk = 0
         vbi_bits_ch = 0
         vbi_samps_ch = 0
         vbi_data_samps_ch = 0
+        vbi_vision_samps_ch = 0
         if self.is_vbi_audio:
             vbi_blk = max(16, int(round(float(self.vbi_audio_sr_hz) / max(0.25, float(self.fps)))))
             if self.vbi_codec_kind == "adpcm":
@@ -880,6 +1024,9 @@ class NBSCStreamHeader:
         elif self.has_vbi_data:
             vbi_data_samps_ch = vbi_dpsk_packet_samples(VBI_DATA_PAYLOAD_BYTES, int(self.vbi_mod_mode), sr=sample_rate)
             nom_payload_span += vbi_data_samps_ch
+        elif self.vision_vbi and not self.movie_mode:
+            vbi_vision_samps_ch = VISION_VBI_SAMPLES
+            nom_payload_span += vbi_vision_samps_ch
 
         vitc_gap = int(round((228.0 / float(VITC_BAUD) + 0.04) * sample_rate)) if self.embed_vitc else 0
         return NBSCGeometry(
@@ -899,13 +1046,50 @@ class NBSCStreamHeader:
             vbi_audio_bits_per_ch=vbi_bits_ch,
             vbi_audio_samples_per_ch=vbi_samps_ch,
             vbi_data_samples_per_ch=vbi_data_samps_ch,
+            vbi_vision_samples_per_ch=vbi_vision_samps_ch,
+            movie_preframe_samples=movie_preframe_samps,
         )
+
+    def exact_field_slot_samples(self, sample_rate: int = SAMPLE_RATE) -> int:
+        """
+        Return exact integer samples per field slot matching the encoded header.
+        Newly encoded VBI streams already reserve >=24 guard samples via `solve_realtime_nbsc_fps`,
+        while pre-patch Vault WAVs retain their exact historical `nom_payload_span` / `sr/fps` slot.
+        """
+        geom = self.derived_geometry(sample_rate=sample_rate)
+        if self.has_audio:
+            return max(geom.nom_payload_span, int(round(float(sample_rate) / max(0.25, float(self.fps)))))
+        return geom.nom_payload_span
+
+    def exact_playback_fps(self, sample_rate: int = SAMPLE_RATE) -> float:
+        """
+        Return exact unquantized A/V frame rate `sample_rate / field_slot_samples`
+        for 1:1 real-time A/V streams (zero 0.01-FPS drift), or `self.fps` for
+        slow-time archival streams (`nom_payload_span > sr / fps`).
+        """
+        if self.has_audio:
+            geom = self.derived_geometry(sample_rate=sample_rate)
+            rt_slot = int(round(float(sample_rate) / max(0.25, float(self.fps))))
+            if geom.nom_payload_span <= rt_slot:
+                return float(sample_rate) / float(max(1, rt_slot))
+        return max(0.25, float(self.fps))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "NBSCStreamHeader":
+        is_mov = bool(d.get("movie_mode", False))
+        eff_bit15 = (
+            bool(d["movie_cinemascope"])
+            if (is_mov and "movie_cinemascope" in d)
+            else bool(d.get("vision_vbi", False))
+        )
+        ac_val = int(d.get("audio_code", 0)) & 0x07
+        if is_mov and ac_val == AUDIO_CODE_MOVIE_FDM and "movie_audio_mode" in d:
+            vm_val = MOVIE_AUDIO_KEY_TO_CODE[normalize_movie_audio_mode(d.get("movie_audio_mode"))]
+        else:
+            vm_val = int(d.get("vbi_mod_mode", VBI_MOD_FSK)) & 0x03
         return cls(
             version=int(d.get("version", 2)),
             color=bool(d.get("color", True)),
@@ -924,9 +1108,11 @@ class NBSCStreamHeader:
             n_tiles=max(1, int(d.get("n_tiles", 1))),
             copy_rem=int(d.get("copy_rem", 0)),
             aspect_flag=int(d.get("aspect_flag", 0)) & 0x03,
-            audio_code=int(d.get("audio_code", 0)) & 0x07,
+            audio_code=ac_val,
             pal_chroma_alt=bool(d.get("pal_chroma_alt", False)),
-            vbi_mod_mode=int(d.get("vbi_mod_mode", VBI_MOD_FSK)) & 0x03,
+            vbi_mod_mode=vm_val,
+            vision_vbi=eff_bit15,
+            movie_mode=is_mov,
         )
 
     def summary_label(self) -> str:
@@ -936,9 +1122,11 @@ class NBSCStreamHeader:
         rot_str = " 90°V->Upright" if self.is_rotated_vertical else ""
         aud_str = f" | {self.audio_label}" if self.has_audio else ""
         vbi_str = f" | VBI {self.vbi_mod_label}" if self.has_vbi_data else ""
+        vis_str = " | Vision" if self.vision_vbi else ""
+        mov_str = " | MovieMode" if self.movie_mode else ""
         return (
             f"{self.display_width}x{self.display_height} @ {self.fps:g} FPS "
-            f"({self.interlace}:1 {ch_str} {col_str}{pal_str} [{self.aspect_label}]{rot_str}{aud_str}{vbi_str})"
+            f"({self.interlace}:1 {ch_str} {col_str}{pal_str} [{self.aspect_label}]{rot_str}{aud_str}{vbi_str}{vis_str}{mov_str})"
         )
 
 
@@ -964,6 +1152,8 @@ def solve_realtime_nbsc_fps(
     vbi_mod_mode: int = VBI_MOD_FSK,
     embed_vitc: bool = False,
     allow_slow_time: bool = True,
+    vision_vbi: bool = False,
+    movie_mode: bool = False,
 ) -> Tuple[float, NBSCGeometry, int, bool]:
     """
     Solve the highest 0.01-FPS-quantized frame rate (`<= target_fps`) whose
@@ -994,12 +1184,16 @@ def solve_realtime_nbsc_fps(
             audio_code=audio_code,
             pal_chroma_alt=bool(pal_chroma_alt),
             vbi_mod_mode=vbi_mod_mode,
+            vision_vbi=bool(vision_vbi),
+            movie_mode=bool(movie_mode),
         )
         return hdr.derived_geometry(sr), int(round(float(sr) / f_q))
 
+    vbi_guard = 24 if (AUDIO_CODE_VBI_ADPCM_4K <= int(audio_code) <= AUDIO_CODE_VBI_DATA_PACKET or vision_vbi) else 0
+
     hi_q = max(25, min(6000, int(round(float(target_fps) * 100.0))))
     g_hi, slot_hi = _eval_q(hi_q)
-    if g_hi.nom_payload_span <= slot_hi:
+    if g_hi.nom_payload_span + vbi_guard <= slot_hi:
         return float(hi_q) / 100.0, g_hi, slot_hi, True
 
     lo_q = 25
@@ -1010,9 +1204,9 @@ def solve_realtime_nbsc_fps(
         _, _, vbi_sr, codec_kind = AUDIO_CODE_META[int(audio_code)]
         bits_per_samp = 4.0 if codec_kind == "adpcm" else 8.0
         vbi_samps_per_sec_ch = (bits_per_samp * float(vbi_sr) / float(max(1, channels))) * 2.0
-        if vbi_samps_per_sec_ch >= float(sr) * 0.98 or g_lo.nom_payload_span > slot_lo:
+        if vbi_samps_per_sec_ch >= float(sr) * 0.98 or g_lo.nom_payload_span + vbi_guard > slot_lo:
             vbi_impossible = True
-    elif g_lo.nom_payload_span > slot_lo:
+    elif g_lo.nom_payload_span + vbi_guard > slot_lo:
         vbi_impossible = True
 
     if vbi_impossible:
@@ -1026,13 +1220,13 @@ def solve_realtime_nbsc_fps(
         slow_fps = min(float(hi_q) / 100.0, max(1.0, round(float(sr) / (2.5 * float(base_no_vbi)), 2)))
         slow_q = max(lo_q, min(hi_q, int(round(slow_fps * 100.0))))
         g_slow, _ = _eval_q(slow_q)
-        return float(slow_q) / 100.0, g_slow, g_slow.nom_payload_span, False
+        return float(slow_q) / 100.0, g_slow, g_slow.nom_payload_span + vbi_guard, False
 
     lo, hi = lo_q, hi_q
     while lo < hi:
         mid = (lo + hi + 1) // 2
         gm, sm = _eval_q(mid)
-        if gm.nom_payload_span <= sm:
+        if gm.nom_payload_span + vbi_guard <= sm:
             lo = mid
         else:
             hi = mid - 1
@@ -1042,14 +1236,372 @@ def solve_realtime_nbsc_fps(
     best_g, best_slot = _eval_q(best_q)
     for q_cand in range(max(lo_q, lo - 25), min(hi_q, lo + 25) + 1):
         gc, sc = _eval_q(q_cand)
-        if gc.nom_payload_span <= sc and (best_g.nom_payload_span > best_slot or q_cand > best_q):
+        if gc.nom_payload_span + vbi_guard <= sc and (best_g.nom_payload_span + vbi_guard > best_slot or q_cand > best_q):
             best_q, best_g, best_slot = q_cand, gc, sc
 
-    while best_q > lo_q and best_g.nom_payload_span > best_slot:
+    while best_q > lo_q and best_g.nom_payload_span + vbi_guard > best_slot:
         best_q -= 1
         best_g, best_slot = _eval_q(best_q)
 
     return float(best_q) / 100.0, best_g, best_slot, True
+
+
+def align_freeform_nbsc_dims(
+    width: int,
+    height: int,
+    *,
+    channels: int = 1,
+    interlace: int = 2,
+    color: bool = True,
+    chroma_div: int = 4,
+    max_tile_px: int = 160,
+) -> Tuple[int, int, int]:
+    """
+    Snap arbitrary user `[width, height]` to exact NBSC+ tile, chroma-subsampling,
+    and interlace/stereo row-partition boundaries: `(eff_w, eff_h, n_tiles)`.
+    """
+    req_w = max(32, min(384, int(width)))
+    req_h = max(24, min(320, int(height)))
+    ch = 2 if int(channels) >= 2 else 1
+    il = max(1, min(6, int(interlace)))
+    cdiv = 4 if int(chroma_div) >= 4 else 2
+    tile_cap = max(32, int(max_tile_px))
+
+    n_tiles = max(1, min(8, int(math.ceil(float(req_w) / float(tile_cap)))))
+    w_unit = (cdiv * 2) if color else 2
+    w_step = max(4, n_tiles * w_unit)
+    h_step = max(2, il * ch)
+
+    eff_w = max(w_step, min(384, int(round(float(req_w) / float(w_step))) * w_step))
+    eff_h = max(h_step, min(320, int(round(float(req_h) / float(h_step))) * h_step))
+
+    n_tiles = max(1, min(8, int(math.ceil(float(eff_w) / float(tile_cap)))))
+    while n_tiles > 1 and ((eff_w % n_tiles) != 0 or ((eff_w // n_tiles) % w_unit) != 0):
+        n_tiles -= 1
+    if ((eff_w // n_tiles) % w_unit) != 0:
+        w_step = max(4, n_tiles * w_unit)
+        eff_w = max(w_step, min(384, int(round(float(eff_w) / float(w_step))) * w_step))
+    return eff_w, eff_h, n_tiles
+
+
+def compute_nbsc_live_physics(
+    width: int,
+    height: int,
+    target_fps: float,
+    *,
+    channels: int = 1,
+    color: bool = True,
+    audio_mode: str = "vbi_video_first",
+    vbi_audio_key: str = "none",
+    hs_samples: int = 10,
+    porch_samples: int = 6,
+    vs_samples: int = 96,
+    bw_low_hz: float = 35.0,
+    bw_high_hz: float = 14500.0,
+    encoding_mode: str = "hifi",
+    tape_type: Optional[str] = None,
+    sr: int = SAMPLE_RATE,
+    movie_mode: bool = False,
+    movie_detail_ch2: bool = False,
+    movie_restore_dar: bool = True,
+    movie_cinemascope: bool = False,
+    src_dar: Optional[float] = None,
+    movie_audio_mode: str = MOVIE_AUDIO_DEFAULT,
+) -> Dict[str, Any]:
+    """
+    Pure-stdlib live NBSC+ physics calculator.
+
+    Computes exact achievable 1:1 real-time FPS from `NBSCStreamHeader.derived_geometry`
+    (`geom`), analog passband-sustained FPS from `[bw_low_hz, bw_high_hz]`, required
+    pixel bandwidth (`req_bw_hz`), and honest clamping/smearing diagnostics.
+    """
+    is_movie = bool(movie_mode)
+    is_ch2_detail = bool(is_movie and movie_detail_ch2)
+    norm_fdm_audio = normalize_movie_audio_mode(movie_audio_mode)
+    fdm_code = MOVIE_AUDIO_KEY_TO_CODE[norm_fdm_audio]
+    fdm_meta = MOVIE_AUDIO_CODE_META[fdm_code]
+    req_fps = max(0.25, min(60.0, float(target_fps)))
+    req_ch = 2 if (is_ch2_detail or int(channels) >= 2) else 1
+    if is_movie:
+        eff_ch = 2 if is_ch2_detail else 1
+    else:
+        eff_ch = 1 if audio_mode == "channel_split_music_first" else req_ch
+    is_slow = req_fps <= 4.0
+    interlace = 1 if is_slow else 2
+    chroma_div = 2 if is_slow else 4
+    enc_mode = "worn_deck" if encoding_mode == "worn_deck" else "hifi"
+    is_worn = enc_mode == "worn_deck" or (str(tape_type or "").strip().lower() == "worn_portable")
+    max_tile_px = 64 if is_worn else 160
+
+    eff_w, eff_h, n_tiles = align_freeform_nbsc_dims(
+        width,
+        height,
+        channels=eff_ch,
+        interlace=interlace,
+        color=bool(color),
+        chroma_div=chroma_div,
+        max_tile_px=max_tile_px,
+    )
+
+    hs = max(4, min(30, int(hs_samples)))
+    if (hs % 2) != 0:
+        hs = min(30, hs + 1)
+    porch = max(2, min(15, int(porch_samples)))
+    vs = int(vs_samples) if int(vs_samples) in VS_LEN_TABLE else (192 if req_fps < 10.0 else 96)
+
+    lo_hz = max(5.0, min(2000.0, float(bw_low_hz)))
+    hi_hz = max(lo_hz + 500.0, min(23000.0, float(bw_high_hz)))
+    usable_bw_hz = max(500.0, hi_hz - lo_hz)
+
+    if is_movie:
+        audio_code = AUDIO_CODE_NONE if is_ch2_detail else AUDIO_CODE_MOVIE_FDM
+    elif audio_mode == "channel_split_music_first":
+        audio_code = AUDIO_CODE_SPLIT_ANALOG
+    elif vbi_audio_key in VBI_KEY_TO_AUDIO_CODE:
+        audio_code = VBI_KEY_TO_AUDIO_CODE[vbi_audio_key]
+    else:
+        audio_code = AUDIO_CODE_NONE
+
+    pal_alt = bool(color and not is_worn and not is_movie)
+    vbi_mod_code = (
+        fdm_code
+        if (is_movie and not is_ch2_detail)
+        else select_vbi_digital_mode(tape_type, enc_mode, preset_key="nbsc_plus_freeform")
+    )
+    vision_on = bool((not is_movie) and (audio_code != AUDIO_CODE_SPLIT_ANALOG))
+
+    # Choose samples-per-pixel (`spp_y`, `spp_c`): crisp 1-sample pulses on broadband hi-fi,
+    # or wider 2-sample pulses when worn-deck mode is active or narrow bandwidth allows it without FPS loss.
+    if is_slow:
+        spp_y = 3 if req_fps <= 1.5 else 2
+        spp_c = spp_y
+    elif is_worn:
+        spp_y = 2
+        spp_c = 2
+    else:
+        spp_y = 1
+        spp_c = 1
+        if hi_hz < 9200.0:
+            cand_fps2, _, _, cand_ok2 = solve_realtime_nbsc_fps(
+                req_fps,
+                sr=sr,
+                width=eff_w,
+                height=eff_h,
+                interlace=interlace,
+                channels=eff_ch,
+                color=bool(color),
+                chroma_div=chroma_div,
+                spp_y=2,
+                spp_c=2,
+                hs_samples=hs,
+                porch_samples=porch,
+                vs_samples=vs,
+                n_tiles=n_tiles,
+                aspect_flag=0,
+                audio_code=audio_code,
+                pal_chroma_alt=pal_alt,
+                vbi_mod_mode=vbi_mod_code,
+                embed_vitc=False,
+                allow_slow_time=True,
+                vision_vbi=vision_on,
+                movie_mode=is_movie,
+            )
+            if cand_ok2 and cand_fps2 + 0.05 >= req_fps:
+                spp_y = 2
+                spp_c = 2
+
+    slot_max_fps, max_geom, _max_slot, slot_rt_ok = solve_realtime_nbsc_fps(
+        60.0,
+        sr=sr,
+        width=eff_w,
+        height=eff_h,
+        interlace=interlace,
+        channels=eff_ch,
+        color=bool(color),
+        chroma_div=chroma_div,
+        spp_y=spp_y,
+        spp_c=spp_c,
+        hs_samples=hs,
+        porch_samples=porch,
+        vs_samples=vs,
+        n_tiles=n_tiles,
+        aspect_flag=0,
+        audio_code=audio_code,
+        pal_chroma_alt=pal_alt,
+        vbi_mod_mode=vbi_mod_code,
+        embed_vitc=False,
+        allow_slow_time=True,
+        vision_vbi=vision_on,
+        movie_mode=is_movie,
+    )
+    encoded_fps, enc_geom, field_slot, enc_rt_ok = solve_realtime_nbsc_fps(
+        req_fps,
+        sr=sr,
+        width=eff_w,
+        height=eff_h,
+        interlace=interlace,
+        channels=eff_ch,
+        color=bool(color),
+        chroma_div=chroma_div,
+        spp_y=spp_y,
+        spp_c=spp_c,
+        hs_samples=hs,
+        porch_samples=porch,
+        vs_samples=vs,
+        n_tiles=n_tiles,
+        aspect_flag=0,
+        audio_code=audio_code,
+        pal_chroma_alt=pal_alt,
+        vbi_mod_mode=vbi_mod_code,
+        embed_vitc=is_slow and (audio_code == AUDIO_CODE_NONE),
+        allow_slow_time=True,
+        vision_vbi=vision_on,
+        movie_mode=is_movie,
+    )
+    if (not is_movie) and audio_code == AUDIO_CODE_SPLIT_ANALOG and (field_slot - enc_geom.nom_payload_span) >= (VISION_VBI_SAMPLES + 24):
+        vision_on = True
+
+    # Analog passband symbol model (`[bw_low_hz, bw_high_hz]` -> sustained un-smeared FPS & pixel BW)
+    sync_sym_line = max(4, int(round(float(hs + 2 * porch) / float(max(1, spp_y)))))
+    line_symbols = enc_geom.tw + (enc_geom.cw if color else 0) + sync_sym_line
+    vbi_sym = (
+        enc_geom.vbi_audio_samples_per_ch
+        + enc_geom.vbi_vision_samples_per_ch
+        + enc_geom.vbi_data_samples_per_ch
+        + enc_geom.movie_preframe_samples
+    ) // 2
+    symbols_per_field_ch = max(16, enc_geom.sub_per_field_ch * line_symbols + (vs // 2) + vbi_sym)
+
+    bw_sustained_fps = round(min(60.0, (2.0 * usable_bw_hz) / float(symbols_per_field_ch)), 2)
+    achievable_clean_fps = round(min(float(slot_max_fps), float(bw_sustained_fps)), 2)
+    achievable_target_fps = round(min(float(encoded_fps), float(bw_sustained_fps)), 2)
+
+    stream_nyquist_hz = 0.5 * float(symbols_per_field_ch) * float(encoded_fps)
+    # Horizontal spatial detail knee on active scanlines (calibrated to databank 104px@11.6kHz / 160px@14.5kHz)
+    spatial_knee_hz = (9000.0 / float(max(1, spp_y))) * min(1.85, max(0.55, float(eff_w) / 104.0))
+    req_bw_hz = round(max(stream_nyquist_hz, spatial_knee_hz if not is_slow else stream_nyquist_hz), 1)
+    smear_ratio = round(req_bw_hz / max(500.0, hi_hz), 2)
+    fps_clamped = bool(req_fps > float(encoded_fps) + 0.05)
+    bw_exceeded = bool(req_bw_hz > hi_hz * 1.03 or float(encoded_fps) > float(bw_sustained_fps) + 0.15)
+
+    out_w = eff_w * (2 if is_movie else 1)
+    dar_height = eff_h
+    if is_movie and movie_restore_dar:
+        if movie_cinemascope:
+            t_dar = 2.39
+        elif src_dar is not None and float(src_dar) > 0.4:
+            t_dar = float(src_dar)
+        elif (float(out_w) / float(max(1, eff_h))) >= 2.2:
+            t_dar = 16.0 / 9.0
+        else:
+            t_dar = float(out_w) / float(max(1, eff_h))
+        raw_dh = int(round((float(out_w) / t_dar) / 2.0)) * 2
+        max_dh = min(320, (int(round(float(eff_h) * 2.25)) // 2) * 2)
+        cand_dh = max(eff_h, min(max_dh, raw_dh))
+        if cand_dh > eff_h + 2:
+            dar_height = cand_dh
+    if is_movie:
+        fdm_tag = (
+            f"FDM {fdm_meta['nom_audio_hz'] // 1000}k"
+            + (" Guarded" if norm_fdm_audio == "fdm_4k_guarded" else "")
+        )
+        ch_lbl = "Movie Ch1+Ch2 Detail (Silent)" if is_ch2_detail else f"Movie 1ch ({fdm_tag})"
+        if dar_height > eff_h:
+            res_lbl = f"{out_w}x{eff_h} → {out_w}x{dar_height} DAR (tx {eff_w}x{eff_h})"
+        else:
+            res_lbl = f"{out_w}x{eff_h} (tx {eff_w}x{eff_h})"
+    else:
+        ch_lbl = "Stereo" if eff_ch == 2 else ("Split L=Vid/R=Aud" if audio_mode == "channel_split_music_first" else "Mono")
+        res_lbl = f"{eff_w}x{eff_h}"
+    clamp_tag = (
+        f"Clamps {req_fps:g} -> {encoded_fps:.2f} FPS"
+        if fps_clamped
+        else f"Encodes {encoded_fps:.2f} FPS"
+    )
+    summary = (
+        f"{res_lbl} {ch_lbl} | {clamp_tag} (Slot Max {slot_max_fps:.2f} FPS, "
+        f"BW Clean <= {bw_sustained_fps:.2f} FPS) | Req BW ~{req_bw_hz / 1000.0:.1f} kHz vs "
+        f"{lo_hz:.0f} Hz–{hi_hz / 1000.0:.1f} kHz"
+    )
+
+    return {
+        "requested_width": int(width),
+        "requested_height": int(height),
+        "width": eff_w,
+        "output_width": out_w,
+        "height": eff_h,
+        "dar_height": dar_height,
+        "movie_mode": is_movie,
+        "movie_detail_ch2": is_ch2_detail,
+        "movie_audio_mode": "silent_ch2" if is_ch2_detail else norm_fdm_audio,
+        "dims_snapped": (eff_w != int(width)) or (eff_h != int(height)),
+        "n_tiles": n_tiles,
+        "interlace": interlace,
+        "chroma_div": chroma_div,
+        "spp_y": spp_y,
+        "spp_c": spp_c,
+        "hs_samples": hs,
+        "porch_samples": porch,
+        "vs_samples": vs,
+        "requested_channels": req_ch,
+        "channels": eff_ch,
+        "target_fps": req_fps,
+        "encoded_fps": round(float(encoded_fps), 2),
+        "slot_max_fps": round(float(slot_max_fps), 2),
+        "bw_sustained_fps": bw_sustained_fps,
+        "achievable_fps": round(float(encoded_fps), 2),
+        "achievable_clean_fps": achievable_clean_fps,
+        "achievable_target_fps": achievable_target_fps,
+        "realtime_feasible": bool(enc_rt_ok and slot_rt_ok),
+        "nom_payload_span": enc_geom.nom_payload_span,
+        "field_slot_samples": field_slot,
+        "bw_low_hz": round(lo_hz, 1),
+        "bw_high_hz": round(hi_hz, 1),
+        "usable_bw_hz": round(usable_bw_hz, 1),
+        "req_bw_hz": req_bw_hz,
+        "stream_nyquist_hz": round(stream_nyquist_hz, 1),
+        "smear_ratio": smear_ratio,
+        "fps_clamped": fps_clamped,
+        "bw_exceeded": bw_exceeded,
+        "geom": enc_geom,
+        "summary": summary,
+    }
+
+
+def format_honest_preset_label(
+    preset: Any,
+    *,
+    audio_mode: str = "vbi_video_first",
+    vbi_audio_key: str = "none",
+    bw_low_hz: float = 35.0,
+    bw_high_hz: float = 14500.0,
+) -> str:
+    """
+    Format a Quick-Fill preset label showing its true achievable 1:1 real-time FPS
+    instead of misleading `30 FPS` / `15 FPS` nominal tags.
+    """
+    p = preset if isinstance(preset, NBSCPreset) else get_preset(str(preset))
+    phys = compute_nbsc_live_physics(
+        p.width,
+        p.height,
+        p.fps,
+        channels=p.channels,
+        color=True,
+        audio_mode=audio_mode,
+        vbi_audio_key=vbi_audio_key,
+        hs_samples=p.hs_samples,
+        porch_samples=p.porch_samples,
+        vs_samples=p.vs_samples,
+        bw_low_hz=bw_low_hz,
+        bw_high_hz=bw_high_hz,
+    )
+    ch_str = "Stereo" if p.channels == 2 else "Mono"
+    real_fps = phys["encoded_fps"]
+    if abs(real_fps - float(p.fps)) > 0.15:
+        fps_str = f"{real_fps:.2f} fps actual (target {p.fps:g})"
+    else:
+        fps_str = f"{real_fps:g} fps"
+    return f"{p.width}x{p.height} {ch_str} @ {fps_str}"
 
 
 @dataclass
@@ -1274,13 +1826,13 @@ def cubic_interp_1d_stdlib(y: Sequence[float], x: Sequence[float]) -> List[float
 
 def hsync_phase_refine(rx: Any, corr_h: Any, pk_i: int, np_mod: Optional[Any] = None) -> float:
     """
-    Tier 2 sub-sample H-Sync lock (Test #4 Case 04, noise-hardened).
+    Tier 2 sub-sample H-Sync lock (noise- & untapered-tail-hardened):
 
-    1. 13-point cubic correlation peak `pk_c` (robust, wide-support estimate).
-    2. 16x cubic zero-crossing on the bipolar H-Sync transition, accepted only
-       within `±_HSYNC_ZC_GUARD` samples of `pk_c - 0.5` so a noisy/worn edge
-       can never yank the lock by a whole sample.
-    3. Blend `0.35 * zero_crossing + 0.65 * pk_c`.
+      1. 13-point cubic correlation peak `pk_c` (wide-support estimate).
+      2. 16x cubic zero-crossing on the bipolar `-0.92 -> +0.92` mid-sync transition
+         (`hs // 2` samples clear of any untapered pre-patch chroma tail), accepted
+         only within `±_HSYNC_ZC_GUARD` samples of `pk_c - 0.5`.
+      3. Blend `0.35 * (best_x + 0.5) + 0.65 * pk_c`.
     """
     n = len(rx)
     nc = len(corr_h)
@@ -1293,7 +1845,7 @@ def hsync_phase_refine(rx: Any, corr_h: Any, pk_i: int, np_mod: Optional[Any] = 
 
     pk_c = float(pk)
     best_c_val = -1e18
-    ch_fast = (3 <= pk <= nc - 4)
+    ch_fast = 3 <= pk <= nc - 4
     for off, rb, w0, w1, w2, w3 in _HSYNC_CORR_TABLE:
         base = pk + rb
         if ch_fast:
@@ -1327,7 +1879,7 @@ def hsync_phase_refine(rx: Any, corr_h: Any, pk_i: int, np_mod: Optional[Any] = 
     best_dist = 1e9
     prev_val = 0.0
     prev_pos = 0.0
-    rx_fast = (3 <= pk <= n - 4)
+    rx_fast = 3 <= pk <= n - 4
 
     for j, (off, rb, w0, w1, w2, w3) in enumerate(_HSYNC_ZC_TABLE):
         base = pk + rb
@@ -1520,6 +2072,56 @@ def pal_chroma_same_as_luma(r_abs: int, ti: int, sub_idx: int) -> bool:
     return pal_chroma_polarity(r_abs, ti) * luma_pol > 0.0
 
 
+def apply_black_level_chroma_coring_numpy(
+    Y_norm: Any,
+    cb_signed: Any,
+    cr_signed: Any,
+    np_mod: Any,
+) -> Tuple[Any, Any]:
+    """
+    Soft black-level chroma coring (NumPy path).
+    When luma `Y` is near black (`< 0.08`), softly attenuates tiny residual chroma
+    subcarrier leak (`<= 0.018` at `Y <= 0.02`) to eliminate faint edge rainbowing on
+    pitch-black frames while leaving true dark colors intact.
+    """
+    dark_w = np_mod.clip((0.08 - Y_norm) / 0.06, 0.0, 1.0)
+    dead = 0.018 * dark_w
+    safe_span = np_mod.maximum(1e-6, 1.2 * dead)
+    g_cb = np_mod.where(dead > 0.0, np_mod.clip((np_mod.abs(cb_signed) - dead) / safe_span, 0.0, 1.0), 1.0)
+    g_cr = np_mod.where(dead > 0.0, np_mod.clip((np_mod.abs(cr_signed) - dead) / safe_span, 0.0, 1.0), 1.0)
+    return cb_signed * g_cb, cr_signed * g_cr
+
+
+def apply_black_level_chroma_coring_scalar(
+    y_val: float,
+    cb_signed: float,
+    cr_signed: float,
+) -> Tuple[float, float]:
+    """Scalar pure-stdlib equivalent of `apply_black_level_chroma_coring_numpy`."""
+    if y_val >= 0.08:
+        return cb_signed, cr_signed
+    dark_w = (0.08 - y_val) / 0.06
+    if dark_w > 1.0:
+        dark_w = 1.0
+    dead = 0.018 * dark_w
+    if dead <= 0.0:
+        return cb_signed, cr_signed
+    inv_span = 1.0 / (1.2 * dead)
+    acb = abs(cb_signed)
+    if acb <= dead:
+        cb_out = 0.0
+    else:
+        gcb = (acb - dead) * inv_span
+        cb_out = cb_signed * (1.0 if gcb >= 1.0 else gcb)
+    acr = abs(cr_signed)
+    if acr <= dead:
+        cr_out = 0.0
+    else:
+        gcr = (acr - dead) * inv_span
+        cr_out = cr_signed * (1.0 if gcr >= 1.0 else gcr)
+    return cb_out, cr_out
+
+
 class NBSCFrameCompositor:
     """
     Shared progressive/interlaced NBSC v2 frame reconstructor used by BOTH the
@@ -1549,6 +2151,7 @@ class NBSCFrameCompositor:
             self.Cb_buf = np_mod.full((H, W), 0.5, dtype=np_mod.float64)
             self.Cr_buf = np_mod.full((H, W), 0.5, dtype=np_mod.float64)
             self.prev_Y = np_mod.full((H, W), 0.5, dtype=np_mod.float64)
+            self.stale_delta = np_mod.zeros((H, W), dtype=np_mod.float64)
             self.row_has_data = np_mod.zeros(H, dtype=bool)
             self.has_prev_Y = np_mod.zeros(H, dtype=bool)
         else:
@@ -1556,6 +2159,7 @@ class NBSCFrameCompositor:
             self.Cb_buf = [[0.5] * W for _ in range(H)]
             self.Cr_buf = [[0.5] * W for _ in range(H)]
             self.prev_Y = [[0.5] * W for _ in range(H)]
+            self.stale_delta = [[0.0] * W for _ in range(H)]
             self.row_has_data = [False] * H
             self.has_prev_Y = [False] * H
 
@@ -1583,6 +2187,7 @@ class NBSCFrameCompositor:
 
         fresh_mask = np.zeros(H, dtype=bool)
         fresh_Y_cur = self.Y_buf.copy()
+        cur_fresh_delta = np.zeros((H, W), dtype=np.float64)
 
         for rec in ch_records:
             _fi, rows_ch, Y_rows, C_rows, valid_tile = rec
@@ -1590,7 +2195,13 @@ class NBSCFrameCompositor:
                 for ti in range(n_tiles):
                     x0, x1 = ti * tw, (ti + 1) * tw
                     if bool(valid_tile[r_local][ti]):
-                        fresh_Y_cur[r_abs, x0:x1] = Y_rows[r_local][x0:x1]
+                        new_seg = Y_rows[r_local][x0:x1]
+                        if self.row_has_data[r_abs]:
+                            d_seg = np.abs(new_seg - self.Y_buf[r_abs, x0:x1])
+                            cur_fresh_delta[r_abs, x0:x1] = d_seg
+                            self.stale_delta[r_abs, x0:x1] = d_seg
+                            self.has_prev_Y[r_abs] = True
+                        fresh_Y_cur[r_abs, x0:x1] = new_seg
                         if color:
                             if r_abs % 2 == 0:
                                 self.Cb_buf[r_abs, x0:x1] = C_rows[r_local][x0:x1]
@@ -1657,13 +2268,7 @@ class NBSCFrameCompositor:
         if interlace > 1 and self.frame_count > 0:
             fresh_indices = np.flatnonzero(fresh_mask)
             if len(fresh_indices) >= 2:
-                diff_row = np.zeros((H, W), dtype=np.float64)
-                hist_diffs = []
-                for rf in fresh_indices:
-                    if self.has_prev_Y[rf]:
-                        d_r = np.abs(fresh_Y_cur[rf] - self.prev_Y[rf])
-                        diff_row[rf] = d_r
-                        hist_diffs.append(float(np.mean(d_r)))
+                hist_diffs = [float(np.mean(cur_fresh_delta[rf])) for rf in fresh_indices if self.has_prev_Y[rf]]
                 field_motion_mean = (sum(hist_diffs) / float(len(hist_diffs))) if hist_diffs else 0.0
                 for r in range(H):
                     if fresh_mask[r]:
@@ -1671,15 +2276,44 @@ class NBSCFrameCompositor:
                     pr = max((k for k in fresh_indices if k < r), default=None)
                     nr = min((k for k in fresh_indices if k > r), default=None)
                     if pr is not None and nr is not None:
+                        y_up = fresh_Y_cur[pr]
+                        y_dn = fresh_Y_cur[nr]
                         alpha = float(r - pr) / float(nr - pr)
-                        spatial = (1.0 - alpha) * fresh_Y_cur[pr] + alpha * fresh_Y_cur[nr]
-                        local_diff = np.maximum(diff_row[pr], diff_row[nr])
+                        spatial = (1.0 - alpha) * y_up + alpha * y_dn
+                        yw = fresh_Y_cur[r]
+
+                        # Direct Field-1 vs Field-2 combing detection outside [min(up, dn), max(up, dn)]
+                        lo_nb = np.minimum(y_up, y_dn)
+                        hi_nb = np.maximum(y_up, y_dn)
+                        comb_exc = np.maximum(0.0, np.maximum(lo_nb - yw, yw - hi_nb))
+                        comb_dev = np.abs(yw - spatial)
+
+                        # 3-field temporal motion: BOTH fresh neighbor rows must move (min) OR stale row's own last transition,
+                        # so a static row bordering a moving region still weaves cleanly
+                        temp_nb = np.minimum(cur_fresh_delta[pr], cur_fresh_delta[nr])
+                        temp_self = self.stale_delta[r] if self.has_prev_Y[r] else comb_exc
+                        temp_3f = np.maximum(temp_nb, temp_self)
+                        if W >= 3:
+                            temp_dil = np.maximum(
+                                temp_3f,
+                                np.maximum(
+                                    np.pad(temp_3f[:-1], (1, 0), mode="edge"),
+                                    np.pad(temp_3f[1:], (0, 1), mode="edge"),
+                                ),
+                            )
+                        else:
+                            temp_dil = temp_3f
+
+                        w_temp = np.clip((temp_dil - 0.085) / 0.095, 0.0, 1.0)
+                        w_comb = np.clip((np.maximum(comb_exc, 0.65 * comb_dev) - 0.035) / 0.075, 0.0, 1.0)
+                        w = w_temp * w_comb
+                        Y_disp[r] = w * spatial + (1.0 - w) * yw
                     else:
                         nb = pr if pr is not None else nr
                         spatial = fresh_Y_cur[nb]
-                        local_diff = diff_row[nb]
-                    w = np.clip((local_diff - 0.04) / 0.10, 0.0, 1.0)
-                    Y_disp[r] = w * spatial + (1.0 - w) * fresh_Y_cur[r]
+                        local_diff = cur_fresh_delta[nb] if self.has_prev_Y[nb] else np.abs(spatial - fresh_Y_cur[r])
+                        w = np.clip((local_diff - 0.06) / 0.10, 0.0, 1.0)
+                        Y_disp[r] = w * spatial + (1.0 - w) * fresh_Y_cur[r]
                 if color and field_motion_mean > 0.16:
                     flash_mask = (Y_disp > 0.88) | (Y_disp < 0.08)
                     if np.any(flash_mask):
@@ -1697,6 +2331,8 @@ class NBSCFrameCompositor:
         if not color:
             cb = cb * 0.0
             cr = cr * 0.0
+        else:
+            cb, cr = apply_black_level_chroma_coring_numpy(Y_disp, cb, cr, np)
         Rr = np.clip(Y_disp + 1.402 * cr, 0.0, 1.0)
         Gr = np.clip(Y_disp - 0.344136 * cb - 0.714136 * cr, 0.0, 1.0)
         Br = np.clip(Y_disp + 1.772 * cb, 0.0, 1.0)
@@ -1757,6 +2393,7 @@ class NBSCFrameCompositor:
 
         fresh_mask = [False] * H
         fresh_Y_cur: List[List[float]] = [list(row) for row in self.Y_buf]
+        cur_fresh_delta: List[List[float]] = [[0.0] * W for _ in range(H)]
 
         for rec in ch_records:
             _fi, rows_ch, Y_rows, C_rows, valid_tile = rec
@@ -1767,7 +2404,14 @@ class NBSCFrameCompositor:
                 for ti in range(n_tiles):
                     x0, x1 = ti * tw, (ti + 1) * tw
                     if bool(vt_row[ti]):
-                        fresh_Y_cur[r_abs][x0:x1] = y_src[x0:x1]
+                        new_seg = list(y_src[x0:x1])
+                        if self.row_has_data[r_abs]:
+                            old_seg = self.Y_buf[r_abs][x0:x1]
+                            d_seg = [abs(a - b) for a, b in zip(new_seg, old_seg)]
+                            cur_fresh_delta[r_abs][x0:x1] = d_seg
+                            self.stale_delta[r_abs][x0:x1] = d_seg
+                            self.has_prev_Y[r_abs] = True
+                        fresh_Y_cur[r_abs][x0:x1] = new_seg
                         if color:
                             if r_abs % 2 == 0:
                                 self.Cb_buf[r_abs][x0:x1] = c_src[x0:x1]
@@ -1833,17 +2477,12 @@ class NBSCFrameCompositor:
         Y_disp: List[List[float]] = [list(row) for row in fresh_Y_cur]
         fresh_indices = [r for r, ok in enumerate(fresh_mask) if ok]
         if interlace > 1 and self.frame_count > 0 and len(fresh_indices) >= 2:
-            diff_row: List[List[float]] = [[0.0] * W for _ in range(H)]
             hist_sum = 0.0
             hist_cnt = 0
             inv_w = 1.0 / float(max(1, W))
             for rf in fresh_indices:
                 if self.has_prev_Y[rf]:
-                    cur_r = fresh_Y_cur[rf]
-                    prv_r = self.prev_Y[rf]
-                    d_r = [abs(a - b) for a, b in zip(cur_r, prv_r)]
-                    diff_row[rf] = d_r
-                    hist_sum += sum(d_r) * inv_w
+                    hist_sum += sum(cur_fresh_delta[rf]) * inv_w
                     hist_cnt += 1
             field_motion_mean = (hist_sum / float(hist_cnt)) if hist_cnt > 0 else 0.0
             for r in range(H):
@@ -1853,22 +2492,54 @@ class NBSCFrameCompositor:
                 nr = min((k for k in fresh_indices if k > r), default=None)
                 if pr is not None and nr is not None:
                     alpha = float(r - pr) / float(nr - pr)
-                    spatial = self._blend_rows(fresh_Y_cur[pr], fresh_Y_cur[nr], 1.0 - alpha, alpha)
-                    dp = diff_row[pr]
-                    dn = diff_row[nr]
-                    d_loc = [a if a >= b else b for a, b in zip(dp, dn)]
+                    y_up = fresh_Y_cur[pr]
+                    y_dn = fresh_Y_cur[nr]
+                    spatial = self._blend_rows(y_up, y_dn, 1.0 - alpha, alpha)
+                    yw_r = fresh_Y_cur[r]
+                    dp = cur_fresh_delta[pr]
+                    dn = cur_fresh_delta[nr]
+                    has_s = self.has_prev_Y[r]
+                    st_r = self.stale_delta[r]
+                    t3f = [0.0] * W
+                    c_metric = [0.0] * W
+                    for x in range(W):
+                        up_v = y_up[x]
+                        dn_v = y_dn[x]
+                        wv = yw_r[x]
+                        lo_v = up_v if up_v <= dn_v else dn_v
+                        hi_v = dn_v if up_v <= dn_v else up_v
+                        ce = (lo_v - wv) if wv < lo_v else ((wv - hi_v) if wv > hi_v else 0.0)
+                        cd = abs(wv - spatial[x]) * 0.65
+                        c_metric[x] = ce if ce >= cd else cd
+                        tn = dp[x] if dp[x] <= dn[x] else dn[x]
+                        ts = st_r[x] if has_s else ce
+                        t3f[x] = tn if tn >= ts else ts
+                    out_r = [0.0] * W
+                    for x in range(W):
+                        td = t3f[x]
+                        if x > 0 and t3f[x - 1] > td:
+                            td = t3f[x - 1]
+                        if x + 1 < W and t3f[x + 1] > td:
+                            td = t3f[x + 1]
+                        wt = (td - 0.085) / 0.095
+                        wt = 0.0 if wt <= 0.0 else (1.0 if wt >= 1.0 else wt)
+                        wc = (c_metric[x] - 0.035) / 0.075
+                        wc = 0.0 if wc <= 0.0 else (1.0 if wc >= 1.0 else wc)
+                        w = wt * wc
+                        out_r[x] = w * spatial[x] + (1.0 - w) * yw_r[x]
+                    Y_disp[r] = out_r
                 else:
                     nb = pr if pr is not None else nr
                     assert nb is not None
                     spatial = fresh_Y_cur[nb]
-                    d_loc = diff_row[nb]
-                cur_r = fresh_Y_cur[r]
-                out_r = [0.0] * W
-                for x in range(W):
-                    raw_w = (d_loc[x] - 0.04) * 10.0
-                    w = 0.0 if raw_w <= 0.0 else (1.0 if raw_w >= 1.0 else raw_w)
-                    out_r[x] = w * spatial[x] + (1.0 - w) * cur_r[x]
-                Y_disp[r] = out_r
+                    d_loc = cur_fresh_delta[nb]
+                    cur_r = fresh_Y_cur[r]
+                    out_r = [0.0] * W
+                    for x in range(W):
+                        raw_w = (d_loc[x] - 0.06) * 10.0
+                        w = 0.0 if raw_w <= 0.0 else (1.0 if raw_w >= 1.0 else raw_w)
+                        out_r[x] = w * spatial[x] + (1.0 - w) * cur_r[x]
+                    Y_disp[r] = out_r
             if color and field_motion_mean > 0.16:
                 for r in range(H):
                     y_r = Y_disp[r]
@@ -1895,8 +2566,7 @@ class NBSCFrameCompositor:
                 cr_r = Cr_out[r]
                 for x in range(W):
                     y_val = y_r[x]
-                    cb = cb_r[x] - 0.5
-                    cr = cr_r[x] - 0.5
+                    cb, cr = apply_black_level_chroma_coring_scalar(y_val, cb_r[x] - 0.5, cr_r[x] - 0.5)
                     rr = y_val + 1.402 * cr
                     gg = y_val - 0.344136 * cb - 0.714136 * cr
                     bb = y_val + 1.772 * cb
@@ -1976,11 +2646,15 @@ def encode_vbi_audio_field_waves(
     audio_code: int,
     channels: int,
     amp: float = 0.62,
+    vision_meta: Optional["NBSCVisionMetadata"] = None,
 ) -> List[List[float]]:
     """
     Encode `pcm_block` (at `AUDIO_CODE_META[audio_code][2]` Hz) into CRC-16
     protected, PRBS-scrambled bipolar NRZ waveforms (`2` samples/bit + `8`-sample
     guard margins) split evenly across `channels` tracks.
+    When `vision_meta` is supplied (`hdr.vision_vbi=True`), embeds the 4-byte
+    Vision trailer (`0x56` + 3 Vision bytes) at the tail of `body` with zero
+    added field samples and full CRC-16 protection.
     """
     meta = AUDIO_CODE_META.get(int(audio_code))
     if meta is None or int(audio_code) < AUDIO_CODE_VBI_ADPCM_4K:
@@ -2034,6 +2708,9 @@ def encode_vbi_audio_field_waves(
     else:
         body = bytes(_linear_to_ulaw_byte(s) for s in pcm_i16)
 
+    if vision_meta is not None and len(body) >= 12:
+        body = body[:-4] + bytes([VISION_AUDIO_TAG]) + vision_meta.to_bytes()
+
     pkt = body + struct.pack("<H", crc16_ccitt(body))
     raw_bits = [(byte >> (7 - bi)) & 1 for byte in pkt for bi in range(8)]
     mask = _prbs_mask_bits(len(raw_bits))
@@ -2060,21 +2737,22 @@ def encode_vbi_audio_field_waves(
     return waves
 
 
-def decode_vbi_audio_field_waves(
+def decode_vbi_audio_field_waves_ex(
     vbi_ch_waves: Sequence[Sequence[float]],
     audio_code: int,
     expected_samples: int,
     prev_tail: float = 0.0,
-) -> Tuple[List[float], bool]:
+    expect_vision: bool = False,
+) -> Tuple[List[float], bool, Optional["NBSCVisionMetadata"]]:
     """
-    Decode one field's VBI audio waveform slices across active channels.
-    Returns `(float_samples[-1..+1], crc_ok)`; on CRC mismatch applies smooth decay
-    comfort concealment from `prev_tail` rather than emitting harsh bit-error clicks.
+    Decode one field's VBI audio waveform slices across active channels plus any
+    optional 4-byte Vision trailer (`expect_vision=True`).
+    Returns `(float_samples[-1..+1], crc_ok, vision_meta_or_None)`.
     """
     blk = max(16, int(expected_samples))
     meta = AUDIO_CODE_META.get(int(audio_code))
     if meta is None or int(audio_code) < AUDIO_CODE_VBI_ADPCM_4K or not vbi_ch_waves:
-        return [float(prev_tail) * (0.94 ** i) for i in range(blk)], False
+        return [float(prev_tail) * (0.94 ** i) for i in range(blk)], False, None
 
     codec_kind = meta[3]
     n_ch = len(vbi_ch_waves)
@@ -2087,7 +2765,7 @@ def decode_vbi_audio_field_waves(
     for ch_wave in vbi_ch_waves:
         need = 8 + bits_per_ch * 2
         if len(ch_wave) < need:
-            return [float(prev_tail) * (0.94 ** i) for i in range(blk)], False
+            return [float(prev_tail) * (0.94 ** i) for i in range(blk)], False, None
         interior = ch_wave[8 : 8 + bits_per_ch * 2]
         dc = sum(interior) / float(len(interior))
         for bi in range(bits_per_ch):
@@ -2108,15 +2786,21 @@ def decode_vbi_audio_field_waves(
     body = bytes(pkt[:-2])
     crc_got = struct.unpack_from("<H", pkt, len(body))[0]
     if crc16_ccitt(body) != crc_got:
-        return [float(prev_tail) * (0.94 ** i) for i in range(blk)], False
+        return [float(prev_tail) * (0.94 ** i) for i in range(blk)], False, None
+
+    vis_meta: Optional[NBSCVisionMetadata] = None
+    has_vis_tail = bool(expect_vision and len(body) >= 12 and body[-4] == VISION_AUDIO_TAG)
+    if has_vis_tail:
+        vis_meta = NBSCVisionMetadata.from_bytes(body[-3:])
 
     out = [0.0] * blk
     inv = 1.0 / 32768.0
     if codec_kind == "adpcm":
         cur_pred, cur_idx = struct.unpack_from("<hB", body, 0)
         cur_idx = max(0, min(88, cur_idx))
-        nib_data = body[3:]
-        for i in range(blk):
+        nib_data = body[3:-4] if has_vis_tail else body[3:]
+        n_dec = min(blk, len(nib_data) * 2)
+        for i in range(n_dec):
             byte_v = nib_data[i // 2]
             nib = ((byte_v >> 4) & 0x0F) if (i % 2 == 0) else (byte_v & 0x0F)
             step = _IMA_STEP_TABLE[cur_idx]
@@ -2131,11 +2815,39 @@ def decode_vbi_audio_field_waves(
             cur_idx = max(0, min(88, cur_idx + _IMA_INDEX_TABLE[nib]))
             s = float(cur_pred) * inv
             out[i] = -0.98 if s < -0.98 else (0.98 if s > 0.98 else s)
+        if n_dec > 0 and n_dec < blk:
+            hold_v = out[n_dec - 1]
+            slope_v = (out[n_dec - 1] - out[n_dec - 2]) * 0.35 if n_dec >= 2 else 0.0
+            for i in range(n_dec, blk):
+                sv = hold_v + slope_v * (0.65 ** (i - n_dec))
+                out[i] = -0.98 if sv < -0.98 else (0.98 if sv > 0.98 else sv)
     else:
-        for i in range(blk):
+        n_dec = (blk - 4) if has_vis_tail else blk
+        for i in range(n_dec):
             s = float(_ulaw_byte_to_linear(body[i])) * inv
             out[i] = -0.98 if s < -0.98 else (0.98 if s > 0.98 else s)
-    return out, True
+        if n_dec > 0 and n_dec < blk:
+            hold_v = out[n_dec - 1]
+            for i in range(n_dec, blk):
+                out[i] = hold_v
+    return out, True, vis_meta
+
+
+def decode_vbi_audio_field_waves(
+    vbi_ch_waves: Sequence[Sequence[float]],
+    audio_code: int,
+    expected_samples: int,
+    prev_tail: float = 0.0,
+) -> Tuple[List[float], bool]:
+    """
+    Decode one field's VBI audio waveform slices across active channels.
+    Returns `(float_samples[-1..+1], crc_ok)`; on CRC mismatch applies smooth decay
+    comfort concealment from `prev_tail` rather than emitting harsh bit-error clicks.
+    """
+    out, crc_ok, _vis = decode_vbi_audio_field_waves_ex(
+        vbi_ch_waves, audio_code, expected_samples, prev_tail=prev_tail, expect_vision=False
+    )
+    return out, crc_ok
 
 
 def float_samples_to_pcm16_48k_bytes(
@@ -2536,3 +3248,740 @@ def demodulate_vbi_dpsk_packet(
     crc_got = struct.unpack_from("<H", out_bytes, exp_len)[0]
     crc_ok = crc16_ccitt(body) == crc_got
     return (body if crc_ok else None), crc_ok, round(ph_rms, 2)
+
+
+# ---------------------------------------------------------------------
+# Per-Line Back-Porch Clamping & 3-Byte Dynamic Scene Metadata ("NBSC+ Vision")
+# ---------------------------------------------------------------------
+
+_SHADOW_TOE_T: float = 0.022      # ~5.6 / 255 shadow-floor boundary; pixels >= T are 100% untouched
+_SHADOW_TOE_SLOPE0: float = 0.15  # 6.7x (-16.5 dB) near-zero tape hiss attenuation
+
+
+def measure_porch_pair_stdlib(
+    l_tbc: Sequence[float],
+    hs: int,
+    porch: int,
+    comp_active: bool = False,
+) -> Tuple[float, float]:
+    """
+    Robust per-line back-porch (`v_blk`) & white-reference (`v_wht`) estimator:
+      - `porch == 3` (clean Hi-Fi): 3-tap symmetric de-Gibbs filter.
+      - `porch >= 6`: trims 2 samples from each edge to reject both H-Sync overshoot
+        and `p_blk -> p_wht` / `p_wht -> y_act` Butterworth pre/post-ringing.
+      - `porch == 5`: trims 1 sample from each edge and interior mean.
+      - `porch == 2 or 4`: interior median/mean.
+    """
+    if porch == 3 and not comp_active:
+        vb = 0.30 * float(l_tbc[hs]) + 0.40 * float(l_tbc[hs + 1]) + 0.30 * float(l_tbc[hs + 2])
+        vw = 0.28 * float(l_tbc[hs + 3]) + 0.62 * float(l_tbc[hs + 4]) + 0.10 * float(l_tbc[hs + 5])
+        return vb, vw
+    trim = 2 if porch >= 6 else 1
+    i_b0, i_b1 = hs + trim, max(hs + trim + 1, hs + porch - trim)
+    i_w0, i_w1 = hs + porch + trim, max(hs + porch + trim + 1, hs + 2 * porch - trim)
+    b_seg = sorted(float(l_tbc[k]) for k in range(i_b0, min(len(l_tbc), i_b1)))
+    w_seg = sorted(float(l_tbc[k]) for k in range(i_w0, min(len(l_tbc), i_w1)))
+    if not b_seg or not w_seg:
+        return float(l_tbc[hs]), float(l_tbc[min(len(l_tbc) - 1, hs + porch)])
+    if len(b_seg) >= 4:
+        b_core = b_seg[1:-1]
+        w_core = w_seg[1:-1]
+        return sum(b_core) / float(len(b_core)), sum(w_core) / float(len(w_core))
+    if trim >= 2:
+        return sum(b_seg) / float(len(b_seg)), sum(w_seg) / float(len(w_seg))
+    mid_b = len(b_seg) // 2
+    mid_w = len(w_seg) // 2
+    vb = b_seg[mid_b] if (len(b_seg) % 2 == 1) else 0.5 * (b_seg[mid_b - 1] + b_seg[mid_b])
+    vw = w_seg[mid_w] if (len(w_seg) % 2 == 1) else 0.5 * (w_seg[mid_w - 1] + w_seg[mid_w])
+    return vb, vw
+
+
+def clamp_scanline_back_porch(
+    v_blk_raw: float,
+    v_wht_raw: float,
+    med_span: float,
+    ewma_dc: List[Optional[float]],
+    porch_blend: float = 0.0,
+    ewma_blk: Optional[List[Optional[float]]] = None,
+    ewma_wht: Optional[List[Optional[float]]] = None,
+) -> Tuple[float, float, float, float]:
+    """
+    Per-line back-porch DC / hum clamp with outlier spike protection:
+      1. Extracts common-mode wire DC offset `dc_raw = 0.5 * (v_blk_raw + v_wht_raw)`
+         across both porches (`sqrt(2)` lower variance than single-porch clamping).
+         Note: wire DC/hum/RC-droop is common-mode (polarity-independent), so `ewma_dc`
+         stores `[prev_clamped_dc, prev_prev_clamped_dc]` sequentially line-by-line!
+      2. Bounds single-line impulse spikes (`±0.22` step per line) and soft-cores tiny
+         sub-LSB hiss (`< 0.008`) without lagging fast 35 Hz HPF B&W transitions.
+      3. Stabilizes differential span against micro-hiss (`< 6%` jitter) or `porch_blend`.
+
+    Returns `(v_blk_eff, v_wht_eff, span_eff, dc_clamped)`.
+    """
+    span_raw = float(v_wht_raw) - float(v_blk_raw)
+    pol_i = 0 if span_raw >= 0.0 else 1
+    pol_sign = 1.0 if pol_i == 0 else -1.0
+    dc_raw = 0.5 * (float(v_blk_raw) + float(v_wht_raw))
+
+    prev_dc = ewma_dc[0]
+    if prev_dc is None:
+        dc_clamped = max(-0.48, min(0.48, dc_raw))
+        ewma_dc[1] = dc_clamped
+        ewma_dc[0] = dc_clamped
+    else:
+        delta = max(-0.22, min(0.22, dc_raw - prev_dc))
+        if abs(delta) < 0.008:
+            dc_clamped = prev_dc + 0.55 * delta
+        else:
+            dc_clamped = prev_dc + (delta - (0.0036 if delta > 0.0 else -0.0036))
+        dc_clamped = max(-0.48, min(0.48, dc_clamped))
+        ewma_dc[1] = prev_dc
+        ewma_dc[0] = dc_clamped
+
+    abs_sp = abs(span_raw)
+    ref_sp = float(med_span) if float(med_span) > 0.14 else abs_sp
+    if porch_blend > 0.0 and ref_sp > 0.14 and abs(abs_sp - ref_sp) < 0.20 * ref_sp:
+        abs_sp_eff = (1.0 - porch_blend) * abs_sp + porch_blend * ref_sp
+    elif ref_sp > 0.14 and abs(abs_sp - ref_sp) < 0.06 * ref_sp:
+        abs_sp_eff = 0.80 * abs_sp + 0.20 * ref_sp
+    else:
+        abs_sp_eff = abs_sp
+
+    span_eff = pol_sign * max(0.14, abs_sp_eff)
+    v_blk_eff = dc_clamped - 0.5 * span_eff
+    v_wht_eff = dc_clamped + 0.5 * span_eff
+
+    if ewma_blk is not None and ewma_wht is not None and porch_blend > 0.0:
+        eb = ewma_blk[pol_i]
+        ew = ewma_wht[pol_i]
+        if eb is not None and ew is not None:
+            cand_b = (1.0 - porch_blend) * v_blk_eff + porch_blend * eb
+            cand_w = (1.0 - porch_blend) * v_wht_eff + porch_blend * ew
+            if abs(cand_w - cand_b) >= 0.14:
+                v_blk_eff, v_wht_eff = cand_b, cand_w
+                span_eff = v_wht_eff - v_blk_eff
+        ewma_blk[pol_i] = v_blk_eff if eb is None else (0.70 * eb + 0.30 * v_blk_eff)
+        ewma_wht[pol_i] = v_wht_eff if ew is None else (0.70 * ew + 0.30 * v_wht_eff)
+
+    return v_blk_eff, v_wht_eff, span_eff, dc_clamped
+
+
+def estimate_intraline_droop_step(
+    dc_cur: float,
+    span_cur: float,
+    v_blk_next: float,
+    v_wht_next: float,
+    med_span: float,
+    dc_prev: Optional[float] = None,
+) -> float:
+    """
+    Estimate intra-line electrical DC droop/hum delta across active luma using
+    3-line monotonic slope consistency (`dc_prev -> dc_cur -> dc_next`) when `dc_prev`
+    is available so isolated B&W edge ringing never injects false tilt while smooth
+    60/120 Hz hum and RC capacitor droop are linearly canceled across `y_act`.
+    """
+    span_next = float(v_wht_next) - float(v_blk_next)
+    if abs(span_next) < 0.55 * max(0.14, float(med_span)):
+        return 0.0
+    dc_next = 0.5 * (float(v_blk_next) + float(v_wht_next))
+    d_next = dc_next - float(dc_cur)
+    if abs(d_next) <= 0.006:
+        return 0.0
+    if dc_prev is not None:
+        d_prev = float(dc_cur) - float(dc_prev)
+        if d_prev * d_next <= 0.0:
+            # Allow large (>0.035) RC step recovery on line 0 of a step, reject ringing
+            if abs(d_next) < 0.035:
+                return 0.0
+            mag = 0.5 * (abs(d_next) - 0.006)
+        else:
+            mag = min(abs(d_next), 1.35 * abs(d_prev) + 0.006) - 0.006
+    else:
+        mag = abs(d_next) - 0.006
+    if mag <= 0.0:
+        return 0.0
+    return (1.0 if d_next > 0.0 else -1.0) * min(0.18, mag)
+
+
+def estimate_porch_step_ring_coeffs(
+    l_tbc: Sequence[float],
+    hs: int,
+    porch: int,
+    v_blk: float,
+    v_wht: float,
+    ewma_k: Optional[List[Optional[float]]] = None,
+) -> Tuple[float, float, float]:
+    """
+    Self-calibrate the zero-phase channel step response `(k0, k1, k3)` directly
+    from the known `p_blk -> p_wht` calibration step on every scanline.
+      - `k0`: step attenuation at offset `0` (before & after edge), always >= 0.
+      - `k1`: signed sample-`+1` response (+ overshoot on Hi-Fi LPF, - smear on worn head).
+      - `k3`: secondary Gibbs lobe at offset `+3` (0 when LPF is monotonic / smeared).
+    """
+    span = float(v_wht) - float(v_blk)
+    if abs(span) < 0.14 or porch < 3 or len(l_tbc) <= hs + porch + 1:
+        if ewma_k is not None and ewma_k[0] is not None and ewma_k[1] is not None and ewma_k[2] is not None:
+            return float(ewma_k[0]), float(ewma_k[1]), float(ewma_k[2])
+        return 0.0, 0.0, 0.0
+    pw0 = float(l_tbc[hs + porch])
+    pw1 = float(l_tbc[hs + porch + 1])
+    pb_m1 = float(l_tbc[hs + porch - 1])
+    k0_raw = 0.5 * (((float(v_wht) - pw0) / span) + ((pb_m1 - float(v_blk)) / span))
+    k1_raw = (pw1 - float(v_wht)) / span
+    k0 = max(0.0, min(0.28, k0_raw))
+    k1 = max(-0.16, min(0.13, k1_raw))
+    k3 = max(0.0, min(0.055, 0.42 * max(0.0, k1)))
+    if ewma_k is not None:
+        if ewma_k[0] is None or ewma_k[1] is None or ewma_k[2] is None:
+            ewma_k[0], ewma_k[1], ewma_k[2] = k0, k1, k3
+        else:
+            ewma_k[0] = 0.75 * float(ewma_k[0]) + 0.25 * k0
+            ewma_k[1] = 0.75 * float(ewma_k[1]) + 0.25 * k1
+            ewma_k[2] = 0.75 * float(ewma_k[2]) + 0.25 * k3
+        return float(ewma_k[0]), float(ewma_k[1]), float(ewma_k[2])
+    return k0, k1, k3
+
+
+def _dering_seams_inplace(
+    out: Any,
+    n_len: int,
+    hs: int,
+    porch: int,
+    act_y: int,
+    act_c: int,
+    v_blk: float,
+    v_wht: float,
+    k0: float,
+    k1: float,
+    k3: float,
+    *,
+    do_luma: bool = True,
+    do_chroma: bool = True,
+) -> None:
+    """In-place algebraic seam step de-ringing at `p_wht -> Y[0]` and `Y[-1] -> C[0]`."""
+    if k0 <= 0.005 and abs(k1) <= 0.005:
+        return
+    span_abs = max(0.14, abs(float(v_wht) - float(v_blk)))
+    max_step = 1.5 * span_abs
+    ys = hs + 2 * porch
+    ye = ys + act_y
+    if do_luma and act_y >= 6 and ys + 3 < n_len:
+        vw = float(v_wht)
+        y0_true = (float(out[ys]) - k0 * vw) / max(0.5, 1.0 - k0)
+        d_wy = max(-max_step, min(max_step, y0_true - vw))
+        out[ys] = vw + d_wy
+        out[ys + 1] = float(out[ys + 1]) - k1 * d_wy
+        out[ys + 3] = float(out[ys + 3]) + k3 * d_wy
+    if do_chroma and act_c >= 6 and act_y >= 6 and ye + 3 < n_len:
+        denom = max(0.38, 1.0 - 2.0 * k0)
+        d_yc = max(-max_step, min(max_step, (float(out[ye]) - float(out[ye - 1])) / denom))
+        out[ye - 2] = float(out[ye - 2]) + k1 * d_yc
+        out[ye - 1] = float(out[ye - 1]) - k0 * d_yc
+        out[ye] = float(out[ye]) + k0 * d_yc
+        out[ye + 1] = float(out[ye + 1]) - k1 * d_yc
+        out[ye + 3] = float(out[ye + 3]) + k3 * d_yc
+
+
+def dering_scanline_seams_stdlib(
+    l_tbc: Sequence[float],
+    hs: int,
+    porch: int,
+    act_y: int,
+    act_c: int,
+    v_blk: float,
+    v_wht: float,
+    k0: float,
+    k1: float,
+    k3: float,
+    *,
+    do_luma: bool = True,
+    do_chroma: bool = True,
+) -> List[float]:
+    """Pure-stdlib copy + algebraic seam de-ringing for scanline `l_tbc`."""
+    out = [float(v) for v in l_tbc]
+    _dering_seams_inplace(
+        out, len(out), hs, porch, act_y, act_c, v_blk, v_wht, k0, k1, k3,
+        do_luma=do_luma, do_chroma=do_chroma,
+    )
+    return out
+
+
+def dering_scanline_seams_numpy(
+    l_tbc: Any,
+    hs: int,
+    porch: int,
+    act_y: int,
+    act_c: int,
+    v_blk: float,
+    v_wht: float,
+    k0: float,
+    k1: float,
+    k3: float,
+    *,
+    do_luma: bool = True,
+    do_chroma: bool = True,
+) -> Any:
+    """NumPy array copy + algebraic seam de-ringing for scanline `l_tbc`."""
+    out = l_tbc.copy()
+    _dering_seams_inplace(
+        out, int(len(out)), hs, porch, act_y, act_c, v_blk, v_wht, k0, k1, k3,
+        do_luma=do_luma, do_chroma=do_chroma,
+    )
+    return out
+
+
+def apply_shadow_floor_toe_scalar(y_val: float, toe: float = _SHADOW_TOE_T) -> float:
+    """Smooth C^1 Hermite shadow-floor toe clamping near-zero tape hiss cleanly to black."""
+    if y_val <= 0.0:
+        return 0.0
+    if y_val >= toe or toe <= 1e-6:
+        return 1.0 if y_val > 1.0 else y_val
+    u = y_val / toe
+    m0 = _SHADOW_TOE_SLOPE0
+    return toe * (((m0 - 1.0) * u + (2.0 - 2.0 * m0)) * u * u + m0 * u)
+
+
+def apply_shadow_floor_toe_numpy(y_arr: Any, np_mod: Any, toe: float = _SHADOW_TOE_T) -> Any:
+    """Vectorized C^1 Hermite shadow-floor toe (`y >= toe` is 100% bit-identical)."""
+    if toe <= 1e-6:
+        return y_arr
+    mask = (y_arr > 0.0) & (y_arr < toe)
+    if not np_mod.any(mask):
+        return y_arr
+    out = y_arr.copy()
+    u = out[mask] / toe
+    m0 = _SHADOW_TOE_SLOPE0
+    out[mask] = toe * (((m0 - 1.0) * u + (2.0 - 2.0 * m0)) * u * u + m0 * u)
+    return out
+
+
+def _nibble_to_signed4(nib: int) -> int:
+    v = int(nib) & 0x0F
+    if v >= 8:
+        v -= 16
+    return max(-7, min(7, v))
+
+
+def _signed4_to_nibble(val: int) -> int:
+    c = max(-7, min(7, int(val)))
+    return (c + 16) & 0x0F if c < 0 else (c & 0x0F)
+
+
+@dataclass(frozen=True)
+class NBSCVisionMetadata:
+    """
+    3-Byte Dynamic Scene Metadata ("NBSC+ Vision") carried per field in CRC-16 VBI:
+      - Byte 1 (`luma_compand`, 0..255):
+          Rational shadow-stretch factor `k = (luma_compand / 255) * 2.20` (`gain = 1 + k`
+          in `1.00x .. 3.20x`). Lifts dark scenes out of tape hiss on encode via
+          `Y_enc = (1 + k) * Y / (1 + k * Y)` (preserving `1.0` highlights unclipped) and
+          divides shadow noise by `1 + k` on decode via `Y_dec = Y_rx / (1 + k * (1 - Y_rx))`.
+      - Byte 2 (`chroma_bias`, 0..255):
+          Two signed 4-bit nibbles `(cb_q << 4) | cr_q` (`-7..+7`, `0` = neutral, step `0.022`)
+          encoding dominant `(Cb, Cr)` scene tint normalization + dark-scene saturation lift.
+      - Byte 3 (`region_hint`, 0..255):
+          `((band_idx_6bit & 0x3F) << 2) | (region_weight_2bit & 0x03)` encoding primary
+          vertical row band (`0..63 -> 0..H-1`) and Gaussian spatial focus weight (`0..3`).
+    `(0x00, 0x00, 0x00)` is strictly neutral identity across all three bytes.
+    """
+
+    luma_compand: int = 0
+    chroma_bias: int = 0
+    region_hint: int = 0
+
+    @property
+    def is_neutral(self) -> bool:
+        return (int(self.luma_compand) == 0) and (int(self.chroma_bias) == 0) and (int(self.region_hint) == 0)
+
+    @property
+    def luma_k(self) -> float:
+        return (max(0, min(255, int(self.luma_compand))) / 255.0) * 2.20
+
+    @property
+    def luma_gain(self) -> float:
+        return 1.0 + self.luma_k
+
+    @property
+    def cb_bias(self) -> float:
+        return float(_nibble_to_signed4((int(self.chroma_bias) >> 4) & 0x0F)) * 0.022
+
+    @property
+    def cr_bias(self) -> float:
+        return float(_nibble_to_signed4(int(self.chroma_bias) & 0x0F)) * 0.022
+
+    @property
+    def chroma_gain(self) -> float:
+        return 1.0 + 1.40 * (self.luma_k / 2.20)
+
+    @property
+    def band_index(self) -> int:
+        return (int(self.region_hint) >> 2) & 0x3F
+
+    @property
+    def band_center_norm(self) -> float:
+        return float(self.band_index) / 63.0
+
+    @property
+    def region_weight(self) -> int:
+        return int(self.region_hint) & 0x03
+
+    def row_k(self, row_abs: int, height: int) -> float:
+        k = self.luma_k
+        rw = self.region_weight
+        if k <= 1e-6 or rw == 0:
+            return k
+        r_norm = float(max(0, min(max(1, height) - 1, int(row_abs)))) / float(max(1, int(height) - 1))
+        d = (r_norm - self.band_center_norm) / 0.25
+        mult = (1.0 - 0.12 * float(rw)) + (0.24 * float(rw)) * math.exp(-0.5 * d * d)
+        return max(0.0, k * mult)
+
+    def to_bytes(self) -> bytes:
+        return bytes(
+            [
+                max(0, min(255, int(self.luma_compand))),
+                max(0, min(255, int(self.chroma_bias))),
+                max(0, min(255, int(self.region_hint))),
+            ]
+        )
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "NBSCVisionMetadata":
+        if len(data) < 3:
+            return cls()
+        return cls(
+            luma_compand=int(data[0]) & 0xFF,
+            chroma_bias=int(data[1]) & 0xFF,
+            region_hint=int(data[2]) & 0xFF,
+        )
+
+    @classmethod
+    def from_params(
+        cls,
+        luma_k: float,
+        cb_bias: float = 0.0,
+        cr_bias: float = 0.0,
+        band_center_norm: float = 0.5,
+        region_weight: int = 0,
+    ) -> "NBSCVisionMetadata":
+        lc = max(0, min(255, int(round((max(0.0, min(2.20, float(luma_k))) / 2.20) * 255.0))))
+        cb_q = _signed4_to_nibble(int(round(float(cb_bias) / 0.022)))
+        cr_q = _signed4_to_nibble(int(round(float(cr_bias) / 0.022)))
+        cb_byte = ((cb_q & 0x0F) << 4) | (cr_q & 0x0F)
+        rw = max(0, min(3, int(region_weight)))
+        bi = 0 if rw == 0 and lc == 0 else max(0, min(63, int(round(max(0.0, min(1.0, float(band_center_norm))) * 63.0))))
+        rh_byte = ((bi & 0x3F) << 2) | (rw & 0x03)
+        return cls(luma_compand=lc, chroma_bias=cb_byte, region_hint=rh_byte)
+
+
+def encode_vision_vbi_wave(meta: NBSCVisionMetadata, amp: float = 0.62) -> List[float]:
+    """
+    Encode 3-byte `NBSCVisionMetadata` into a standalone 8-byte CRC-16-CCITT VBI
+    waveform (`b"NV1" + 3B + CRC16`, PRBS-scrambled bipolar NRZ, `144` samples).
+    """
+    body = VISION_MAGIC + meta.to_bytes()
+    pkt = body + struct.pack("<H", crc16_ccitt(body))
+    raw_bits = [(byte >> (7 - bi)) & 1 for byte in pkt for bi in range(8)]
+    mask = _prbs_mask_bits(len(raw_bits))
+    scr_bits = [rb ^ mb for rb, mb in zip(raw_bits, mask)]
+    a_hi = float(amp)
+    a_lo = -a_hi
+    out = [0.0] * 8
+    for b in scr_bits:
+        val = a_hi if b else a_lo
+        out.append(val)
+        out.append(val)
+    out.extend([0.0] * 8)
+    return out
+
+
+def decode_vision_vbi_wave(wave_seq: Sequence[float]) -> Tuple[Optional[NBSCVisionMetadata], bool]:
+    """
+    Demodulate a standalone `144`-sample Vision VBI waveform and verify `b"NV1"` + CRC-16.
+    Returns `(NBSCVisionMetadata_or_None, crc_ok)`.
+    """
+    total_bits = VISION_PKT_BYTES * 8
+    need = 8 + total_bits * 2
+    if not wave_seq or len(wave_seq) < need:
+        return None, False
+    interior = wave_seq[8 : 8 + total_bits * 2]
+    dc = sum(float(x) for x in interior) / float(len(interior))
+    scr_bits: List[int] = [
+        1 if (0.5 * (float(interior[2 * bi]) + float(interior[2 * bi + 1])) - dc) >= 0.0 else 0
+        for bi in range(total_bits)
+    ]
+    mask = _prbs_mask_bits(total_bits)
+    plain_bits = [sb ^ mb for sb, mb in zip(scr_bits, mask)]
+    pkt = bytearray(VISION_PKT_BYTES)
+    for byte_i in range(VISION_PKT_BYTES):
+        val = 0
+        off = byte_i * 8
+        for k_b in range(8):
+            val = (val << 1) | plain_bits[off + k_b]
+        pkt[byte_i] = val
+    if bytes(pkt[:3]) != VISION_MAGIC:
+        return None, False
+    body = bytes(pkt[:6])
+    crc_got = struct.unpack_from("<H", pkt, 6)[0]
+    if crc16_ccitt(body) != crc_got:
+        return None, False
+    return NBSCVisionMetadata.from_bytes(body[3:6]), True
+
+
+def embed_vision_in_vbi_data_payload(user_payload: bytes, meta: NBSCVisionMetadata) -> bytes:
+    """Embed `b"NV1" + 3 Vision bytes` into bytes `[10:16]` of a 16-byte VBI data packet."""
+    base = bytearray(bytes(user_payload or b"")[:VBI_DATA_PAYLOAD_BYTES].ljust(VBI_DATA_PAYLOAD_BYTES, b"\x00"))
+    base[10:16] = VISION_MAGIC + meta.to_bytes()
+    return bytes(base)
+
+
+def extract_vision_from_vbi_data_payload(payload: Optional[bytes]) -> Optional[NBSCVisionMetadata]:
+    """Extract `NBSCVisionMetadata` from a CRC-verified 16-byte VBI data packet if tagged `b"NV1"`."""
+    if not payload:
+        return None
+    if len(payload) >= 16 and payload[10:13] == VISION_MAGIC:
+        return NBSCVisionMetadata.from_bytes(payload[13:16])
+    if len(payload) >= 6 and payload[0:3] == VISION_MAGIC:
+        return NBSCVisionMetadata.from_bytes(payload[3:6])
+    return None
+
+
+class NBSCVisionEncoderTracker:
+    """
+    O(1)-memory streaming NBSC+ Vision scene analyzer with hysteresis deadband and
+    bounded per-frame slew rate (preventing brightness/chroma pumping on cuts).
+    """
+
+    def __init__(self, color: bool = True) -> None:
+        self.color = bool(color)
+        self._init = False
+        self._roll_k: float = 0.0
+        self._roll_cb: float = 0.0
+        self._roll_cr: float = 0.0
+        self._roll_band: float = 0.5
+        self._roll_rw: float = 0.0
+        self._commit_k: float = 0.0
+        self._commit_cb: float = 0.0
+        self._commit_cr: float = 0.0
+        self._active_k: float = 0.0
+        self._active_cb: float = 0.0
+        self._active_cr: float = 0.0
+        self._active_band: float = 0.5
+        self._active_rw: int = 0
+
+    def step_and_compand_numpy(
+        self,
+        Y_img: Any,
+        Cb_img: Any,
+        Cr_img: Any,
+        np_mod: Any,
+    ) -> Tuple[NBSCVisionMetadata, Any, Any, Any]:
+        """
+        Analyze current `(Y_img, Cb_img, Cr_img)` in O(1) memory, update hysteresis +
+        slewed 3-byte `NBSCVisionMetadata`, and return `(meta, Y_enc, Cb_enc, Cr_enc)`.
+        """
+        np = np_mod
+        H = int(Y_img.shape[0])
+        mean_y = float(np.mean(Y_img))
+        p90_y = float(np.percentile(Y_img, 90))
+
+        # Only stretch genuinely dark / low-key scenes so standard bright test patterns stay 1:1
+        if mean_y < 0.26 and p90_y < 0.62:
+            eff_ceil = max(mean_y * 1.35, p90_y * 0.72)
+            raw_k = min(2.20, max(0.0, (0.48 - eff_ceil) * 4.2))
+        else:
+            raw_k = 0.0
+
+        raw_cb = 0.0
+        raw_cr = 0.0
+        if self.color and raw_k > 0.08:
+            m_cb = float(np.mean(Cb_img)) - 0.5
+            m_cr = float(np.mean(Cr_img)) - 0.5
+            if abs(m_cb) >= 0.025:
+                raw_cb = max(-0.154, min(0.154, m_cb))
+            if abs(m_cr) >= 0.025:
+                raw_cr = max(-0.154, min(0.154, m_cr))
+
+        # 8-band vertical profile for Byte 3 (`region_hint`)
+        n_b = min(8, max(1, H))
+        row_means = np.mean(Y_img, axis=1)
+        band_sz = max(1, H // n_b)
+        b_vals = [float(np.mean(row_means[bi * band_sz : min(H, (bi + 1) * band_sz)])) for bi in range(n_b)]
+        min_bi = min(range(len(b_vals)), key=lambda i: b_vals[i])
+        spread_b = max(b_vals) - b_vals[min_bi]
+        raw_band = (float(min_bi) + 0.5) / float(n_b)
+        raw_rw = 0.0
+        if raw_k > 0.12 and spread_b >= 0.06:
+            raw_rw = min(3.0, spread_b * 12.0)
+
+        if not self._init:
+            self._roll_k = raw_k
+            self._roll_cb = raw_cb
+            self._roll_cr = raw_cr
+            self._roll_band = raw_band
+            self._roll_rw = raw_rw
+            self._commit_k = raw_k if raw_k >= 0.10 else 0.0
+            self._commit_cb = raw_cb
+            self._commit_cr = raw_cr
+            self._active_k = self._commit_k
+            self._active_cb = self._commit_cb
+            self._active_cr = self._commit_cr
+            self._active_band = raw_band
+            self._active_rw = int(round(raw_rw))
+            self._init = True
+        else:
+            alpha = 0.25
+            self._roll_k = (1.0 - alpha) * self._roll_k + alpha * raw_k
+            self._roll_cb = (1.0 - alpha) * self._roll_cb + alpha * raw_cb
+            self._roll_cr = (1.0 - alpha) * self._roll_cr + alpha * raw_cr
+            self._roll_band = (1.0 - alpha) * self._roll_band + alpha * raw_band
+            self._roll_rw = (1.0 - alpha) * self._roll_rw + alpha * raw_rw
+
+            # Hysteresis deadband: commit new target only on meaningful scene shift
+            if abs(self._roll_k - self._commit_k) >= 0.10 or (self._roll_k < 0.04 and self._commit_k > 0.0):
+                self._commit_k = 0.0 if self._roll_k < 0.04 else self._roll_k
+            if abs(self._roll_cb - self._commit_cb) >= 0.022 or (abs(self._roll_cb) < 0.012 and self._commit_cb != 0.0):
+                self._commit_cb = 0.0 if abs(self._roll_cb) < 0.012 else self._roll_cb
+            if abs(self._roll_cr - self._commit_cr) >= 0.022 or (abs(self._roll_cr) < 0.012 and self._commit_cr != 0.0):
+                self._commit_cr = 0.0 if abs(self._roll_cr) < 0.012 else self._roll_cr
+
+            # Smooth bounded per-frame slew (prevents brightness/chroma pumping on cuts)
+            dk = max(-0.18, min(0.18, self._commit_k - self._active_k))
+            self._active_k = max(0.0, min(2.20, self._active_k + dk))
+            dcb = max(-0.022, min(0.022, self._commit_cb - self._active_cb))
+            dcr = max(-0.022, min(0.022, self._commit_cr - self._active_cr))
+            self._active_cb = max(-0.154, min(0.154, self._active_cb + dcb))
+            self._active_cr = max(-0.154, min(0.154, self._active_cr + dcr))
+            dband = max(-0.08, min(0.08, self._roll_band - self._active_band))
+            self._active_band = max(0.0, min(1.0, self._active_band + dband))
+            if abs(self._roll_rw - float(self._active_rw)) >= 0.75:
+                self._active_rw = max(0, min(3, int(round(self._roll_rw))))
+            if self._active_k < 0.05:
+                self._active_rw = 0
+
+        meta = NBSCVisionMetadata.from_params(
+            luma_k=self._active_k,
+            cb_bias=self._active_cb,
+            cr_bias=self._active_cr,
+            band_center_norm=self._active_band,
+            region_weight=self._active_rw,
+        )
+        if meta.is_neutral:
+            return meta, Y_img, Cb_img, Cr_img
+
+        # Apply exact quantized `meta` forward companding: lift shadow luma & boost weak dark-scene chroma
+        k_vec = np.asarray([meta.row_k(r, H) for r in range(H)], dtype=np.float64)[:, None]
+        Y_enc = np.clip(((1.0 + k_vec) * Y_img) / (1.0 + k_vec * Y_img), 0.0, 1.0)
+        if self.color and (meta.chroma_bias != 0 or meta.luma_compand > 0):
+            cg = meta.chroma_gain
+            Cb_enc = np.clip(0.5 + (Cb_img - 0.5) * cg, 0.03, 0.97)
+            Cr_enc = np.clip(0.5 + (Cr_img - 0.5) * cg, 0.03, 0.97)
+        else:
+            Cb_enc, Cr_enc = Cb_img, Cr_img
+        return meta, Y_enc, Cb_enc, Cr_enc
+
+
+class NBSCVisionDecoderTracker:
+    """
+    O(1)-memory streaming NBSC+ Vision decoder state.
+    Applies exact inverse companding when CRC-16 passes, holds/decays smoothly
+    across brief VBI dropouts, and stays 100% neutral on legacy WAVs.
+    """
+
+    def __init__(self, enabled: bool = False, color: bool = True) -> None:
+        self.enabled = bool(enabled)
+        self.color = bool(color)
+        self.last_meta: NBSCVisionMetadata = NBSCVisionMetadata()
+        self.miss_streak: int = 0
+        self.packets_checked: int = 0
+        self.packets_verified: int = 0
+
+    def update(self, rx_meta: Optional[NBSCVisionMetadata], crc_ok: bool) -> NBSCVisionMetadata:
+        if not self.enabled:
+            return NBSCVisionMetadata()
+        self.packets_checked += 1
+        if crc_ok and rx_meta is not None:
+            self.packets_verified += 1
+            self.last_meta = rx_meta
+            self.miss_streak = 0
+            return rx_meta
+        self.miss_streak += 1
+        if self.miss_streak <= 4 or self.last_meta.is_neutral:
+            return self.last_meta
+        # Gentle decay back toward neutral on prolonged VBI loss (no sudden pop)
+        decayed_k = self.last_meta.luma_k * 0.80
+        decayed_cb = self.last_meta.cb_bias * 0.80
+        decayed_cr = self.last_meta.cr_bias * 0.80
+        self.last_meta = NBSCVisionMetadata.from_params(
+            luma_k=0.0 if decayed_k < 0.04 else decayed_k,
+            cb_bias=0.0 if abs(decayed_cb) < 0.011 else decayed_cb,
+            cr_bias=0.0 if abs(decayed_cr) < 0.011 else decayed_cr,
+            band_center_norm=self.last_meta.band_center_norm,
+            region_weight=self.last_meta.region_weight if decayed_k >= 0.08 else 0,
+        )
+        return self.last_meta
+
+    def decompand_field_rows(
+        self,
+        Y_rows: Any,
+        C_rows: Any,
+        rows_ch: Sequence[int],
+        height: int,
+        meta: NBSCVisionMetadata,
+        np_mod: Optional[Any] = None,
+    ) -> Tuple[Any, Any]:
+        """Invert `NBSCVisionMetadata` on decoded field rows (NumPy or pure-stdlib)."""
+        if not self.enabled or meta.is_neutral or not rows_ch:
+            return Y_rows, C_rows
+
+        cg = meta.chroma_gain
+        inv_cg = 1.0 / max(1e-6, cg)
+        cb_b = meta.cb_bias
+        cr_b = meta.cr_bias
+        do_chroma = bool(self.color and (meta.chroma_bias != 0 or meta.luma_compand > 0))
+
+        if np_mod is not None:
+            np = np_mod
+            k_col = np.asarray([meta.row_k(r, height) for r in rows_ch], dtype=np.float64)[:, None]
+            Y_dec = np.clip(Y_rows / np.maximum(1e-6, 1.0 + k_col * (1.0 - Y_rows)), 0.0, 1.0)
+            # Re-apply subtle shadow-floor toe after decompanding to sweep residual floor
+            Y_dec = apply_shadow_floor_toe_numpy(Y_dec, np)
+            if do_chroma:
+                c_lin = (C_rows - 0.5) * inv_cg
+                if meta.chroma_bias != 0:
+                    bias_col = np.asarray(
+                        [cb_b if (int(r) % 2 == 0) else cr_b for r in rows_ch],
+                        dtype=np.float64,
+                    )[:, None]
+                    # Stabilize dark-shadow tint (<0.30 Y) using CRC-verified Byte 2 anchor while leaving highlights 1:1
+                    w_tint = 0.52 * np.clip((0.30 - Y_dec) / 0.24, 0.0, 1.0)
+                    c_lin = (1.0 - w_tint) * c_lin + w_tint * bias_col
+                C_dec = np.clip(0.5 + c_lin, 0.0, 1.0)
+            else:
+                C_dec = C_rows
+            return Y_dec, C_dec
+
+        n_r = len(rows_ch)
+        Y_out = [list(row) for row in Y_rows]
+        C_out = [list(row) for row in C_rows] if do_chroma else C_rows
+        for r_idx in range(n_r):
+            r_abs = int(rows_ch[r_idx])
+            kr = meta.row_k(r_abs, height)
+            y_row = Y_out[r_idx]
+            if kr > 1e-6:
+                for x_i, yv in enumerate(y_row):
+                    yd = yv / max(1e-6, 1.0 + kr * (1.0 - yv))
+                    yd = 0.0 if yd < 0.0 else (1.0 if yd > 1.0 else yd)
+                    y_row[x_i] = apply_shadow_floor_toe_scalar(yd)
+            if do_chroma:
+                b_c = cb_b if (r_abs % 2 == 0) else cr_b
+                c_row = C_out[r_idx]
+                has_b = meta.chroma_bias != 0
+                for x_i, cv in enumerate(c_row):
+                    cl = (cv - 0.5) * inv_cg
+                    if has_b:
+                        yv_d = y_row[x_i]
+                        wt = 0.52 * max(0.0, min(1.0, (0.30 - yv_d) / 0.24))
+                        cl = (1.0 - wt) * cl + wt * b_c
+                    cd = 0.5 + cl
+                    c_row[x_i] = 0.0 if cd < 0.0 else (1.0 if cd > 1.0 else cd)
+        return Y_out, C_out
+

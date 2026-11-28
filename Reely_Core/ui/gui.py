@@ -98,12 +98,28 @@ from Reely_Core.core.file_io import (
 try:
     from Reely_Core.Data_Archival.vault_tags import (
         build_nbsc_vault_filename,
+        format_honest_nbsc_stem,
         format_vault_display_label,
         is_cassette_audio_file,
         parse_vault_filename,
         resolve_decoder_hints_from_tags,
     )
 except ImportError:
+    def format_honest_nbsc_stem(
+        stem: str,
+        *,
+        width: int,
+        height: int,
+        fps: float,
+        channels: int,
+    ) -> str:
+        bn_s = os.path.basename(str(stem or "")).strip()
+        root_s, ext_s = os.path.splitext(bn_s)
+        clean_stem = (bn_s if (ext_s and re.match(r"^\.\d+fps(?:_|$)", ext_s, re.IGNORECASE)) else root_s) or "nbsc_clip"
+        fps_tok = f"{round(max(0.25, float(fps)), 1):g}fps"
+        ch_tok = "stereo" if int(channels) >= 2 else "mono"
+        return f"{clean_stem}_{max(16, int(width))}x{max(16, int(height))}_{fps_tok}_{ch_tok}"
+
     def build_nbsc_vault_filename(base_name: str, *_args: Any, **_kwargs: Any) -> str:
         return f"{base_name}.wav.NBSC_plus"
 
@@ -1206,6 +1222,16 @@ class CassetteGUIBridge:
         nbsc_auto_crop: bool = False,
         nbsc_auto_rotate_vertical: bool = True,
         nbsc_max_duration_sec: Optional[float] = None,
+        nbsc_width: Optional[int] = None,
+        nbsc_height: Optional[int] = None,
+        nbsc_fps: Optional[float] = None,
+        nbsc_channels: Optional[int] = None,
+        nbsc_bw_low_hz: Optional[float] = None,
+        nbsc_bw_high_hz: Optional[float] = None,
+        nbsc_movie_mode: bool = False,
+        nbsc_movie_detail_ch2: bool = False,
+        nbsc_movie_res_mode: str = "auto",
+        nbsc_movie_audio_mode: str = "fdm_4k_guarded",
     ) -> None:
         """
         Delegates 10-stage incremental video downscaling (-50px / -5 FPS per turn)
@@ -1248,6 +1274,16 @@ class CassetteGUIBridge:
                 nbsc_auto_crop=bool(nbsc_auto_crop),
                 nbsc_auto_rotate_vertical=bool(nbsc_auto_rotate_vertical),
                 nbsc_max_duration_sec=nbsc_max_duration_sec,
+                nbsc_width=nbsc_width,
+                nbsc_height=nbsc_height,
+                nbsc_fps=nbsc_fps,
+                nbsc_channels=nbsc_channels,
+                nbsc_bw_low_hz=nbsc_bw_low_hz,
+                nbsc_bw_high_hz=nbsc_bw_high_hz,
+                nbsc_movie_mode=bool(nbsc_movie_mode),
+                nbsc_movie_detail_ch2=bool(nbsc_movie_detail_ch2),
+                nbsc_movie_res_mode=str(nbsc_movie_res_mode or "auto"),
+                nbsc_movie_audio_mode=str(nbsc_movie_audio_mode or "fdm_4k_guarded"),
             )
 
             nbsc_wav = VideoCrusher.last_nbsc_wav_path
@@ -1311,6 +1347,16 @@ class CassetteGUIBridge:
         auto_crop_black_bars: bool = False,
         auto_rotate_vertical: bool = True,
         max_duration_sec: Optional[float] = None,
+        custom_width: Optional[int] = None,
+        custom_height: Optional[int] = None,
+        target_fps: Optional[float] = None,
+        channels: Optional[int] = None,
+        bw_low_hz: Optional[float] = None,
+        bw_high_hz: Optional[float] = None,
+        movie_mode: bool = False,
+        movie_detail_ch2: bool = False,
+        movie_res_mode: str = "auto",
+        movie_audio_mode: str = "fdm_4k_guarded",
     ) -> None:
         """Encode any video or still image to NBSC / NBSC+ analog cassette WAV."""
         if not video_path or not os.path.isfile(video_path):
@@ -1331,20 +1377,40 @@ class CassetteGUIBridge:
             os.makedirs(out_dir, exist_ok=True)
             stem = os.path.splitext(os.path.basename(video_path))[0]
             preset_obj = get_preset(preset)
-            eff_ch = 1 if audio_mode == "channel_split_music_first" else int(preset_obj.channels)
-            out_name = build_nbsc_vault_filename(
-                f"{stem}_nbsc_{preset}",
-                tape_type=tape_type,
-                fps=float(preset_obj.fps),
+            init_w = int(custom_width) if custom_width is not None else int(preset_obj.width)
+            init_h = int(custom_height) if custom_height is not None else int(preset_obj.height)
+            init_fps = float(target_fps) if target_fps is not None else float(preset_obj.fps)
+            init_ch = int(channels) if channels is not None else int(preset_obj.channels)
+            is_movie = bool(movie_mode)
+            eff_movie_ch2 = bool(is_movie and movie_detail_ch2)
+            eff_audio_mode = "vbi_video_first" if is_movie else audio_mode
+            eff_ch = (2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1))
+            init_stem = format_honest_nbsc_stem(
+                stem,
+                width=(init_w * 2) if is_movie else init_w,
+                height=init_h,
+                fps=init_fps,
                 channels=eff_ch,
-                audio_mode=audio_mode,
+                movie_mode=is_movie,
+            )
+            out_name = build_nbsc_vault_filename(
+                init_stem,
+                tape_type=tape_type,
+                fps=init_fps,
+                channels=eff_ch,
+                audio_mode=eff_audio_mode,
                 sim_profile=tape_sim_profile,
             )
             out_wav = os.path.join(out_dir, out_name)
+            bw_desc = (
+                f"{float(bw_low_hz):.0f}..{float(bw_high_hz):.0f}Hz"
+                if (bw_low_hz is not None or bw_high_hz is not None)
+                else "tier-default"
+            )
             print(
                 f"\n[*] Encoding '{os.path.basename(video_path)}' -> NBSC+ Vault "
-                f"(preset={preset}, tier={tape_type or 'default'}, audio={audio_mode}, "
-                f"color={color}, crop={auto_crop_black_bars}, rot90={auto_rotate_vertical}, "
+                f"(target={(init_w * 2) if is_movie else init_w}x{init_h}@{init_fps:g}fps ch={eff_ch}, bw={bw_desc}, tier={tape_type or 'default'}, "
+                f"audio={eff_audio_mode}, movie={is_movie}, ch2_detail={eff_movie_ch2}, color={color}, crop={auto_crop_black_bars}, rot90={auto_rotate_vertical}, "
                 f"mode={encoding_mode}, sim={tape_sim_profile}, override={use_override})..."
             )
             comp = DeckRegistry.load().get_compensation()
@@ -1356,33 +1422,56 @@ class CassetteGUIBridge:
                 max_duration_sec=max_duration_sec,
                 encoding_mode=encoding_mode,
                 tape_type=tape_type,
-                audio_mode=audio_mode,
+                audio_mode=eff_audio_mode,
                 hs_samples_override=hs_samples,
                 porch_samples_override=porch_samples,
-                vbi_audio_key=vbi_audio_key,
+                vbi_audio_key="none" if is_movie else vbi_audio_key,
                 audio_cap_db=audio_cap_db,
                 override_empirical_limits=use_override,
                 auto_crop_black_bars=bool(auto_crop_black_bars),
                 auto_rotate_vertical=bool(auto_rotate_vertical),
                 compensation=comp,
+                width_override=custom_width,
+                height_override=custom_height,
+                fps_override=target_fps,
+                channels_override=channels,
+                bw_low_hz=bw_low_hz,
+                bw_high_hz=bw_high_hz,
+                clamp_realtime_fps=True,
+                movie_mode=is_movie,
+                movie_detail_ch2=eff_movie_ch2,
+                movie_res_mode=str(movie_res_mode or "auto"),
+                movie_audio_mode=str(movie_audio_mode or "fdm_4k_guarded"),
             )
-            real_fps = float(meta.get("fps", preset_obj.fps))
-            if abs(real_fps - float(preset_obj.fps)) > 0.05:
-                adj_name = build_nbsc_vault_filename(
-                    f"{stem}_nbsc_{preset}",
-                    tape_type=tape_type,
-                    fps=real_fps,
-                    channels=eff_ch,
-                    audio_mode=audio_mode,
-                    sim_profile=tape_sim_profile,
-                )
-                adj_wav = os.path.join(out_dir, adj_name)
-                if adj_wav != out_wav and os.path.isfile(out_wav):
-                    try:
-                        os.replace(out_wav, adj_wav)
-                        out_wav = adj_wav
-                    except OSError:
-                        pass
+            real_w = int(meta.get("width", init_w))
+            real_out_w = int(meta.get("output_width", (real_w * 2) if is_movie else real_w))
+            real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie else meta.get("height", init_h))
+            real_fps = float(meta.get("fps", init_fps))
+            real_ch = int(meta.get("channels", eff_ch))
+            adj_stem = format_honest_nbsc_stem(
+                stem,
+                width=real_out_w,
+                height=real_h,
+                fps=real_fps,
+                channels=real_ch,
+                movie_mode=is_movie,
+            )
+            adj_name = build_nbsc_vault_filename(
+                adj_stem,
+                tape_type=tape_type,
+                fps=real_fps,
+                channels=real_ch,
+                audio_mode=eff_audio_mode,
+                sim_profile=tape_sim_profile,
+            )
+            adj_wav = os.path.join(out_dir, adj_name)
+            if adj_wav != out_wav and os.path.isfile(out_wav):
+                try:
+                    os.replace(out_wav, adj_wav)
+                    out_wav = adj_wav
+                    meta["wav_path"] = out_wav
+                except OSError:
+                    pass
             if tape_sim_profile and tape_sim_profile != "clean":
                 sim_meta = CassetteTapeSimulator.simulate_wav(
                     out_wav, out_wav, profile=tape_sim_profile
@@ -1391,10 +1480,16 @@ class CassetteGUIBridge:
                 meta["r10_inband_pct"] = sim_meta.get("r10_inband_pct", meta.get("r10_inband_pct", 99.0))
             rot_tag = " [90°V->Landscape]" if meta.get("rotated_vertical") else ""
             crop_tag = " [Auto-Cropped]" if meta.get("auto_cropped") else ""
+            clamp_note = (
+                f" (clamped from {meta.get('requested_fps', init_fps):g} FPS)"
+                if meta.get("fps_clamped")
+                else ""
+            )
             print(
                 f"[+] NBSC+ Vault written: {out_wav}\n"
-                f"    Preset: {meta['preset_label']} | Mode={encoding_mode} | {meta['width']}x{meta['height']} @ {meta['fps']} FPS"
+                f"    Format: {meta['preset_label']} | Mode={encoding_mode} | {meta['width']}x{meta['height']} @ {meta['fps']} FPS{clamp_note}"
                 f"{rot_tag}{crop_tag} | Int={meta.get('interlace', 1)}:1 Ch={meta.get('channels', 1)} | "
+                f"BW={meta.get('bw_low_hz', 35.0):.0f}–{meta.get('bw_high_hz', 14500.0):.0f} Hz | "
                 f"Sync hs={meta.get('hs_samples')} porch={meta.get('porch_samples')} | "
                 f"InBand={meta.get('r10_inband_pct', 99.0):.1f}% | Frames: {meta['frames_encoded']} ({meta['duration_sec']:.1f}s)"
             )
@@ -1402,6 +1497,7 @@ class CassetteGUIBridge:
                 "Source Media": os.path.basename(video_path),
                 "NBSC Vault File": os.path.basename(out_wav),
                 "Dimensions": f"{meta['width']}x{meta['height']} @ {meta['fps']}fps",
+                "Bandwidth": f"{meta.get('bw_low_hz', 35.0):.0f}-{meta.get('bw_high_hz', 14500.0):.0f} Hz",
                 "Encoding Mode": encoding_mode,
                 "Tape Type": meta.get("tape_type") or "default",
                 "Audio Mode": audio_mode,
@@ -1412,11 +1508,13 @@ class CassetteGUIBridge:
                 "Duration": f"{meta['duration_sec']:.1f}s",
             })
             self.refresh_cb()
-            self.status_cb(f"NBSC+ Vault encoded ({encoding_mode}/{tape_sim_profile}): {os.path.basename(out_wav)} ({meta['duration_sec']:.1f}s)")
+            self.status_cb(
+                f"NBSC+ encoded ({meta['width']}x{meta['height']} @ {meta['fps']:g} fps): {os.path.basename(out_wav)}"
+            )
 
         self.run_in_background(task, activity_label="Encoding NBSC+ Video WAV...")
 
-    def decode_nbsc_wav(self, wav_path: str) -> None:
+    def decode_nbsc_wav(self, wav_path: str, movie_restore_dar: bool = True) -> None:
         """Demodulate an NBSC analog video cassette WAV back into a playable .mp4."""
         if not wav_path or not os.path.isfile(wav_path):
             self.log_cb("\n[Warning] Select an NBSC .wav recording from 'Convert/Loop_folder/' or 'Export/'.\n")
@@ -1436,7 +1534,12 @@ class CassetteGUIBridge:
             if hints.get("is_vault"):
                 print(f"\n[*] Auto-configured decoder from vault tags: {hints['summary']}")
             print(f"[*] Demodulating NBSC cassette audio '{tag_info.raw_filename}' -> MP4 ({cal_str})...")
-            meta = NBSCVideoCodec.decode_nbsc_wav_to_mp4(wav_path, out_mp4, compensation=comp)
+            meta = NBSCVideoCodec.decode_nbsc_wav_to_mp4(
+                wav_path,
+                out_mp4,
+                compensation=comp,
+                movie_restore_dar=bool(movie_restore_dar),
+            )
             rot_note = " (Auto-Rotated 90° Upright)" if meta.get("auto_rotated_upright") else ""
             print(
                 f"[+] NBSC v{meta.get('version', 2)} MP4 Restored: {out_mp4}\n"

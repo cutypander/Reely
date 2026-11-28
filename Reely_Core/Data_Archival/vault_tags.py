@@ -147,7 +147,10 @@ def strip_vault_suffix(path_or_name: str) -> str:
             return bn[:idx]
     if low.endswith(".wav"):
         return bn[:-4]
-    return os.path.splitext(bn)[0]
+    root, ext = os.path.splitext(bn)
+    if ext and re.match(r"^\.\d+fps(?:_|$)", ext, re.IGNORECASE):
+        return bn
+    return root
 
 
 def _normalize_tier_code(tape_type: Optional[str]) -> str:
@@ -162,6 +165,32 @@ def _normalize_audio_code(audio_mode: Optional[str]) -> str:
         return "vbi"
     key = str(audio_mode).strip().lower()
     return _AUDIO_TO_CODE.get(key, "vbi")
+
+
+def format_honest_nbsc_stem(
+    stem: str,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    channels: int,
+    movie_mode: bool = False,
+) -> str:
+    """
+    Build an honest base stem `<clean_stem>_<W>x<H>_<actual_fps>fps_<mono|stereo>[_movie]`
+    using the true encoded resolution, achievable frame rate, and channel count
+    (never misleading `30s`/`30m` preset names).
+    """
+    clean_stem = strip_vault_suffix(stem).strip() or "nbsc_clip"
+    w_i = max(16, int(width))
+    h_i = max(16, int(height))
+    fps_r = round(max(0.25, float(fps)), 1)
+    fps_tok = f"{fps_r:g}fps"
+    ch_tok = "stereo" if int(channels) >= 2 else "mono"
+    suffix = f"_{w_i}x{h_i}_{fps_tok}_{ch_tok}{'_movie' if movie_mode else ''}"
+    if clean_stem.lower().endswith(suffix.lower()):
+        return clean_stem
+    return f"{clean_stem}{suffix}"
 
 
 def build_nbsc_vault_filename(
