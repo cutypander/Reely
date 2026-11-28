@@ -4720,6 +4720,7 @@ def _run_tkinter_gui(
         fg_muted=FG_MUTED,
         packet_registry=tk_reg,
         on_toggle_enabled=_tk_toggle_packet_enabled,
+        enable_auto_update_boot=(not dry_run),
     )
 
     if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
@@ -5698,6 +5699,15 @@ separator.block-sep-v {
     border: 1px solid #2b2124;
     border-radius: 7px;
     padding: 8px 14px;
+}
+.packet-updates-bar {
+    background-color: rgba(26, 20, 22, 0.92);
+    border: 1px solid #4a1c20;
+    border-radius: 8px;
+    padding: 10px 14px;
+}
+.packet-polygon-toggle {
+    background: transparent;
 }
 .packet-card {
     background-color: rgba(25, 25, 30, 0.92);
@@ -8828,6 +8838,7 @@ def _run_gtk4_gui(
             on_rescan=_rescan_packet_keys,
             on_install_confirmed=_confirm_packet_install,
             on_toggle_enabled=_toggle_packet_enabled,
+            enable_auto_update_boot=(not dry_run),
         )
         packet_ui_holders["packets"] = packets_ui
 

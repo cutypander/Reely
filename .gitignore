@@ -177,3 +177,4 @@ Reely_Core/User_data/**/*.json
 Reely_Core/User_data/**/*.log
 !Reely_Core/User_data/**/.gitkeep
 !Reely_Core/User_data/**/ABOUT_LOGS.txt
+.reely_version

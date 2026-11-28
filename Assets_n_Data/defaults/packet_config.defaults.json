@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
   "min_gui_ram_mb": 250,
+  "auto_update_check": true,
+  "repo_url": "https://github.com/cutypander/Reely",
+  "repo_branch": "main",
   "packets": {
     "GUI": {
       "enabled": true

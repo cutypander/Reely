@@ -14,8 +14,15 @@ import ctypes
 from dataclasses import dataclass
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
-from typing import Any, Callable, Dict, Optional, Tuple
+import tempfile
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.request
+import zipfile
 
 from Reely_Core.core.paths import (
     PROJECT_ROOT,
@@ -25,6 +32,18 @@ from Reely_Core.core.paths import (
 
 
 DEFAULT_MIN_GUI_RAM_MB: float = 250.0
+DEFAULT_REPO_URL: str = "https://github.com/cutypander/Reely"
+DEFAULT_REPO_BRANCH: str = "main"
+VERSION_FILE_NAME: str = ".reely_version"
+_SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_PROTECTED_UPDATE_PREFIXES: Tuple[str, ...] = (
+    "Reely_Core/User_data",
+    "Convert",
+    "Export",
+    "Formatted",
+    ".git",
+    VERSION_FILE_NAME,
+)
 
 INTERFACE_PACKET_IDS: Tuple[str, ...] = (
     "GUI",
@@ -171,6 +190,9 @@ def _fallback_default_packet_config() -> Dict[str, Any]:
     return {
         "schema_version": 1,
         "min_gui_ram_mb": DEFAULT_MIN_GUI_RAM_MB,
+        "auto_update_check": True,
+        "repo_url": DEFAULT_REPO_URL,
+        "repo_branch": DEFAULT_REPO_BRANCH,
         "packets": {pid: {"enabled": True} for pid in ALL_PACKET_IDS},
     }
 
@@ -181,6 +203,9 @@ def _normalize_packet_config(raw: Any, defaults: Dict[str, Any]) -> Tuple[Dict[s
     out: Dict[str, Any] = {
         "schema_version": int(defaults.get("schema_version", 1) or 1),
         "min_gui_ram_mb": float(defaults.get("min_gui_ram_mb", DEFAULT_MIN_GUI_RAM_MB) or DEFAULT_MIN_GUI_RAM_MB),
+        "auto_update_check": bool(defaults.get("auto_update_check", True)),
+        "repo_url": str(defaults.get("repo_url") or DEFAULT_REPO_URL).strip() or DEFAULT_REPO_URL,
+        "repo_branch": str(defaults.get("repo_branch") or DEFAULT_REPO_BRANCH).strip() or DEFAULT_REPO_BRANCH,
         "packets": {},
     }
     raw_dict = raw if isinstance(raw, dict) else {}
@@ -194,6 +219,21 @@ def _normalize_packet_config(raw: Any, defaults: Dict[str, Any]) -> Tuple[Dict[s
                 out["min_gui_ram_mb"] = thr
         except (TypeError, ValueError):
             changed = True
+
+    if "auto_update_check" in raw_dict:
+        out["auto_update_check"] = bool(raw_dict["auto_update_check"])
+    else:
+        changed = True
+
+    if "repo_url" in raw_dict and isinstance(raw_dict["repo_url"], str) and raw_dict["repo_url"].strip():
+        out["repo_url"] = raw_dict["repo_url"].strip()
+    elif "repo_url" in raw_dict:
+        changed = True
+
+    if "repo_branch" in raw_dict and isinstance(raw_dict["repo_branch"], str) and raw_dict["repo_branch"].strip():
+        out["repo_branch"] = raw_dict["repo_branch"].strip()
+    elif "repo_branch" in raw_dict:
+        changed = True
 
     raw_pkts = raw_dict.get("packets")
     if not isinstance(raw_pkts, dict):
@@ -1018,11 +1058,84 @@ class PacketRegistry:
             ),
         }
 
+    def is_auto_update_enabled(self) -> bool:
+        """Return whether startup commit-SHA update checking is enabled in user config."""
+        return bool(self._config.get("auto_update_check", True))
+
+    def set_auto_update_enabled(self, enabled: bool, *, save: bool = True) -> Dict[str, Any]:
+        """Persist the user's Auto-Update toggle setting into `packet_config.json`."""
+        cfg = dict(self._config)
+        cfg["auto_update_check"] = bool(enabled)
+        if save:
+            save_packet_config(cfg, self.root_dir)
+            self._config = load_packet_config(self.root_dir, create_if_missing=False)
+        else:
+            self._config = cfg
+        state = self.is_auto_update_enabled()
+        return {
+            "ok": True,
+            "auto_update_check": state,
+            "message": f"Auto-update check {'enabled' if state else 'disabled'}.",
+        }
+
+    def get_update_settings(self) -> Dict[str, Any]:
+        """Return persisted update settings and resolved local repository metadata."""
+        return {
+            "auto_update_check": self.is_auto_update_enabled(),
+            "repo_url": str(self._config.get("repo_url") or DEFAULT_REPO_URL),
+            "repo_branch": str(self._config.get("repo_branch") or DEFAULT_REPO_BRANCH),
+            "resolved_repo_url": resolve_repo_url(self.root_dir),
+            "local_sha": get_local_commit_sha(self.root_dir),
+            "is_git_repo": os.path.exists(os.path.join(self.root_dir, ".git")),
+        }
+
+    def check_for_updates(
+        self,
+        *,
+        branch: Optional[str] = None,
+        timeout: float = 4.0,
+        urlopen_fn: Optional[Callable[..., Any]] = None,
+        git_runner: Optional[Callable[..., Any]] = None,
+    ) -> Dict[str, Any]:
+        """Check GitHub commit SHA against this installation using pure stdlib."""
+        return check_for_updates(
+            self.root_dir,
+            branch=branch,
+            timeout=timeout,
+            urlopen_fn=urlopen_fn,
+            git_runner=git_runner,
+        )
+
+    def apply_update(
+        self,
+        *,
+        force: bool = False,
+        branch: Optional[str] = None,
+        timeout: float = 15.0,
+        urlopen_fn: Optional[Callable[..., Any]] = None,
+        git_runner: Optional[Callable[..., Any]] = None,
+    ) -> Dict[str, Any]:
+        """Apply a commit-SHA verified update (refusing if the git tree is dirty)."""
+        res = apply_update(
+            self.root_dir,
+            force=force,
+            branch=branch,
+            timeout=timeout,
+            urlopen_fn=urlopen_fn,
+            git_runner=git_runner,
+        )
+        if res.get("updated"):
+            self.rescan(create_dirs=False)
+        return res
+
     def summary_dict(self) -> Dict[str, Any]:
         return {
             "root_dir": self.root_dir,
             "config_path": packet_config_path_for(self.root_dir),
             "min_gui_ram_mb": float(self._config.get("min_gui_ram_mb", DEFAULT_MIN_GUI_RAM_MB)),
+            "auto_update_check": self.is_auto_update_enabled(),
+            "repo_url": str(self._config.get("repo_url") or DEFAULT_REPO_URL),
+            "repo_branch": str(self._config.get("repo_branch") or DEFAULT_REPO_BRANCH),
             "edition_name": self.edition_name,
             "is_lite": self.is_lite,
             "edition_badge_text": self.edition_badge_text,
@@ -1038,23 +1151,581 @@ class PacketRegistry:
         }
 
 
+def _run_git_cmd(
+    args: List[str],
+    cwd: str,
+    *,
+    git_runner: Optional[Callable[[List[str], str], Tuple[int, str, str]]] = None,
+    timeout: float = 15.0,
+) -> Tuple[int, str, str]:
+    """Run a git command cleanly via optional test runner or subprocess."""
+    cmd = ["git", "-C", cwd, *args]
+    if git_runner is not None:
+        return git_runner(cmd, cwd)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def parse_github_owner_repo(repo_url: str) -> Optional[Tuple[str, str]]:
+    """Extract `(owner, repo)` from HTTPS or SSH GitHub URLs."""
+    raw = str(repo_url or "").strip()
+    if not raw:
+        return None
+    m = re.match(
+        r"^(?:https?://(?:www\.)?github\.com/|ssh://git@github\.com/|git@github\.com:)([^/\s]+)/([^/\s]+?)(?:\.git)?/?$",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return None
+    owner, repo = m.group(1).strip(), m.group(2).strip()
+    if not owner or not repo or owner in (".", "..") or repo in (".", ".."):
+        return None
+    return owner, repo
+
+
+def resolve_repo_url(
+    root_dir: Optional[str] = None,
+    *,
+    git_runner: Optional[Callable[[List[str], str], Tuple[int, str, str]]] = None,
+) -> str:
+    """Resolve upstream repository URL from `git remote`, user config, or default URL."""
+    root = get_active_root_dir(root_dir)
+    if os.path.exists(os.path.join(root, ".git")):
+        rc, out, _err = _run_git_cmd(["remote", "get-url", "origin"], root, git_runner=git_runner, timeout=4.0)
+        if rc == 0 and out.strip():
+            return out.strip()
+    cfg = load_packet_config(root, create_if_missing=False)
+    cfg_url = str(cfg.get("repo_url") or "").strip()
+    return cfg_url or DEFAULT_REPO_URL
+
+
+def get_local_commit_sha(
+    root_dir: Optional[str] = None,
+    *,
+    git_runner: Optional[Callable[[List[str], str], Tuple[int, str, str]]] = None,
+) -> Optional[str]:
+    """Read local commit SHA from `git rev-parse HEAD` or standalone `.reely_version` (never mtimes)."""
+    root = get_active_root_dir(root_dir)
+    if os.path.exists(os.path.join(root, ".git")):
+        rc, out, _err = _run_git_cmd(["rev-parse", "HEAD"], root, git_runner=git_runner, timeout=4.0)
+        cand = out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
+        if _SHA_HEX_RE.match(cand):
+            return cand.lower()
+
+    ver_path = os.path.join(root, VERSION_FILE_NAME)
+    if os.path.isfile(ver_path):
+        try:
+            with open(ver_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    cand = line.strip()
+                    if cand and _SHA_HEX_RE.match(cand):
+                        return cand.lower()
+        except OSError:
+            pass
+    return None
+
+
+def is_git_working_tree_dirty(
+    root_dir: Optional[str] = None,
+    *,
+    git_runner: Optional[Callable[[List[str], str], Tuple[int, str, str]]] = None,
+) -> Tuple[bool, List[str]]:
+    """Return `(is_dirty, changed_entries)` for git checkouts (ignoring `.reely_version`)."""
+    root = get_active_root_dir(root_dir)
+    if not os.path.exists(os.path.join(root, ".git")):
+        return False, []
+    cmd = ["git", "-C", root, "status", "--porcelain"]
+    if git_runner is not None:
+        rc, stdout_raw, stderr_raw = git_runner(cmd, root)
+    else:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0)
+            rc, stdout_raw, stderr_raw = proc.returncode, (proc.stdout or ""), (proc.stderr or "")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return True, [f"git status failed: {exc}"]
+    if rc != 0:
+        detail = stderr_raw.strip() or "git status failed"
+        return True, [detail]
+    entries: List[str] = []
+    for raw_line in stdout_raw.splitlines():
+        if not raw_line.strip():
+            continue
+        rel = raw_line[3:].strip().strip('"') if len(raw_line) > 3 else raw_line.strip()
+        if rel == VERSION_FILE_NAME:
+            continue
+        entries.append(raw_line.rstrip())
+    return (len(entries) > 0), entries
+
+
+def fetch_remote_latest_commit(
+    repo_url: str,
+    branch: str = DEFAULT_REPO_BRANCH,
+    *,
+    timeout: float = 4.0,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Query the GitHub commits API for the latest commit SHA on `branch` (pure stdlib)."""
+    parsed = parse_github_owner_repo(repo_url)
+    use_branch = str(branch or DEFAULT_REPO_BRANCH).strip() or DEFAULT_REPO_BRANCH
+    if parsed is None:
+        return {
+            "ok": False,
+            "offline": False,
+            "status": "error",
+            "repo_url": repo_url,
+            "branch": use_branch,
+            "message": f"Unsupported or non-GitHub repository URL: {repo_url!r}",
+        }
+
+    owner, repo = parsed
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/commits/{use_branch}"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Reely-PacketManager",
+        },
+    )
+    opener = urlopen_fn or urllib.request.urlopen
+    try:
+        with opener(req, timeout=timeout) as resp:
+            raw_bytes = resp.read()
+        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        return {
+            "ok": False,
+            "offline": False,
+            "status": "error",
+            "http_status": int(getattr(exc, "code", 0) or 0),
+            "repo_url": repo_url,
+            "branch": use_branch,
+            "message": f"GitHub API HTTP {getattr(exc, 'code', '?')}: {getattr(exc, 'reason', exc)}",
+        }
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {
+            "ok": False,
+            "offline": True,
+            "status": "offline",
+            "repo_url": repo_url,
+            "branch": use_branch,
+            "message": f"Offline or remote unreachable ({exc}).",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "offline": False,
+            "status": "error",
+            "repo_url": repo_url,
+            "branch": use_branch,
+            "message": f"Failed to parse GitHub API commit response: {exc}",
+        }
+
+    sha = str(payload.get("sha") or "").strip().lower() if isinstance(payload, dict) else ""
+    if not _SHA_HEX_RE.match(sha):
+        return {
+            "ok": False,
+            "offline": False,
+            "status": "error",
+            "repo_url": repo_url,
+            "branch": use_branch,
+            "message": "GitHub API response did not include a valid commit SHA.",
+        }
+
+    commit_obj = payload.get("commit") if isinstance(payload.get("commit"), dict) else {}
+    raw_msg = str(commit_obj.get("message") or "").strip()
+    first_line = raw_msg.splitlines()[0].strip() if raw_msg else ""
+    committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
+    author = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+    commit_date = str(committer.get("date") or author.get("date") or "").strip()
+
+    return {
+        "ok": True,
+        "offline": False,
+        "status": "fetched",
+        "owner": owner,
+        "repo": repo,
+        "repo_url": repo_url,
+        "branch": use_branch,
+        "sha": sha,
+        "short_sha": sha[:7],
+        "commit_message": first_line,
+        "commit_date": commit_date,
+        "html_url": str(payload.get("html_url") or ""),
+        "message": f"Latest upstream commit {sha[:7]} on {use_branch}.",
+    }
+
+
+def _shas_match(local_sha: Optional[str], remote_sha: Optional[str]) -> bool:
+    """Compare commit SHAs (allowing 7+ char prefix match for standalone version files)."""
+    loc = str(local_sha or "").strip().lower()
+    rem = str(remote_sha or "").strip().lower()
+    if not loc or not rem:
+        return False
+    if loc == rem:
+        return True
+    if len(loc) >= 7 and rem.startswith(loc):
+        return True
+    if len(rem) >= 7 and loc.startswith(rem):
+        return True
+    return False
+
+
+def check_for_updates(
+    root_dir: Optional[str] = None,
+    *,
+    branch: Optional[str] = None,
+    timeout: float = 4.0,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+    git_runner: Optional[Callable[[List[str], str], Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Compare local commit SHA against upstream GitHub commit SHA without touching mtimes."""
+    root = get_active_root_dir(root_dir)
+    cfg = load_packet_config(root, create_if_missing=False)
+    use_branch = str(branch or cfg.get("repo_branch") or DEFAULT_REPO_BRANCH).strip() or DEFAULT_REPO_BRANCH
+    repo_url = resolve_repo_url(root, git_runner=git_runner)
+    is_git = os.path.exists(os.path.join(root, ".git"))
+    local_sha = get_local_commit_sha(root, git_runner=git_runner)
+    dirty, dirty_files = is_git_working_tree_dirty(root, git_runner=git_runner) if is_git else (False, [])
+
+    remote = fetch_remote_latest_commit(
+        repo_url,
+        use_branch,
+        timeout=timeout,
+        urlopen_fn=urlopen_fn,
+    )
+    local_short = local_sha[:7] if local_sha else "unknown"
+    if not remote.get("ok"):
+        return {
+            "ok": False,
+            "offline": bool(remote.get("offline", False)),
+            "status": str(remote.get("status") or "error"),
+            "update_available": False,
+            "local_sha": local_sha,
+            "remote_sha": None,
+            "local_short": local_short,
+            "remote_short": None,
+            "commit_message": "",
+            "repo_url": repo_url,
+            "branch": use_branch,
+            "dirty": dirty,
+            "dirty_files": dirty_files,
+            "is_git_repo": is_git,
+            "message": str(remote.get("message") or "Update check failed."),
+        }
+
+    remote_sha = str(remote["sha"])
+    remote_short = remote_sha[:7]
+    same = _shas_match(local_sha, remote_sha)
+    status = "up_to_date" if same else "update_available"
+    if same:
+        msg = f"Up to date ({remote_short} on {use_branch})."
+    elif local_sha:
+        msg = f"Update available: {local_short} -> {remote_short} ({remote.get('commit_message') or use_branch})."
+    else:
+        msg = f"Update available: upstream {remote_short} ({remote.get('commit_message') or use_branch})."
+
+    return {
+        "ok": True,
+        "offline": False,
+        "status": status,
+        "update_available": not same,
+        "local_sha": local_sha,
+        "remote_sha": remote_sha,
+        "local_short": local_short,
+        "remote_short": remote_short,
+        "commit_message": str(remote.get("commit_message") or ""),
+        "commit_date": str(remote.get("commit_date") or ""),
+        "repo_url": repo_url,
+        "branch": use_branch,
+        "dirty": dirty,
+        "dirty_files": dirty_files,
+        "is_git_repo": is_git,
+        "message": msg,
+    }
+
+
+def _is_protected_rel_path(rel_posix: str) -> bool:
+    norm = rel_posix.strip("/")
+    if not norm:
+        return False
+    for pref in _PROTECTED_UPDATE_PREFIXES:
+        if norm == pref or norm.startswith(pref + "/"):
+            return True
+    return False
+
+
+def apply_update(
+    root_dir: Optional[str] = None,
+    *,
+    force: bool = False,
+    branch: Optional[str] = None,
+    timeout: float = 15.0,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+    git_runner: Optional[Callable[[List[str], str], Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """
+    Update Reely to upstream commit SHA using `git pull`/`reset` (for clean git repos)
+    or a pure-stdlib zipball download (for standalone installs).
+
+    Refuses immediately (even with `force=True`) if the git working tree has
+    uncommitted local edits.
+    """
+    root = get_active_root_dir(root_dir)
+    is_git = os.path.exists(os.path.join(root, ".git"))
+    cfg = load_packet_config(root, create_if_missing=False)
+    use_branch = str(branch or cfg.get("repo_branch") or DEFAULT_REPO_BRANCH).strip() or DEFAULT_REPO_BRANCH
+    repo_url = resolve_repo_url(root, git_runner=git_runner)
+
+    if is_git:
+        dirty, dirty_files = is_git_working_tree_dirty(root, git_runner=git_runner)
+        if dirty:
+            return {
+                "ok": False,
+                "updated": False,
+                "offline": False,
+                "status": "dirty",
+                "dirty": True,
+                "dirty_files": dirty_files,
+                "local_sha": get_local_commit_sha(root, git_runner=git_runner),
+                "remote_sha": None,
+                "is_git_repo": True,
+                "restart_required": False,
+                "message": (
+                    "Update refused: uncommitted local changes detected in working tree. "
+                    "Commit or stash your changes before updating."
+                ),
+            }
+
+    chk = check_for_updates(
+        root,
+        branch=use_branch,
+        timeout=timeout,
+        urlopen_fn=urlopen_fn,
+        git_runner=git_runner,
+    )
+    if not chk.get("ok"):
+        out = dict(chk)
+        out["updated"] = False
+        out["restart_required"] = False
+        return out
+
+    remote_sha = str(chk["remote_sha"])
+    if not force and not chk.get("update_available"):
+        out = dict(chk)
+        out["updated"] = False
+        out["restart_required"] = False
+        return out
+
+    if is_git:
+        rc_fetch, _out_f, err_f = _run_git_cmd(
+            ["fetch", "origin", use_branch],
+            root,
+            git_runner=git_runner,
+            timeout=timeout,
+        )
+        if rc_fetch != 0:
+            return {
+                "ok": False,
+                "updated": False,
+                "offline": False,
+                "status": "error",
+                "dirty": False,
+                "dirty_files": [],
+                "local_sha": chk.get("local_sha"),
+                "remote_sha": remote_sha,
+                "is_git_repo": True,
+                "restart_required": False,
+                "message": f"git fetch origin {use_branch} failed: {err_f or 'unknown error'}",
+            }
+        git_op = ["reset", "--hard", f"origin/{use_branch}"] if force else ["pull", "--ff-only", "origin", use_branch]
+        rc_up, _out_u, err_u = _run_git_cmd(
+            git_op,
+            root,
+            git_runner=git_runner,
+            timeout=timeout,
+        )
+        if rc_up != 0:
+            return {
+                "ok": False,
+                "updated": False,
+                "offline": False,
+                "status": "error",
+                "dirty": False,
+                "dirty_files": [],
+                "local_sha": get_local_commit_sha(root, git_runner=git_runner),
+                "remote_sha": remote_sha,
+                "is_git_repo": True,
+                "restart_required": False,
+                "message": f"git {'reset' if force else 'pull'} failed: {err_u or 'unknown error'}",
+            }
+        new_sha = get_local_commit_sha(root, git_runner=git_runner) or remote_sha
+        return {
+            "ok": True,
+            "updated": True,
+            "offline": False,
+            "status": "updated",
+            "dirty": False,
+            "dirty_files": [],
+            "local_sha": new_sha,
+            "remote_sha": remote_sha,
+            "local_short": new_sha[:7],
+            "remote_short": remote_sha[:7],
+            "repo_url": repo_url,
+            "branch": use_branch,
+            "is_git_repo": True,
+            "restart_required": True,
+            "message": f"Updated repository to {new_sha[:7]}. Restart Reely to reload updated modules.",
+        }
+
+    # Standalone (non-git) install: download zipball safely preserving user data
+    parsed = parse_github_owner_repo(repo_url)
+    if parsed is None:
+        return {
+            "ok": False,
+            "updated": False,
+            "offline": False,
+            "status": "error",
+            "dirty": False,
+            "dirty_files": [],
+            "local_sha": chk.get("local_sha"),
+            "remote_sha": remote_sha,
+            "is_git_repo": False,
+            "restart_required": False,
+            "message": f"Cannot download standalone update for non-GitHub URL: {repo_url!r}",
+        }
+    owner, repo = parsed
+    zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{use_branch}"
+    req = urllib.request.Request(
+        zip_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Reely-PacketManager",
+        },
+    )
+    opener = urlopen_fn or urllib.request.urlopen
+    try:
+        with opener(req, timeout=timeout) as resp:
+            zip_bytes = resp.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {
+            "ok": False,
+            "updated": False,
+            "offline": True,
+            "status": "offline",
+            "dirty": False,
+            "dirty_files": [],
+            "local_sha": chk.get("local_sha"),
+            "remote_sha": remote_sha,
+            "is_git_repo": False,
+            "restart_required": False,
+            "message": f"Offline or archive download failed ({exc}).",
+        }
+
+    with tempfile.TemporaryDirectory(prefix="reely_update_") as tmp_dir:
+        zip_path = os.path.join(tmp_dir, "update.zip")
+        with open(zip_path, "wb") as zfh:
+            zfh.write(zip_bytes)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            members = [info for info in zf.infolist() if not info.is_dir()]
+            if not members:
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "offline": False,
+                    "status": "error",
+                    "dirty": False,
+                    "dirty_files": [],
+                    "local_sha": chk.get("local_sha"),
+                    "remote_sha": remote_sha,
+                    "is_git_repo": False,
+                    "restart_required": False,
+                    "message": "Downloaded update archive is empty.",
+                }
+            first_parts = {m.filename.replace("\\", "/").split("/", 1)[0] for m in members if "/" in m.filename}
+            strip_prefix = next(iter(first_parts)) + "/" if len(first_parts) == 1 else ""
+            root_abs = os.path.abspath(root)
+            real_root = os.path.realpath(root_abs)
+            for info in members:
+                raw_name = info.filename.replace("\\", "/")
+                rel_posix = raw_name[len(strip_prefix):] if (strip_prefix and raw_name.startswith(strip_prefix)) else raw_name
+                rel_posix = rel_posix.lstrip("/")
+                if not rel_posix or _is_protected_rel_path(rel_posix):
+                    continue
+                safe_rel = _safe_rel_path(rel_posix)
+                if not safe_rel:
+                    continue
+                dest = os.path.abspath(os.path.join(root_abs, safe_rel))
+                if dest != root_abs and not dest.startswith(root_abs + os.sep):
+                    continue
+                dest_parent = os.path.dirname(dest)
+                real_parent = os.path.realpath(dest_parent)
+                if real_parent != real_root and not real_parent.startswith(real_root + os.sep):
+                    continue
+                if os.path.islink(dest):
+                    continue
+                os.makedirs(dest_parent, exist_ok=True)
+                with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+
+    ver_path = os.path.join(root, VERSION_FILE_NAME)
+    with open(ver_path, "w", encoding="utf-8") as vfh:
+        vfh.write(remote_sha + "\n")
+
+    return {
+        "ok": True,
+        "updated": True,
+        "offline": False,
+        "status": "updated",
+        "dirty": False,
+        "dirty_files": [],
+        "local_sha": remote_sha,
+        "remote_sha": remote_sha,
+        "local_short": remote_sha[:7],
+        "remote_short": remote_sha[:7],
+        "repo_url": repo_url,
+        "branch": use_branch,
+        "is_git_repo": False,
+        "restart_required": True,
+        "message": f"Updated standalone install to {remote_sha[:7]}. Restart Reely to reload updated modules.",
+    }
+
+
 __all__ = [
     "ALL_PACKET_IDS",
     "BUILTIN_PACKET_CATALOG",
     "DEFAULT_MIN_GUI_RAM_MB",
+    "DEFAULT_REPO_BRANCH",
+    "DEFAULT_REPO_URL",
     "FEATURE_PACKET_IDS",
     "INTERFACE_PACKET_IDS",
     "KNOWN_PACKET_IDS",
     "PacketLockoutError",
     "PacketRegistry",
     "PacketStatus",
+    "VERSION_FILE_NAME",
+    "apply_update",
+    "check_for_updates",
     "check_gui_ram_preflight",
+    "fetch_remote_latest_commit",
     "get_active_root_dir",
     "get_available_ram_mb",
+    "get_local_commit_sha",
+    "is_git_working_tree_dirty",
     "is_packet_enabled_in_config",
     "is_packet_loaded_in_ram",
     "load_default_packet_config",
     "load_packet_config",
+    "parse_github_owner_repo",
+    "resolve_repo_url",
     "save_packet_config",
     "set_active_root_dir",
 ]
