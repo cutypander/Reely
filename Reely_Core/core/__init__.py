@@ -50,6 +50,12 @@ from Reely_Core.core.app import (
     _read_gui_enforce_flag,
     run_cli_main,
 )
+from Reely_Core.core.shortcuts import (
+    apply_folder_icon,
+    create_shortcut,
+    resolve_shortcut_icon_path,
+    shortcut_exists,
+)
 from Reely_Core.core.diagnostics import (
     StartupDiagnosticResult,
     StartupDiagnostics,
@@ -142,6 +148,10 @@ __all__ = [
     "_ensure_backend_loaded",
     "_read_gui_enforce_flag",
     "run_cli_main",
+    "apply_folder_icon",
+    "create_shortcut",
+    "resolve_shortcut_icon_path",
+    "shortcut_exists",
     "StartupDiagnosticResult",
     "StartupDiagnostics",
     "run_boot_sequence",

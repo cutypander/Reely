@@ -645,3 +645,102 @@ def build_gtk4_dashboard_page(
             "button_size_reqs": {k: b.get_size_request() for k, b in buttons.items()},
         },
     }
+
+
+def show_gtk4_shortcut_prompt(
+    on_yes: Optional[Callable[[], None]] = None,
+    on_no: Optional[Callable[[], None]] = None,
+    *,
+    parent_window: Optional[Any] = None,
+    present: bool = True,
+) -> Any:
+    """Display the first-run GTK 4 Yes/No confirmation asking to create a Reely shortcut."""
+    import gi
+
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gtk
+
+    dlg = Gtk.Window()
+    dlg.set_title("Desktop Shortcut")
+    dlg.set_modal(True)
+    dlg.set_resizable(False)
+    dlg.set_default_size(400, -1)
+    dlg.add_css_class("packet-modal-window")
+    if parent_window is not None:
+        try:
+            dlg.set_transient_for(parent_window)
+        except Exception:
+            pass
+
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    card.add_css_class("packet-modal-card")
+    dlg.set_child(card)
+
+    prompt_lbl = Gtk.Label(label="Would you like a Reely shortcut?", xalign=0.5)
+    prompt_lbl.set_halign(Gtk.Align.CENTER)
+    prompt_lbl.set_wrap(True)
+    prompt_lbl.add_css_class("packet-modal-title")
+    card.append(prompt_lbl)
+
+    btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    btn_row.set_halign(Gtk.Align.CENTER)
+
+    btn_yes = Gtk.Button(label="Yes")
+    btn_yes.add_css_class("action-btn")
+    btn_yes.set_size_request(112, -1)
+
+    btn_no = Gtk.Button(label="No")
+    btn_no.add_css_class("secondary-btn")
+    btn_no.set_size_request(112, -1)
+
+    btn_row.append(btn_yes)
+    btn_row.append(btn_no)
+    card.append(btn_row)
+
+    resolved = {"done": False}
+
+    def _finish_yes(*_a: Any) -> None:
+        if resolved["done"]:
+            return
+        resolved["done"] = True
+        try:
+            dlg.close()
+        except Exception:
+            pass
+        if on_yes is not None:
+            on_yes()
+
+    def _finish_no(*_a: Any) -> None:
+        if resolved["done"]:
+            return
+        resolved["done"] = True
+        try:
+            dlg.close()
+        except Exception:
+            pass
+        if on_no is not None:
+            on_no()
+
+    btn_yes.connect("clicked", _finish_yes)
+    btn_no.connect("clicked", _finish_no)
+    dlg.connect("close-request", lambda *_a: (_finish_no(), False)[1])
+
+    key_ctl = Gtk.EventControllerKey()
+
+    def _on_key(_ctl: Any, keyval: int, _kc: int, _st: Any) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            _finish_no()
+            return True
+        return False
+
+    key_ctl.connect("key-pressed", _on_key)
+    dlg.add_controller(key_ctl)
+
+    dlg._prompt_lbl = prompt_lbl
+    dlg._btn_yes = btn_yes
+    dlg._btn_no = btn_no
+
+    if present:
+        dlg.present()
+    return dlg

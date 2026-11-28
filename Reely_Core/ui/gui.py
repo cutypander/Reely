@@ -152,8 +152,13 @@ from Reely_Core.ui.gui_file_io import (
     open_gtk4_import_dialog,
     run_packet_import_flow,
 )
+from Reely_Core.core.shortcuts import create_shortcut, shortcut_exists
 from Reely_Core.ui.gui_calibration import build_gtk4_calibration_page, build_tk_calibration_page
-from Reely_Core.ui.gui_dashboard import build_gtk4_dashboard_page, resolve_startup_view
+from Reely_Core.ui.gui_dashboard import (
+    build_gtk4_dashboard_page,
+    resolve_startup_view,
+    show_gtk4_shortcut_prompt,
+)
 from Reely_Core.ui.gui_packets import (
     PACKET_IDS as PACKET_CATALOG_IDS,
     build_gtk4_packets_page,
@@ -565,6 +570,7 @@ class SettingsManager:
         "live_nbsc_muted": False,
         "override_empirical_limits": False,
         "suppress_packet_install_prompt": False,
+        "shortcut_prompted": False,
         "sim_missing_ffmpeg": False,
         "sim_missing_assets": False,
         "sim_missing_audio": False,
@@ -4176,6 +4182,39 @@ def _run_tkinter_gui(
         set_status(f"Min Blip Filter set to {val}ms")
     ttk.Spinbox(legato_setting_row, from_=0, to=200, increment=5, textvariable=min_blip_setting_var, width=6, command=_on_min_blip_setting_changed).pack(side="left", padx=4)
 
+    tk_shortcut_row = ttk.Frame(p_set, style="Card.TFrame")
+    tk_shortcut_row.pack(fill="x", pady=4)
+    tk_shortcut_status_var = tk.StringVar(
+        value=(
+            "Desktop shortcut active."
+            if shortcut_exists(getattr(app, "root_dir", BASE_DIR))
+            else "No desktop shortcut detected."
+        )
+    )
+
+    def _on_tk_create_shortcut() -> None:
+        r_dir = getattr(app, "root_dir", BASE_DIR)
+        if shortcut_exists(r_dir):
+            msg = "Desktop shortcut already exists and points to current launch.py."
+            tk_shortcut_status_var.set(msg)
+            append_log(f"\n[SHORTCUT] {msg}\n")
+            set_status(msg)
+            return
+        res = create_shortcut(r_dir)
+        bridge.update_setting("shortcut_prompted", True)
+        msg = str(res.get("message") or ("Desktop shortcut created." if res.get("ok") else "Shortcut failed."))
+        tk_shortcut_status_var.set(msg)
+        append_log(f"\n[SHORTCUT] {msg}\n")
+        set_status(msg)
+
+    ttk.Button(
+        tk_shortcut_row,
+        text="Create Desktop Shortcut",
+        style="Secondary.TButton",
+        command=_on_tk_create_shortcut,
+    ).pack(side="left", padx=(0, 8))
+    ttk.Label(tk_shortcut_row, textvariable=tk_shortcut_status_var, style="Muted.TLabel").pack(side="left")
+
     retro_set_frame = ttk.Frame(p_set, style="Card.TFrame", padding=6)
     retro_set_frame.pack(fill="x", pady=4)
     ttk.Label(
@@ -4856,6 +4895,22 @@ def _run_tkinter_gui(
     poll_ui_queue()
     if not dry_run:
         root.after(900, _poll_tk_workspace_folders)
+        if not bool(bridge.settings.get("shortcut_prompted", False)) and not shortcut_exists(getattr(app, "root_dir", BASE_DIR)):
+            def _prompt_tk_shortcut() -> None:
+                if not _tk_alive.get("ok"):
+                    return
+                from tkinter import messagebox as _tk_mb
+
+                ans = bool(_tk_mb.askyesno("Desktop Shortcut", "Would you like a Reely shortcut?", parent=root))
+                if ans:
+                    res = create_shortcut(getattr(app, "root_dir", BASE_DIR))
+                    msg = str(res.get("message") or "Desktop shortcut created.")
+                    tk_shortcut_status_var.set(msg)
+                    append_log(f"\n[SHORTCUT] {msg}\n")
+                    set_status(msg)
+                bridge.update_setting("shortcut_prompted", True)
+
+            root.after(250, _prompt_tk_shortcut)
 
     if dry_run:
         root.update_idletasks()
@@ -7799,6 +7854,8 @@ def _run_gtk4_gui(
                     else:
                         c_btn.remove_css_class("nav-cat-active")
 
+        shortcut_prompt_holder: Dict[str, Any] = {"fn": None}
+
         def switch_section(target_key: str, persist_last: bool = True) -> bool:
             if target_key == "dashboard":
                 active_gtk_state["page"] = "dashboard"
@@ -7816,6 +7873,8 @@ def _run_gtk4_gui(
                 cat_hdr_title.set_text("Dashboard")
                 cat_hdr_sub.set_text("Quick-launch tape-spool hub -- pick a workspace or calibrate your deck.")
                 stack.set_visible_child_name("dashboard")
+                if not dry_run and shortcut_prompt_holder.get("fn") is not None:
+                    GLib.idle_add(lambda: (shortcut_prompt_holder["fn"](present=True), False)[1])
                 return True
 
             if packet_registry.is_view_locked(target_key):
@@ -8165,6 +8224,74 @@ def _run_gtk4_gui(
         mtrans_legato_spin.connect("value-changed", _on_gtk_legato_gap_changed)
         mtrans_blip_spin.connect("value-changed", _on_gtk_min_blip_changed)
         set_pref_card.append(legato_set_row)
+
+        shortcut_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        shortcut_btn = Gtk.Button(label="Create Desktop Shortcut")
+        shortcut_btn.add_css_class("secondary-btn")
+        shortcut_status_lbl = Gtk.Label(xalign=0)
+        shortcut_status_lbl.add_css_class("muted-text")
+        shortcut_status_lbl.add_css_class("telemetry-mono")
+        shortcut_status_lbl.set_wrap(True)
+
+        def _refresh_gtk_shortcut_status(
+            override_msg: Optional[str] = None,
+            *,
+            home_dir: Optional[str] = None,
+            desktop_dir: Optional[str] = None,
+            applications_dir: Optional[str] = None,
+        ) -> None:
+            if override_msg:
+                shortcut_status_lbl.set_text(override_msg)
+                return
+            r_dir = getattr(app, "root_dir", BASE_DIR)
+            exists_now = shortcut_exists(
+                r_dir,
+                home_dir=home_dir,
+                desktop_dir=desktop_dir,
+                applications_dir=applications_dir,
+            )
+            shortcut_status_lbl.set_text(
+                "Desktop shortcut active (points to launch.py)."
+                if exists_now
+                else "No desktop shortcut detected."
+            )
+
+        def _trigger_create_desktop_shortcut(
+            *,
+            home_dir: Optional[str] = None,
+            desktop_dir: Optional[str] = None,
+            applications_dir: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            r_dir = getattr(app, "root_dir", BASE_DIR)
+            if shortcut_exists(
+                r_dir,
+                home_dir=home_dir,
+                desktop_dir=desktop_dir,
+                applications_dir=applications_dir,
+            ):
+                msg = "Desktop shortcut already exists (points to current launch.py)."
+                _refresh_gtk_shortcut_status(msg)
+                append_log(f"\n[SHORTCUT] {msg}\n")
+                set_status(msg)
+                return {"ok": True, "already_exists": True, "created": False, "message": msg}
+            res = create_shortcut(
+                r_dir,
+                home_dir=home_dir,
+                desktop_dir=desktop_dir,
+                applications_dir=applications_dir,
+            )
+            bridge.update_setting("shortcut_prompted", True)
+            msg = str(res.get("message") or ("Desktop shortcut created." if res.get("ok") else "Shortcut failed."))
+            _refresh_gtk_shortcut_status(msg)
+            append_log(f"\n[SHORTCUT] {msg}\n")
+            set_status(msg)
+            return res
+
+        shortcut_btn.connect("clicked", lambda *_a: _trigger_create_desktop_shortcut())
+        _refresh_gtk_shortcut_status()
+        shortcut_row.append(shortcut_btn)
+        shortcut_row.append(shortcut_status_lbl)
+        set_pref_card.append(shortcut_row)
         v_set.append(set_pref_card)
 
         for rg_key, rg_label in retro_game_defs:
@@ -9109,6 +9236,65 @@ def _run_gtk4_gui(
             bridge.force_abort_squelch()
             return False
 
+        shortcut_prompt_guard = {"shown": False}
+
+        def maybe_prompt_desktop_shortcut(
+            *,
+            present: bool = True,
+            home_dir: Optional[str] = None,
+            desktop_dir: Optional[str] = None,
+            applications_dir: Optional[str] = None,
+        ) -> Optional[Any]:
+            if shortcut_prompt_guard["shown"]:
+                return None
+            r_dir = getattr(app, "root_dir", BASE_DIR)
+            if bool(bridge.settings.get("shortcut_prompted", False)):
+                return None
+            if shortcut_exists(
+                r_dir,
+                home_dir=home_dir,
+                desktop_dir=desktop_dir,
+                applications_dir=applications_dir,
+            ):
+                return None
+            shortcut_prompt_guard["shown"] = True
+
+            def _on_shortcut_yes() -> None:
+                res = create_shortcut(
+                    r_dir,
+                    home_dir=home_dir,
+                    desktop_dir=desktop_dir,
+                    applications_dir=applications_dir,
+                )
+                bridge.update_setting("shortcut_prompted", True)
+                msg = str(res.get("message") or "Desktop shortcut created.")
+                _refresh_gtk_shortcut_status(
+                    msg,
+                    home_dir=home_dir,
+                    desktop_dir=desktop_dir,
+                    applications_dir=applications_dir,
+                )
+                append_log(f"\n[SHORTCUT] {msg}\n")
+                set_status(msg)
+
+            def _on_shortcut_no() -> None:
+                bridge.update_setting("shortcut_prompted", True)
+                _refresh_gtk_shortcut_status(
+                    "Shortcut prompt dismissed (re-create anytime in Settings).",
+                    home_dir=home_dir,
+                    desktop_dir=desktop_dir,
+                    applications_dir=applications_dir,
+                )
+
+            return show_gtk4_shortcut_prompt(
+                on_yes=_on_shortcut_yes,
+                on_no=_on_shortcut_no,
+                parent_window=win,
+                present=present,
+            )
+
+        shortcut_prompt_holder["fn"] = maybe_prompt_desktop_shortcut
+
         win.connect("close-request", _on_gtk_close)
         apply_packet_actuation()
         unlocked_views = [k for k in PAGE_TO_CATEGORY.keys() if not packet_registry.is_view_locked(k)]
@@ -9117,6 +9303,8 @@ def _run_gtk4_gui(
         apply_settings_to_ui(reveal_diag=True)
         refresh_lists()
         _sync_gio_folder_monitors()
+        if not dry_run and startup_view == "dashboard":
+            GLib.idle_add(lambda: (maybe_prompt_desktop_shortcut(present=True), False)[1])
         if dry_run:
             def _finish_dry_run() -> bool:
                 try:
@@ -9176,6 +9364,10 @@ def _run_gtk4_gui(
                                 "on_gtk_category_clicked": on_gtk_category_clicked,
                                 "apply_packet_actuation": apply_packet_actuation,
                                 "rescan_packet_keys": _rescan_packet_keys,
+                                "shortcut_btn": shortcut_btn,
+                                "shortcut_status_lbl": shortcut_status_lbl,
+                                "trigger_create_desktop_shortcut": _trigger_create_desktop_shortcut,
+                                "maybe_prompt_desktop_shortcut": maybe_prompt_desktop_shortcut,
                                 "bridge": bridge,
                             }
                         )
