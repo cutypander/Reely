@@ -364,7 +364,7 @@ def build_post_install_launch_command(
     env = dict(os.environ if base_env is None else base_env)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["REELY_ROOT_DIR"] = root
-    return [use_py, "-B", launch_py], env
+    return [use_py, "-B", launch_py, "--gui"], env
 
 
 def launch_installed_reely(
@@ -374,14 +374,29 @@ def launch_installed_reely(
     platform_name: Optional[str] = None,
     popen_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Auto-launch `launch.py` so Reely opens to Dashboard and prompts for a shortcut."""
+    """Auto-launch `launch.py --gui` detached so Reely opens cleanly to Dashboard."""
     cmd, env = build_post_install_launch_command(
         install_dir,
         python_exe=python_exe,
         platform_name=platform_name,
     )
+    plat = (platform_name or sys.platform).lower()
+    popen_kwargs: Dict[str, Any] = {
+        "cwd": str(install_dir.resolve()),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if plat.startswith("win"):
+        detached = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+        new_grp = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        popen_kwargs["creationflags"] = detached | new_grp
+    else:
+        popen_kwargs["start_new_session"] = True
+
     spawner = popen_fn or subprocess.Popen
-    proc = spawner(cmd, cwd=str(install_dir.resolve()), env=env)
+    proc = spawner(cmd, **popen_kwargs)
     return {
         "ok": True,
         "launched": True,

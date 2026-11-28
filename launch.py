@@ -89,6 +89,10 @@ DEFAULT_GUI_SETTINGS: Dict[str, Any] = {
     "shortcut_prompted": False,
 }
 
+CLI_SUBCOMMANDS = frozenset(
+    {"encode", "decode", "play", "record", "crush", "text", "sandbox", "music", "nbsc", "test"}
+)
+
 
 def detect_venv_python(
     root_dir: str = ROOT_DIR,
@@ -318,16 +322,19 @@ def build_launch_command(
 
     args_list = [str(a) for a in pass_args]
     has_cli_flag = "--cli" in args_list
+    has_subcmd = any((not a.startswith("-")) and (a in CLI_SUBCOMMANDS) for a in args_list)
+    has_help = any(a in ("-h", "--help") for a in args_list)
 
-    if has_cli_flag:
+    if has_cli_flag or has_subcmd or has_help:
         cmd = [use_py, "-B", main_py, *args_list]
     elif issues:
         report = "\n".join(str(x) for x in issues)
-        cmd = [use_py, "-B", main_py, "--gui", "--preflight-issue", report, *args_list]
-    elif dry_run and args_list == ["--dry-run"]:
-        cmd = [use_py, "-B", main_py, "--gui", "--dry-run"]
-    else:
+        rest_args = [a for a in args_list if a != "--gui"]
+        cmd = [use_py, "-B", main_py, "--gui", "--preflight-issue", report, *rest_args]
+    elif "--gui" in args_list:
         cmd = [use_py, "-B", main_py, *args_list]
+    else:
+        cmd = [use_py, "-B", main_py, "--gui", *args_list]
 
     return cmd, env
 
