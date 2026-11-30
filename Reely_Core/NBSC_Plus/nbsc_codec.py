@@ -110,6 +110,7 @@ from Reely_Core.NBSC_Plus.nbsc_protocol import (
     decode_vbi_audio_field_waves_ex,
     decode_vision_vbi_wave,
     demodulate_vbi_dpsk_packet,
+    dering_scanline_multitap_numpy,
     dering_scanline_seams_numpy,
     detrended_phase_smooth,
     embed_vision_in_vbi_data_payload,
@@ -117,6 +118,7 @@ from Reely_Core.NBSC_Plus.nbsc_protocol import (
     encode_vision_vbi_wave,
     estimate_intraline_droop_step,
     estimate_porch_step_ring_coeffs,
+    estimate_scanline_step_taps,
     extract_vision_from_vbi_data_payload,
     float_samples_to_pcm16_48k_bytes,
     goertzel_power,
@@ -802,7 +804,24 @@ class _MovieFDMEncoderStream:
         self.fft_n = 8192
 
         freqs = np_mod.fft.rfftfreq(self.fft_n, d=1.0 / float(self.sr))
-        self._h_vid = _raised_cosine_bp_mask(freqs, 150.0, self.vbb_hi_hz, 40.0, np_mod)
+        # Smooth 45..75 Hz raised-cosine lower edge + 3rd-order zero-phase Butterworth upper rolloff
+        # (avoids the 40 Hz brick-wall FFT sinc ringing while preserving the 0..45 Hz pilot slot).
+        h_lo = np_mod.where(freqs >= 75.0, 1.0, 0.0)
+        r_lo = (freqs >= 45.0) & (freqs < 75.0)
+        h_lo = np_mod.where(r_lo, 0.5 * (1.0 - np_mod.cos(math.pi * (freqs - 45.0) / 30.0)), h_lo)
+        vhi = max(5500.0, float(self.vbb_hi_hz))
+        h_hi = 1.0 / (1.0 + (freqs / vhi) ** 6)
+        f_usb_max = max(5500.0, 22800.0 - float(self.pilot_hz))
+        h_nyq = np_mod.where(
+            freqs <= (f_usb_max - 1200.0),
+            1.0,
+            np_mod.where(
+                freqs > f_usb_max,
+                0.0,
+                0.5 * (1.0 + np_mod.cos(math.pi * (freqs - (f_usb_max - 1200.0)) / 1200.0)),
+            ),
+        )
+        self._h_vid = h_lo * h_hi * h_nyq
         self._h_aud = _raised_cosine_bp_mask(freqs, 80.0, self.audio_lp_hz, 40.0, np_mod)
         h_hilb = np_mod.zeros(len(freqs), dtype=np_mod.float64)
         h_hilb[0] = 1.0
@@ -3230,6 +3249,7 @@ class NBSCVideoCodec:
         ewma_blk: List[Optional[float]] = [None, None]
         ewma_wht: List[Optional[float]] = [None, None]
         ewma_ring_k: List[Optional[float]] = [None, None, None]
+        ewma_step_taps: Optional[Tuple[float, ...]] = None
         vision_dec = NBSCVisionDecoderTracker(
             enabled=bool(hdr_obj.vision_vbi and not hdr_obj.is_vbi_audio and ch_idx == 0),
             color=bool(color),
@@ -3336,11 +3356,13 @@ class NBSCVideoCodec:
             valid_row = np.ones(n_r, dtype=bool)
             valid_tile = np.ones((n_r, n_tiles), dtype=bool)
 
+            # Pass 1: resample all valid tiles in the field so multi-tap seam de-ringing
+            # can self-calibrate from alternating-polarity porches across the field.
+            tile_entries: List[Tuple[int, int, int, float, float, float, Any]] = []
             for r_local in range(n_r):
                 r_abs = rows_ch[r_local]
                 for ti in range(n_tiles):
                     sub_i = r_local * n_tiles + ti
-                    c_pal_neg = pal_alt and pal_chroma_same_as_luma(r_abs, ti, sub_i)
                     if sub_i + 1 >= len(tracked):
                         valid_tile[r_local, ti] = False
                         continue
@@ -3348,47 +3370,90 @@ class NBSCVideoCodec:
                     stride_nom = nom_line / max(0.45, min(2.35, speed_init))
                     stride = max(max(8.0, stride_nom * 0.78), min(stride_nom * 1.25, c1 - c0))
                     s_rate = nom_line / stride
-                    speed_ratios.append(s_rate)
                     line_start = c0 - (hs / 2.0) / s_rate
                     if line_start < 0 or line_start + stride >= len(rx) - 1:
                         valid_tile[r_local, ti] = False
                         continue
                     sample_idx = line_start + line_offsets_np / s_rate
-                    l_tbc = (
+                    l_tbc_i = (
                         cubic_interp_1d_numpy(rx, sample_idx)
                         if use_tier2
                         else np.interp(sample_idx, rx_idx_grid, rx)
                     )
+                    tile_entries.append((r_local, ti, r_abs, s_rate, c0, c1, l_tbc_i))
 
-                    v_blk_raw, v_wht_raw = measure_porch_pair_stdlib(l_tbc, hs, porch, comp_active=comp_active)
-                    span = v_wht_raw - v_blk_raw
-                    act_slice = l_tbc[hs + 2 * porch :]
-                    act_rms = float(np.sqrt(np.mean(act_slice * act_slice)))
+            can_multitap = bool(porch >= 3 and (spp_y <= 2 or (color and spp_c <= 2)))
+            if can_multitap and len(tile_entries) >= 2:
+                field_taps = estimate_scanline_step_taps(
+                    [ent[6] for ent in tile_entries],
+                    hs,
+                    porch,
+                    prev_taps=ewma_step_taps,
+                    n_taps=5,
+                )
+                if field_taps and field_taps[0] > 0.005:
+                    ewma_step_taps = field_taps
+            else:
+                field_taps = None
 
-                    med_span = float(np.median(span_hist[-48:])) if len(span_hist) >= 6 else abs(span)
-                    is_dropout = abs(span) < doc_ratio * max(med_span, 0.14)
-                    if is_dropout:
-                        valid_tile[r_local, ti] = False
-                        continue
+            use_multitap = bool(can_multitap and field_taps is not None and len(field_taps) >= 2 and field_taps[0] > 0.005)
+            do_luma_dr = bool(spp_y <= 2 and act_y >= 6 and use_multitap)
+            do_chroma_dr = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and use_multitap)
 
-                    span_hist.append(abs(span))
-                    if len(span_hist) > 96:
-                        del span_hist[:-48]
-                    rms_hist.append(act_rms)
-                    if len(rms_hist) > 96:
-                        del rms_hist[:-48]
-
-                    v_blk, v_wht, span_eff, dc_cur = clamp_scanline_back_porch(
-                        v_blk_raw,
-                        v_wht_raw,
-                        med_span,
-                        ewma_dc,
-                        porch_blend=span_blend,
-                        ewma_blk=ewma_blk,
-                        ewma_wht=ewma_wht,
+            prepared_entries: List[Tuple[int, int, int, float, float, float, Any, float, float, float]] = []
+            for r_local, ti, r_abs, s_rate, c0, c1, l_tbc_i in tile_entries:
+                v_blk_init, v_wht_init = measure_porch_pair_stdlib(l_tbc_i, hs, porch, comp_active=comp_active)
+                if use_multitap:
+                    l_pre, v_blk_raw, v_wht_raw = dering_scanline_multitap_numpy(
+                        l_tbc_i, hs, porch, act_y, act_c if color else 0,
+                        v_blk_init, v_wht_init, field_taps,
+                        do_luma=do_luma_dr, do_chroma=do_chroma_dr, pal_end_zero=pal_alt,
                     )
+                else:
+                    l_pre, v_blk_raw, v_wht_raw = l_tbc_i, v_blk_init, v_wht_init
+                act_slice = l_pre[hs + 2 * porch :]
+                act_rms = float(np.sqrt(np.mean(act_slice * act_slice)))
+                prepared_entries.append((r_local, ti, r_abs, s_rate, c0, c1, l_pre, v_blk_raw, v_wht_raw, act_rms))
 
-                    d_dc_y = 0.0
+            n_prep = len(prepared_entries)
+            for p_idx_e, (r_local, ti, r_abs, s_rate, c0, c1, l_pre, v_blk_raw, v_wht_raw, act_rms) in enumerate(prepared_entries):
+                sub_i = r_local * n_tiles + ti
+                c_pal_neg = pal_alt and pal_chroma_same_as_luma(r_abs, ti, sub_i)
+                span = v_wht_raw - v_blk_raw
+                med_span = float(np.median(span_hist[-48:])) if len(span_hist) >= 6 else abs(span)
+                is_dropout = abs(span) < doc_ratio * max(med_span, 0.14)
+                if is_dropout:
+                    valid_tile[r_local, ti] = False
+                    continue
+
+                speed_ratios.append(s_rate)
+                span_hist.append(abs(span))
+                if len(span_hist) > 96:
+                    del span_hist[:-48]
+                rms_hist.append(act_rms)
+                if len(rms_hist) > 96:
+                    del rms_hist[:-48]
+
+                v_blk, v_wht, span_eff, dc_cur = clamp_scanline_back_porch(
+                    v_blk_raw,
+                    v_wht_raw,
+                    med_span,
+                    ewma_dc,
+                    porch_blend=span_blend,
+                    ewma_blk=ewma_blk,
+                    ewma_wht=ewma_wht,
+                )
+
+                d_dc_y = 0.0
+                used_adj = False
+                if p_idx_e + 1 < n_prep:
+                    nr_l, nti, _nra, _nsr, _nc0, _nc1, _nlp, nvb, nvw, _nrms = prepared_entries[p_idx_e + 1]
+                    if (nr_l * n_tiles + nti) == (sub_i + 1) and abs(nvw - nvb) >= doc_ratio * max(med_span, 0.14):
+                        d_dc_y = estimate_intraline_droop_step(
+                            dc_cur, span_eff, nvb, nvw, med_span, dc_prev=ewma_dc[1]
+                        )
+                        used_adj = True
+                if not used_adj and not use_multitap:
                     next_p_start = c1 + (hs / 2.0) / s_rate
                     if next_p_start >= 0.0 and next_p_start + (2.0 * porch) / s_rate < len(rx) - 1:
                         p_idx = next_p_start + porch2_offsets_np / s_rate
@@ -3398,89 +3463,93 @@ class NBSCVideoCodec:
                             dc_cur, span_eff, vb_n, vw_n, med_span, dc_prev=ewma_dc[1]
                         )
 
+                if not use_multitap:
                     k0_r, k1_r, k3_r = estimate_porch_step_ring_coeffs(
-                        l_tbc, hs, porch, v_blk, v_wht, ewma_k=ewma_ring_k
+                        l_pre, hs, porch, v_blk, v_wht, ewma_k=ewma_ring_k
                     )
-                    do_luma_dr = bool(spp_y <= 2 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
-                    do_chroma_dr = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
+                    dr_y_flag = bool(spp_y <= 2 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
+                    dr_c_flag = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
                     l_work = dering_scanline_seams_numpy(
-                        l_tbc, hs, porch, act_y, act_c if color else 0, v_blk, v_wht, k0_r, k1_r, k3_r,
-                        do_luma=do_luma_dr, do_chroma=do_chroma_dr,
+                        l_pre, hs, porch, act_y, act_c if color else 0, v_blk, v_wht, k0_r, k1_r, k3_r,
+                        do_luma=dr_y_flag, do_chroma=dr_c_flag,
                     )
+                else:
+                    dr_y_flag, dr_c_flag = do_luma_dr, do_chroma_dr
+                    l_work = l_pre
 
-                    x0, x1 = ti * tw, (ti + 1) * tw
-                    y_act = l_work[hs + 2 * porch : hs + 2 * porch + act_y]
+                x0, x1 = ti * tw, (ti + 1) * tw
+                y_act = l_work[hs + 2 * porch : hs + 2 * porch + act_y]
+                if d_dc_y != 0.0:
+                    y_act = y_act - d_dc_y * droop_ramp_unit[hs + 2 * porch : hs + 2 * porch + act_y]
+                y_s = np.clip((y_act - v_blk) / span_eff, 0.0, 1.0)
+                if spp_y == 3:
+                    y_m = y_s[: tw * 3].reshape((tw, 3))
+                    y_px = 0.25 * y_m[:, 0] + 0.50 * y_m[:, 1] + 0.25 * y_m[:, 2]
+                    if tw >= 4:
+                        y_px[0] = 0.25 * y_m[0, 2] + 0.75 * y_px[1]
+                        y_px[-1] = 0.35 * y_m[-1, 0] + 0.65 * y_px[-2]
+                    Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
+                elif spp_y > 3:
+                    y_m = y_s[: tw * spp_y].reshape((tw, spp_y))
+                    y_px = y_m[:, 1:-1].mean(axis=1)
+                    if tw >= 4:
+                        y_px[0] = 0.25 * y_m[0, -1] + 0.75 * y_px[1]
+                        y_px[-1] = 0.35 * y_m[-1, 0] + 0.65 * y_px[-2]
+                    Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
+                else:
+                    yc = (np.arange(tw) * spp_y + spp_y // 2).astype(int)
+                    y_px = y_s[yc].copy()
+                    if spp_y == 1 and tw >= 4 and not dr_y_flag:
+                        if pal_alt and not comp_active:
+                            # Adaptive seam guard: damp porch/chroma step bleed on flat bars while
+                            # preserving crisp 1px/2px horizontal detail on active edges.
+                            w0 = 0.72 if abs(float(y_px[1]) - float(y_px[2])) < 0.10 else 0.15
+                            w1 = 0.72 if abs(float(y_px[-2]) - float(y_px[-3])) < 0.10 else 0.15
+                            y_px[0] = (1.0 - w0) * y_px[0] + w0 * y_px[1]
+                            y_px[-1] = (1.0 - w1) * y_px[-1] + w1 * y_px[-2]
+                        else:
+                            y_px[0] = 0.50 * y_px[0] + 0.50 * y_px[1]
+                            y_px[-1] = 0.50 * y_px[-1] + 0.50 * y_px[-2]
+                    Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
+
+                if color and act_c > 0:
+                    c_act = l_work[hs + 2 * porch + act_y : nom_line]
                     if d_dc_y != 0.0:
-                        y_act = y_act - d_dc_y * droop_ramp_unit[hs + 2 * porch : hs + 2 * porch + act_y]
-                    y_s = np.clip((y_act - v_blk) / span_eff, 0.0, 1.0)
-                    if spp_y == 3:
-                        y_m = y_s[: tw * 3].reshape((tw, 3))
-                        y_px = 0.25 * y_m[:, 0] + 0.50 * y_m[:, 1] + 0.25 * y_m[:, 2]
-                        if tw >= 4:
-                            y_px[0] = 0.25 * y_m[0, 2] + 0.75 * y_px[1]
-                            y_px[-1] = 0.35 * y_m[-1, 0] + 0.65 * y_px[-2]
-                        Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
-                    elif spp_y > 3:
-                        y_m = y_s[: tw * spp_y].reshape((tw, spp_y))
-                        y_px = y_m[:, 1:-1].mean(axis=1)
-                        if tw >= 4:
-                            y_px[0] = 0.25 * y_m[0, -1] + 0.75 * y_px[1]
-                            y_px[-1] = 0.35 * y_m[-1, 0] + 0.65 * y_px[-2]
-                        Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
+                        c_act = c_act - d_dc_y * droop_ramp_unit[hs + 2 * porch + act_y : nom_line]
+                    # Opposite polarity on chroma normally; PAL-180 flips polarity on odd component pairs
+                    if c_pal_neg:
+                        c_s = np.clip((c_act - v_blk) / span_eff, 0.0, 1.0)
                     else:
-                        yc = (np.arange(tw) * spp_y + spp_y // 2).astype(int)
-                        y_px = y_s[yc].copy()
-                        if spp_y == 1 and tw >= 4 and not do_luma_dr:
-                            if pal_alt and not comp_active:
-                                # Adaptive seam guard: damp porch/chroma step bleed on flat bars while
-                                # preserving crisp 1px/2px horizontal detail on active edges.
-                                w0 = 0.72 if abs(float(y_px[1]) - float(y_px[2])) < 0.10 else 0.15
-                                w1 = 0.72 if abs(float(y_px[-2]) - float(y_px[-3])) < 0.10 else 0.15
-                                y_px[0] = (1.0 - w0) * y_px[0] + w0 * y_px[1]
-                                y_px[-1] = (1.0 - w1) * y_px[-1] + w1 * y_px[-2]
-                            else:
-                                y_px[0] = 0.50 * y_px[0] + 0.50 * y_px[1]
-                                y_px[-1] = 0.50 * y_px[-1] + 0.50 * y_px[-2]
-                        Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
-
-                    if color and act_c > 0:
-                        c_act = l_work[hs + 2 * porch + act_y : nom_line]
-                        if d_dc_y != 0.0:
-                            c_act = c_act - d_dc_y * droop_ramp_unit[hs + 2 * porch + act_y : nom_line]
-                        # Opposite polarity on chroma normally; PAL-180 flips polarity on odd component pairs
-                        if c_pal_neg:
-                            c_s = np.clip((c_act - v_blk) / span_eff, 0.0, 1.0)
+                        c_s = np.clip((v_wht - c_act) / span_eff, 0.0, 1.0)
+                    if spp_c == 3:
+                        c_m = c_s[: cw * 3].reshape((cw, 3))
+                        c_px = 0.25 * c_m[:, 0] + 0.50 * c_m[:, 1] + 0.25 * c_m[:, 2]
+                        if cw >= 4:
+                            c_px[0] = 0.25 * c_m[0, 2] + 0.75 * c_px[1]
+                            c_px[-1] = 0.25 * c_m[-1, 0] + 0.75 * c_px[-2]
+                    elif spp_c > 3:
+                        c_m = c_s[: cw * spp_c].reshape((cw, spp_c))
+                        c_px = c_m[:, 1:-1].mean(axis=1)
+                        if cw >= 4:
+                            c_px[0] = 0.25 * c_m[0, -1] + 0.75 * c_px[1]
+                            c_px[-1] = 0.25 * c_m[-1, 0] + 0.75 * c_px[-2]
+                    else:
+                        if spp_c == 2 and len(c_s) >= cw * 2:
+                            c_px = 0.5 * (c_s[: cw * 2 : 2] + c_s[1 : cw * 2 : 2])
                         else:
-                            c_s = np.clip((v_wht - c_act) / span_eff, 0.0, 1.0)
-                        if spp_c == 3:
-                            c_m = c_s[: cw * 3].reshape((cw, 3))
-                            c_px = 0.25 * c_m[:, 0] + 0.50 * c_m[:, 1] + 0.25 * c_m[:, 2]
-                            if cw >= 4:
-                                c_px[0] = 0.25 * c_m[0, 2] + 0.75 * c_px[1]
-                                c_px[-1] = 0.25 * c_m[-1, 0] + 0.75 * c_px[-2]
-                        elif spp_c > 3:
-                            c_m = c_s[: cw * spp_c].reshape((cw, spp_c))
-                            c_px = c_m[:, 1:-1].mean(axis=1)
-                            if cw >= 4:
-                                c_px[0] = 0.25 * c_m[0, -1] + 0.75 * c_px[1]
-                                c_px[-1] = 0.25 * c_m[-1, 0] + 0.75 * c_px[-2]
-                        else:
-                            if spp_c == 2 and len(c_s) >= cw * 2:
-                                c_px = 0.5 * (c_s[: cw * 2 : 2] + c_s[1 : cw * 2 : 2])
-                            else:
-                                cc = (np.arange(cw) * spp_c + spp_c // 2).astype(int)
-                                c_px = c_s[cc].copy()
-                            if cw >= 6:
-                                if not do_chroma_dr:
-                                    c_px[0] = c_px[1]
-                                c_px[-2] = c_px[-3]
-                                c_px[-1] = c_px[-3]
-                            elif cw >= 4:
-                                if not do_chroma_dr:
-                                    c_px[0] = c_px[1]
-                                c_px[-1] = c_px[-2]
-                        c_full = np.interp(np.linspace(0.0, cw - 1, tw), np.arange(cw), c_px)
-                        C_out[r_local, x0:x1] = c_full
+                            cc = (np.arange(cw) * spp_c + spp_c // 2).astype(int)
+                            c_px = c_s[cc].copy()
+                        if cw >= 6:
+                            if not dr_c_flag:
+                                c_px[0] = c_px[1]
+                            c_px[-2] = c_px[-3]
+                            c_px[-1] = c_px[-3]
+                        elif cw >= 4:
+                            if not dr_c_flag:
+                                c_px[0] = c_px[1]
+                            c_px[-1] = c_px[-2]
+                    c_full = np.interp(np.linspace(0.0, cw - 1, tw), np.arange(cw), c_px)
+                    C_out[r_local, x0:x1] = c_full
 
             # Mark whole row valid only if tiles decoded (spatial DOC inside field handles remaining tiles)
             valid_ratio = float(np.mean(valid_tile))

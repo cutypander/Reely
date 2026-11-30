@@ -3529,6 +3529,352 @@ def dering_scanline_seams_numpy(
     return out
 
 
+_STEP_TAP_BOUNDS: Tuple[Tuple[float, float], ...] = (
+    (0.0, 0.42),
+    (-0.22, 0.20),
+    (-0.15, 0.16),
+    (-0.10, 0.10),
+    (-0.06, 0.06),
+)
+
+
+def _solve_linear_system_stdlib(A: Sequence[Sequence[float]], b: Sequence[float]) -> List[float]:
+    """Pure-stdlib partial-pivoting Gaussian elimination for small dense normal equations."""
+    n = len(b)
+    if n == 0:
+        return []
+    M = [list(map(float, A[i])) + [float(b[i])] for i in range(n)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(M[r][col]))
+        if abs(M[piv][col]) < 1e-12:
+            return [0.0] * n
+        if piv != col:
+            M[col], M[piv] = M[piv], M[col]
+        div = M[col][col]
+        row_c = M[col]
+        for j in range(col, n + 1):
+            row_c[j] /= div
+        for r in range(n):
+            if r != col and M[r][col] != 0.0:
+                f = M[r][col]
+                row_r = M[r]
+                for j in range(col, n + 1):
+                    row_r[j] -= f * row_c[j]
+    return [M[i][n] for i in range(n)]
+
+
+def _apply_seam_step_taps_inplace(
+    arr: Any,
+    n_len: int,
+    seam_idx: int,
+    step_amp: float,
+    taps: Sequence[float],
+    start_bound: int = 0,
+    end_bound: Optional[int] = None,
+) -> None:
+    """Subtract zero-phase unit-step error symmetrically around `seam_idx`."""
+    hi = n_len if end_bound is None else min(n_len, int(end_bound))
+    lo = max(0, int(start_bound))
+    for k, ek in enumerate(taps):
+        ekf = float(ek)
+        if abs(ekf) < 1e-7:
+            continue
+        err_r = (-ekf if k == 0 else ekf) * step_amp
+        ir = seam_idx + k
+        if lo <= ir < hi:
+            arr[ir] = float(arr[ir]) - err_r
+        il = seam_idx - 1 - k
+        if lo <= il < hi:
+            arr[il] = float(arr[il]) + err_r
+
+
+def estimate_scanline_step_taps(
+    lines_batch: Sequence[Sequence[float]],
+    hs: int,
+    porch: int,
+    prev_taps: Optional[Sequence[float]] = None,
+    n_taps: int = 5,
+) -> Tuple[float, ...]:
+    """
+    Self-calibrate multi-tap channel step error `(e0, e1, ..., e_{K-1})` across a batch
+    of alternating-polarity scanlines using only the unclipped back-porch & white-ref segments.
+    Eliminates per-line wire DC offsets by demeaning, separating H-sync polarity asymmetry
+    from the symmetric step response.
+    """
+    K = min(int(n_taps), max(2, int(porch)))
+    if prev_taps is not None and len(prev_taps) >= K:
+        fallback = tuple(float(prev_taps[k]) for k in range(K))
+    else:
+        fallback = tuple([0.0] * K)
+    if porch < 3 or not lines_batch:
+        return fallback
+
+    ys = hs + 2 * porch
+    P2 = 2 * porch
+    s_ratio = 0.915 / 1.10
+    line_info: List[Tuple[Sequence[float], float, float, float]] = []
+    has_pos = False
+    has_neg = False
+    for l in lines_batch:
+        if len(l) <= ys + 1:
+            continue
+        vb, vw = measure_porch_pair_stdlib(l, hs, porch)
+        sp = float(vw) - float(vb)
+        if abs(sp) < 0.14:
+            continue
+        pol = 1.0 if sp > 0.0 else -1.0
+        if pol > 0.0:
+            has_pos = True
+        else:
+            has_neg = True
+        line_info.append((l, pol, 0.5 * (float(vb) + float(vw)), abs(sp)))
+
+    if not line_info:
+        return fallback
+    if not (has_pos and has_neg):
+        if prev_taps is not None and len(prev_taps) >= K:
+            return fallback
+        l0, pol0, dc0, sp0 = line_info[0]
+        vb0 = dc0 - 0.5 * pol0 * sp0
+        vw0 = dc0 + 0.5 * pol0 * sp0
+        k0, k1, k3 = estimate_porch_step_ring_coeffs(l0, hs, porch, vb0, vw0)
+        mapped = (k0, k1, 0.0, -k3, 0.0)
+        return tuple(mapped[:K])
+
+    taps = list(fallback)
+    M = 1 + K
+    inv_p2 = 1.0 / float(P2)
+    hs_half = hs // 2
+    p_mid = hs + porch
+    n_lines = float(len(line_info))
+
+    for _it in range(3):
+        ATA = [[0.0] * M for _ in range(M)]
+        ATy = [0.0] * M
+        for l, pol, dc0, sp0 in line_info:
+            vw_cur = dc0 + 0.5 * pol * sp0
+            e0c = taps[0]
+            y0_true = (float(l[ys]) - e0c * vw_cur) / max(0.45, 1.0 - e0c)
+            d_wy_n = max(-1.5, min(1.5, (y0_true - vw_cur) / max(0.14, sp0)))
+            seams = (
+                (hs_half, 2.0 * s_ratio),
+                (hs, -0.5 * pol - s_ratio),
+                (p_mid, pol),
+                (ys, d_wy_n),
+            )
+            X = [[0.0] * M for _ in range(P2)]
+            yv = [float(l[hs + idx_l]) for idx_l in range(P2)]
+            for idx_l in range(P2):
+                i = hs + idx_l
+                X[idx_l][0] = -0.5 * pol if idx_l < porch else 0.5 * pol
+                for k in range(K):
+                    bk = 0.0
+                    s_w = -1.0 if k == 0 else 1.0
+                    for s_idx, d_n in seams:
+                        if i == s_idx + k:
+                            bk += s_w * d_n
+                        if i == s_idx - 1 - k:
+                            bk -= s_w * d_n
+                    X[idx_l][1 + k] = bk
+            ym = sum(yv) * inv_p2
+            xm = [sum(X[r][c] for r in range(P2)) * inv_p2 for c in range(M)]
+            for r in range(P2):
+                yr = yv[r] - ym
+                xr = [X[r][c] - xm[c] for c in range(M)]
+                for a in range(M):
+                    xa = xr[a]
+                    ATy[a] += xa * yr
+                    row_a = ATA[a]
+                    for b in range(a, M):
+                        row_a[b] += xa * xr[b]
+        for a in range(M):
+            for b in range(a):
+                ATA[a][b] = ATA[b][a]
+        reg_scale = max(1e-4, 1e-4 * n_lines)
+        for k in range(K):
+            ATA[1 + k][1 + k] += reg_scale * (1.0 + 0.5 * float(k))
+        sol = _solve_linear_system_stdlib(ATA, ATy)
+        if sol[0] <= 0.14:
+            return fallback
+        sp_est = max(0.14, sol[0])
+        inv_sp = 1.0 / sp_est
+        new_taps: List[float] = []
+        for k in range(K):
+            lo_b, hi_b = _STEP_TAP_BOUNDS[min(k, len(_STEP_TAP_BOUNDS) - 1)]
+            val = sol[1 + k] * inv_sp
+            new_taps.append(lo_b if val < lo_b else (hi_b if val > hi_b else val))
+        taps = new_taps
+        line_info = [(l, pol, dc0, sp_est) for (l, pol, dc0, _) in line_info]
+
+    if prev_taps is not None and len(prev_taps) >= K and any(abs(float(v)) > 1e-6 for v in prev_taps[:K]):
+        return tuple(0.65 * float(prev_taps[k]) + 0.35 * taps[k] for k in range(K))
+    return tuple(taps)
+
+
+def dering_scanline_multitap_inplace(
+    out: Any,
+    n_len: int,
+    hs: int,
+    porch: int,
+    act_y: int,
+    act_c: int,
+    v_blk_init: float,
+    v_wht_init: float,
+    taps: Sequence[float],
+    *,
+    do_luma: bool = True,
+    do_chroma: bool = True,
+    pal_end_zero: bool = False,
+) -> Tuple[float, float]:
+    """
+    In-place polarity-unbiased porch refinement and 6-seam multi-tap algebraic
+    step de-ringing across H-sync, porches, `p_wht -> Y[0]`, `Y[-1] -> C[0]`, and `C[-1] -> sync`.
+    """
+    span_init = float(v_wht_init) - float(v_blk_init)
+    abs_sp_init = abs(span_init)
+    if not taps or float(taps[0]) <= 0.005 or porch < 3 or abs_sp_init < 0.14:
+        return float(v_blk_init), float(v_wht_init)
+
+    ys = hs + 2 * porch
+    if n_len <= ys + 1:
+        return float(v_blk_init), float(v_wht_init)
+
+    e0 = float(taps[0])
+    s_ratio = 0.915 / 1.10
+    hs_half = hs // 2
+    p_mid = hs + porch
+    trim = 2 if porch >= 6 else (1 if porch >= 4 else 0)
+    b0, b1 = hs + trim, max(hs + trim + 1, p_mid - trim)
+    w0, w1 = p_mid + trim, max(p_mid + trim + 1, ys - trim)
+
+    vb = float(v_blk_init)
+    vw = float(v_wht_init)
+    n_lp = min(n_len, ys + 2)
+    lp_src = [float(out[i]) for i in range(n_lp)]
+    for _ in range(2):
+        sp = vw - vb
+        dc = 0.5 * (vb + vw)
+        s_amp = s_ratio * abs(sp)
+        max_sp = 1.5 * abs(sp)
+        lp = list(lp_src)
+        _apply_seam_step_taps_inplace(lp, n_lp, hs_half, 2.0 * s_amp, taps)
+        _apply_seam_step_taps_inplace(lp, n_lp, hs, vb - (dc + s_amp), taps)
+        _apply_seam_step_taps_inplace(lp, n_lp, p_mid, sp, taps)
+        y0_est = (lp[ys] - e0 * vw) / max(0.45, 1.0 - e0)
+        d_wy_p = max(-max_sp, min(max_sp, y0_est - vw))
+        _apply_seam_step_taps_inplace(lp, n_lp, ys, d_wy_p, taps)
+        cand_vb = sum(lp[b0:b1]) / float(max(1, b1 - b0))
+        cand_vw = sum(lp[w0:w1]) / float(max(1, w1 - w0))
+        cand_sp = cand_vw - cand_vb
+        if (
+            cand_sp * span_init > 0.0
+            and abs(cand_sp) >= max(0.14, 0.65 * abs_sp_init)
+            and abs(cand_sp) <= 1.35 * abs_sp_init
+        ):
+            vb, vw = cand_vb, cand_vw
+        else:
+            vb, vw = float(v_blk_init), float(v_wht_init)
+            break
+
+    sp = vw - vb
+    dc = 0.5 * (vb + vw)
+    abs_sp = max(0.14, abs(sp))
+    max_step = 1.5 * abs_sp
+    s_amp = s_ratio * abs_sp
+
+    # 1..3: Deterministic H-sync & porch seams
+    _apply_seam_step_taps_inplace(out, n_len, hs_half, 2.0 * s_amp, taps)
+    _apply_seam_step_taps_inplace(out, n_len, hs, vb - (dc + s_amp), taps)
+    _apply_seam_step_taps_inplace(out, n_len, p_mid, sp, taps)
+
+    # 4: p_wht -> Y[0]
+    if do_luma and act_y >= 6 and ys + 3 < n_len:
+        y0_true = (float(out[ys]) - e0 * vw) / max(0.45, 1.0 - e0)
+        d_wy = max(-max_step, min(max_step, y0_true - vw))
+        _apply_seam_step_taps_inplace(out, n_len, ys, d_wy, taps)
+
+    # 5: Y[-1] -> C[0]
+    ye = ys + act_y
+    if do_chroma and act_c >= 6 and act_y >= 6 and ye + 3 < n_len:
+        denom = max(0.30, 1.0 - 2.0 * e0)
+        d_yc = max(-max_step, min(max_step, (float(out[ye]) - float(out[ye - 1])) / denom))
+        _apply_seam_step_taps_inplace(out, n_len, ye, d_yc, taps)
+
+    # 6: C[-1] -> next line H-sync low (-s_amp around dc)
+    if do_chroma and act_c >= 6 and ye + act_c <= n_len:
+        c_end_nom = dc if pal_end_zero else float(out[ye + act_c - 1])
+        d_cs = max(-max_step, min(max_step, (dc - s_amp) - c_end_nom))
+        _apply_seam_step_taps_inplace(out, n_len, ye + act_c, d_cs, taps, end_bound=ye + act_c)
+
+    return vb, vw
+
+
+def dering_scanline_multitap_stdlib(
+    l_tbc: Sequence[float],
+    hs: int,
+    porch: int,
+    act_y: int,
+    act_c: int,
+    v_blk_init: float,
+    v_wht_init: float,
+    taps: Sequence[float],
+    *,
+    do_luma: bool = True,
+    do_chroma: bool = True,
+    pal_end_zero: bool = False,
+) -> Tuple[List[float], float, float]:
+    """Pure-stdlib copy + multi-tap 6-seam algebraic de-ringing + clean porch refinement."""
+    out = [float(v) for v in l_tbc]
+    vb, vw = dering_scanline_multitap_inplace(
+        out,
+        len(out),
+        hs,
+        porch,
+        act_y,
+        act_c,
+        v_blk_init,
+        v_wht_init,
+        taps,
+        do_luma=do_luma,
+        do_chroma=do_chroma,
+        pal_end_zero=pal_end_zero,
+    )
+    return out, vb, vw
+
+
+def dering_scanline_multitap_numpy(
+    l_tbc: Any,
+    hs: int,
+    porch: int,
+    act_y: int,
+    act_c: int,
+    v_blk_init: float,
+    v_wht_init: float,
+    taps: Sequence[float],
+    *,
+    do_luma: bool = True,
+    do_chroma: bool = True,
+    pal_end_zero: bool = False,
+) -> Tuple[Any, float, float]:
+    """NumPy array copy + multi-tap 6-seam algebraic de-ringing + clean porch refinement."""
+    out = l_tbc.copy()
+    vb, vw = dering_scanline_multitap_inplace(
+        out,
+        int(len(out)),
+        hs,
+        porch,
+        act_y,
+        act_c,
+        v_blk_init,
+        v_wht_init,
+        taps,
+        do_luma=do_luma,
+        do_chroma=do_chroma,
+        pal_end_zero=pal_end_zero,
+    )
+    return out, vb, vw
+
+
 def apply_shadow_floor_toe_scalar(y_val: float, toe: float = _SHADOW_TOE_T) -> float:
     """Smooth C^1 Hermite shadow-floor toe clamping near-zero tape hiss cleanly to black."""
     if y_val <= 0.0:

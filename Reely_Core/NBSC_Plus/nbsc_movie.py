@@ -1076,7 +1076,9 @@ class NBSCMovieCompositor:
             mot_hr = np.maximum(mot_hr, np.minimum(mot_pad[:-2, :], mot_pad[2:, :]))
 
         if hdr.grid_mode == MOVIE_GRID_FREEZE:
-            measured_mask = self.cb_grid_age <= (2 * interlace)
+            measured_mask = (self.cb_grid_age == 0) | (
+                (self.cb_grid_age <= (2 * interlace)) & (mot_hr < 0.045)
+            )
         else:
             measured_mask = (self.cb_grid_age == 0) | (
                 (self.cb_grid_age <= interlace) & (mot_hr < 0.022)
@@ -1130,7 +1132,7 @@ class NBSCMovieCompositor:
                         Y_roi_hr[r] = Y_roi_hr[nr]
 
         # Pass 2: post-Pass-1 neighbor envelope clamp on non-fresh pixels + fast-motion stale blend
-        if hdr.grid_mode != MOVIE_GRID_FREEZE and self.frame_count > 0 and W_hr >= 3 and H >= 3:
+        if self.frame_count > 0 and W_hr >= 3 and H >= 3:
             nL = np.pad(Y_roi_hr[:, :-1], ((0, 0), (1, 0)), mode="edge")
             nR = np.pad(Y_roi_hr[:, 1:], ((0, 0), (0, 1)), mode="edge")
             nU = np.pad(Y_roi_hr[:-1, :], ((1, 0), (0, 0)), mode="edge")
@@ -1141,9 +1143,12 @@ class NBSCMovieCompositor:
             hi_lr = np.maximum(nL, nR)
             lo_env = np.where(vv2, np.minimum(lo_lr, np.minimum(nU, nD)), lo_lr) - 0.025
             hi_env = np.where(vv2, np.maximum(hi_lr, np.maximum(nU, nD)), hi_lr) + 0.025
-            stale_cb = self.cb_grid_age > 0
+            if hdr.grid_mode == MOVIE_GRID_FREEZE:
+                stale_cb = (self.cb_grid_age > 0) & (mot_hr >= 0.025)
+            else:
+                stale_cb = self.cb_grid_age > 0
             Y_roi_hr = np.where(stale_cb, np.clip(Y_roi_hr, lo_env, hi_env), Y_roi_hr)
-            if interlace > 1:
+            if interlace > 1 and hdr.grid_mode != MOVIE_GRID_FREEZE:
                 stale_mot = np.clip((mot_hr - 0.09) / 0.08, 0.0, 1.0) * (~fresh_mask)[:, None].astype(np.float64)
                 Y_roi_hr = stale_mot * Y_base_hr + (1.0 - stale_mot) * Y_roi_hr
 

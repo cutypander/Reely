@@ -60,11 +60,14 @@ from Reely_Core.NBSC_Plus.nbsc_protocol import (
     decode_vbi_audio_field_waves_ex,
     decode_vision_vbi_wave,
     demodulate_vbi_dpsk_packet,
+    dering_scanline_multitap_numpy,
+    dering_scanline_multitap_stdlib,
     dering_scanline_seams_numpy,
     dering_scanline_seams_stdlib,
     detrended_phase_smooth,
     estimate_intraline_droop_step,
     estimate_porch_step_ring_coeffs,
+    estimate_scanline_step_taps,
     extract_vision_from_vbi_data_payload,
     float_samples_to_pcm16_48k_bytes,
     goertzel_power,
@@ -148,14 +151,27 @@ class _MovieFDMDemodStream:
 
         self._f_p = self.pilot_hz * self.speed_hint
         self._f_aud = min(self.audio_lp_hz * self.speed_hint, self._f_p - 110.0)
-        self._f_vhi = min(22800.0, 16500.0 * self.speed_hint)
+        self._f_vhi = min(22600.0, 20500.0 * self.speed_hint)
 
         if self._np is not None:
             np = self._np
             freqs = np.fft.rfftfreq(self.fft_n, d=1.0 / float(self.sr))
-            self._h_pil = _raised_cosine_bp_mask_np(freqs, self._f_p - 65.0, self._f_p + 65.0, 40.0, np)
+            self._h_pil = _raised_cosine_bp_mask_np(freqs, self._f_p - 42.0, self._f_p + 42.0, 22.0, np)
             self._h_aud = _raised_cosine_bp_mask_np(freqs, 80.0, self._f_aud, 40.0, np)
-            self._h_vhp = _raised_cosine_bp_mask_np(freqs, self._f_p + 110.0 * self.speed_hint, self._f_vhi, 40.0, np)
+            f_vlo = self._f_p + 70.0 * self.speed_hint
+            h_vlo = np.where(freqs >= f_vlo, 1.0, 0.0)
+            r_vlo = (freqs >= (f_vlo - 28.0)) & (freqs < f_vlo)
+            h_vlo = np.where(r_vlo, 0.5 * (1.0 - np.cos(math.pi * (freqs - (f_vlo - 28.0)) / 28.0)), h_vlo)
+            h_vhi = np.where(
+                freqs <= (self._f_vhi - 1800.0),
+                1.0,
+                np.where(
+                    freqs > self._f_vhi,
+                    0.0,
+                    0.5 * (1.0 + np.cos(math.pi * (freqs - (self._f_vhi - 1800.0)) / 1800.0)),
+                ),
+            )
+            self._h_vhp = h_vlo * h_vhi
             h_hilb = np.zeros(len(freqs), dtype=np.float64)
             h_hilb[0] = 1.0
             h_hilb[1:-1] = 2.0
@@ -211,7 +227,7 @@ class _MovieFDMDemodStream:
         return y
 
     def process(self, chunk: Sequence[float]) -> Tuple[List[float], List[float]]:
-        if not chunk:
+        if chunk is None or len(chunk) == 0:
             return [], []
         if self._np is None:
             v_out: List[float] = []
@@ -1228,6 +1244,7 @@ class _NBSCChannelTracker:
         self.span_hist: List[float] = []
         self.speed_ratios: List[float] = []
         self._ewma_ring_k: List[Optional[float]] = [None, None, None]
+        self._ewma_step_taps: Optional[Tuple[float, ...]] = None
         self.sync_p = [-0.92] * (header.hs_samples // 2) + [0.92] * (header.hs_samples - header.hs_samples // 2)
 
     def feed(self, samples: Sequence[float]) -> None:
@@ -1701,11 +1718,14 @@ class _NBSCChannelTracker:
 
         self._ewma_dc[0] = None
         self._ewma_dc[1] = None
+
+        # Pass 1: TBC resample all valid tiles in the field so alternating-polarity lines
+        # can self-calibrate multi-tap seam de-ringing across the field batch.
+        tile_entries: List[Tuple[int, int, int, float, float, float, Any]] = []
         for r_local in range(n_r):
             r_abs = rows_ch[r_local]
             for ti in range(n_tiles):
                 sub_i = r_local * n_tiles + ti
-                c_pal_neg = pal_alt and pal_chroma_same_as_luma(r_abs, ti, sub_i)
                 if sub_i + 1 >= len(tracked):
                     valid_tile[r_local][ti] = False
                     continue
@@ -1720,30 +1740,101 @@ class _NBSCChannelTracker:
 
                 if self._np is not None:
                     sample_idx = line_start + line_offsets / s_rate
-                    l_tbc = (
+                    l_tbc_i: Any = (
                         cubic_interp_1d_numpy(rx_np, sample_idx)
                         if self.use_tier2
                         else np.interp(sample_idx, idx_np, rx_np)
                     )
-                    v_blk_raw, v_wht_raw = measure_porch_pair_stdlib(l_tbc, hs, porch, comp_active=comp_active)
-                    span_raw = v_wht_raw - v_blk_raw
-                    med_span = float(np.median(self.span_hist[-48:])) if len(self.span_hist) >= 6 else abs(span_raw)
-                    if abs(span_raw) < self.doc_span_ratio * max(med_span, 0.14):
-                        valid_tile[r_local][ti] = False
-                        continue
-                    self.span_hist.append(abs(span_raw))
-                    if len(self.span_hist) > 96:
-                        del self.span_hist[:-48]
-                    v_blk, v_wht, span, dc_cur = clamp_scanline_back_porch(
-                        v_blk_raw,
-                        v_wht_raw,
-                        med_span,
-                        self._ewma_dc,
-                        porch_blend=self.porch_blend,
-                        ewma_blk=self._ewma_v_blk,
-                        ewma_wht=self._ewma_v_wht,
+                else:
+                    inv_r = 1.0 / s_rate
+                    s_pos_list = [line_start + li * inv_r for li in range(nom_line)]
+                    if self.use_tier2:
+                        l_tbc_i = cubic_interp_1d_stdlib(rx_slice, s_pos_list)
+                    else:
+                        max_rx_i = rx_len - 1
+                        l_buf = [0.0] * nom_line
+                        for li_k, sp_v in enumerate(s_pos_list):
+                            i0 = 0 if sp_v <= 0.0 else (max_rx_i if int(sp_v) >= max_rx_i else int(sp_v))
+                            i1 = i0 + 1 if i0 < max_rx_i else max_rx_i
+                            fr_v = 0.0 if sp_v <= 0.0 else (0.0 if i0 >= max_rx_i else sp_v - float(i0))
+                            l_buf[li_k] = rx_slice[i0] * (1.0 - fr_v) + rx_slice[i1] * fr_v
+                        l_tbc_i = l_buf
+                tile_entries.append((r_local, ti, r_abs, s_rate, c0, c1, l_tbc_i))
+
+        can_multitap = bool(porch >= 3 and (spp_y <= 2 or (color and spp_c <= 2)))
+        if can_multitap and len(tile_entries) >= 2:
+            field_taps = estimate_scanline_step_taps(
+                [ent[6] for ent in tile_entries],
+                hs,
+                porch,
+                prev_taps=self._ewma_step_taps,
+                n_taps=5,
+            )
+            if field_taps and field_taps[0] > 0.005:
+                self._ewma_step_taps = field_taps
+        else:
+            field_taps = None
+
+        use_multitap = bool(can_multitap and field_taps is not None and len(field_taps) >= 2 and field_taps[0] > 0.005)
+        do_luma_dr = bool(spp_y <= 2 and act_y >= 6 and use_multitap)
+        do_chroma_dr = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and use_multitap)
+
+        # Pass 2a: Pre-clean seams & compute polarity-unbiased (v_blk, v_wht) per valid entry
+        prepared_entries: List[Tuple[int, int, int, float, float, float, Any, float, float, bool, bool]] = []
+        for r_local, ti, r_abs, s_rate, c0, c1, l_tbc_i in tile_entries:
+            v_blk_init, v_wht_init = measure_porch_pair_stdlib(l_tbc_i, hs, porch, comp_active=comp_active)
+            if use_multitap:
+                if self._np is not None:
+                    l_pre, v_blk_raw, v_wht_raw = dering_scanline_multitap_numpy(
+                        l_tbc_i, hs, porch, act_y, act_c if color else 0,
+                        v_blk_init, v_wht_init, field_taps,
+                        do_luma=do_luma_dr, do_chroma=do_chroma_dr, pal_end_zero=pal_alt,
                     )
-                    d_dc_y = 0.0
+                else:
+                    l_pre, v_blk_raw, v_wht_raw = dering_scanline_multitap_stdlib(
+                        l_tbc_i, hs, porch, act_y, act_c if color else 0,
+                        v_blk_init, v_wht_init, field_taps,
+                        do_luma=do_luma_dr, do_chroma=do_chroma_dr, pal_end_zero=pal_alt,
+                    )
+                dr_y_flag, dr_c_flag = do_luma_dr, do_chroma_dr
+            else:
+                l_pre, v_blk_raw, v_wht_raw = l_tbc_i, v_blk_init, v_wht_init
+                dr_y_flag, dr_c_flag = False, False
+            prepared_entries.append((r_local, ti, r_abs, s_rate, c0, c1, l_pre, v_blk_raw, v_wht_raw, dr_y_flag, dr_c_flag))
+
+        n_prep = len(prepared_entries)
+        for p_idx_e, (r_local, ti, r_abs, s_rate, c0, c1, l_pre, v_blk_raw, v_wht_raw, dr_y_flag, dr_c_flag) in enumerate(prepared_entries):
+            sub_i = r_local * n_tiles + ti
+            c_pal_neg = pal_alt and pal_chroma_same_as_luma(r_abs, ti, sub_i)
+            span_raw = v_wht_raw - v_blk_raw
+
+            if self._np is not None:
+                med_span = float(np.median(self.span_hist[-48:])) if len(self.span_hist) >= 6 else abs(span_raw)
+                if abs(span_raw) < self.doc_span_ratio * max(med_span, 0.14):
+                    valid_tile[r_local][ti] = False
+                    continue
+                self.span_hist.append(abs(span_raw))
+                if len(self.span_hist) > 96:
+                    del self.span_hist[:-48]
+                v_blk, v_wht, span, dc_cur = clamp_scanline_back_porch(
+                    v_blk_raw,
+                    v_wht_raw,
+                    med_span,
+                    self._ewma_dc,
+                    porch_blend=self.porch_blend,
+                    ewma_blk=self._ewma_v_blk,
+                    ewma_wht=self._ewma_v_wht,
+                )
+                d_dc_y = 0.0
+                used_adj = False
+                if p_idx_e + 1 < n_prep:
+                    nr_l, nti, _nra, _nsr, _nc0, _nc1, _nlp, nvb, nvw, _dy, _dc = prepared_entries[p_idx_e + 1]
+                    if (nr_l * n_tiles + nti) == (sub_i + 1) and abs(nvw - nvb) >= self.doc_span_ratio * max(med_span, 0.14):
+                        d_dc_y = estimate_intraline_droop_step(
+                            dc_cur, span, nvb, nvw, med_span, dc_prev=self._ewma_dc[1]
+                        )
+                        used_adj = True
+                if not used_adj and not use_multitap:
                     next_p_start = c1 + (hs / 2.0) / s_rate
                     if next_p_start >= 0.0 and next_p_start + (2.0 * porch) / s_rate < rx_len - 1:
                         p_idx = next_p_start + porch2_offsets / s_rate
@@ -1752,103 +1843,102 @@ class _NBSCChannelTracker:
                         d_dc_y = estimate_intraline_droop_step(
                             dc_cur, span, vb_n, vw_n, med_span, dc_prev=self._ewma_dc[1]
                         )
-                    local_speeds.append(s_rate)
+                local_speeds.append(s_rate)
+                if not use_multitap:
                     k0_r, k1_r, k3_r = estimate_porch_step_ring_coeffs(
-                        l_tbc, hs, porch, v_blk, v_wht, ewma_k=self._ewma_ring_k
+                        l_pre, hs, porch, v_blk, v_wht, ewma_k=self._ewma_ring_k
                     )
-                    do_luma_dr = bool(spp_y <= 2 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
-                    do_chroma_dr = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
+                    dr_y_flag = bool(spp_y <= 2 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
+                    dr_c_flag = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and (k0_r > 0.005 or abs(k1_r) > 0.005))
                     l_work = dering_scanline_seams_numpy(
-                        l_tbc, hs, porch, act_y, act_c if color else 0, v_blk, v_wht, k0_r, k1_r, k3_r,
-                        do_luma=do_luma_dr, do_chroma=do_chroma_dr,
+                        l_pre, hs, porch, act_y, act_c if color else 0, v_blk, v_wht, k0_r, k1_r, k3_r,
+                        do_luma=dr_y_flag, do_chroma=dr_c_flag,
                     )
-
-                    x0, x1 = ti * tw, (ti + 1) * tw
-                    y_act_sl = l_work[act_y_s:act_y_e]
-                    if d_dc_y != 0.0:
-                        y_act_sl = y_act_sl - d_dc_y * droop_ramp_np[act_y_s:act_y_e]
-                    y_s = np.clip((y_act_sl - v_blk) / span, 0.0, 1.0)
-                    if spp_y >= 3 and len(y_s) >= tw * spp_y:
-                        y_m = y_s[: tw * spp_y].reshape((tw, spp_y))
-                        y_px = y_m @ wy_np
-                        if tw >= 4:
-                            y_px[0] = 0.25 * y_m[0, -1] + 0.75 * y_px[1]
-                            y_px[-1] = 0.35 * y_m[-1, 0] + 0.65 * y_px[-2]
-                        Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
-                    else:
-                        y_px = y_s[yc].copy()
-                        if spp_y == 1 and tw >= 4 and not do_luma_dr:
-                            if clean_pal_sharp:
-                                w0 = 0.72 if abs(float(y_px[1]) - float(y_px[2])) < 0.10 else 0.15
-                                w1 = 0.72 if abs(float(y_px[-2]) - float(y_px[-3])) < 0.10 else 0.15
-                                y_px[0] = (1.0 - w0) * y_px[0] + w0 * y_px[1]
-                                y_px[-1] = (1.0 - w1) * y_px[-1] + w1 * y_px[-2]
-                            else:
-                                y_px[0] = 0.50 * y_px[0] + 0.50 * y_px[1]
-                                y_px[-1] = 0.50 * y_px[-1] + 0.50 * y_px[-2]
-                        Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
-                    if color and act_c > 0:
-                        c_act_np = l_work[act_y_e:nom_line]
-                        if d_dc_y != 0.0:
-                            c_act_np = c_act_np - d_dc_y * droop_ramp_np[act_y_e:nom_line]
-                        c_s = (
-                            np.clip((c_act_np - v_blk) / span, 0.0, 1.0)
-                            if c_pal_neg
-                            else np.clip((v_wht - c_act_np) / span, 0.0, 1.0)
-                        )
-                        if spp_c >= 3 and len(c_s) >= cw * spp_c:
-                            c_m = c_s[: cw * spp_c].reshape((cw, spp_c))
-                            c_px = c_m @ wc_np
-                            if cw >= 4:
-                                c_px[0] = 0.25 * c_m[0, -1] + 0.75 * c_px[1]
-                                c_px[-1] = 0.25 * c_m[-1, 0] + 0.75 * c_px[-2]
-                        else:
-                            if spp_c == 2 and len(c_s) >= cw * 2:
-                                c_px = 0.5 * (c_s[: cw * 2 : 2] + c_s[1 : cw * 2 : 2])
-                            else:
-                                c_px = c_s[cc].copy()
-                            if cw >= 6:
-                                if not do_chroma_dr:
-                                    c_px[0] = c_px[1]
-                                c_px[-2] = c_px[-3]
-                                c_px[-1] = c_px[-3]
-                            elif cw >= 4:
-                                if not do_chroma_dr:
-                                    c_px[0] = c_px[1]
-                                c_px[-1] = c_px[-2]
-                        C_out[r_local, x0:x1] = np.interp(c_x, c_xp, c_px)
                 else:
-                    inv_r = 1.0 / s_rate
-                    s_pos_list = [line_start + li * inv_r for li in range(nom_line)]
-                    if self.use_tier2:
-                        l_tbc = cubic_interp_1d_stdlib(rx_slice, s_pos_list)
-                    else:
-                        max_rx_i = rx_len - 1
-                        l_tbc = [0.0] * nom_line
-                        for li_k, sp_v in enumerate(s_pos_list):
-                            i0 = 0 if sp_v <= 0.0 else (max_rx_i if int(sp_v) >= max_rx_i else int(sp_v))
-                            i1 = i0 + 1 if i0 < max_rx_i else max_rx_i
-                            fr_v = 0.0 if sp_v <= 0.0 else (0.0 if i0 >= max_rx_i else sp_v - float(i0))
-                            l_tbc[li_k] = rx_slice[i0] * (1.0 - fr_v) + rx_slice[i1] * fr_v
-                    v_blk_raw, v_wht_raw = measure_porch_pair_stdlib(l_tbc, hs, porch, comp_active=comp_active)
-                    span_raw = v_wht_raw - v_blk_raw
-                    med_span = _median_small(self.span_hist[-48:]) if len(self.span_hist) >= 6 else abs(span_raw)
-                    if abs(span_raw) < self.doc_span_ratio * max(med_span, 0.14):
-                        valid_tile[r_local][ti] = False
-                        continue
-                    self.span_hist.append(abs(span_raw))
-                    if len(self.span_hist) > 96:
-                        del self.span_hist[:-48]
-                    v_blk, v_wht, span, dc_cur = clamp_scanline_back_porch(
-                        v_blk_raw,
-                        v_wht_raw,
-                        med_span,
-                        self._ewma_dc,
-                        porch_blend=self.porch_blend,
-                        ewma_blk=self._ewma_v_blk,
-                        ewma_wht=self._ewma_v_wht,
+                    l_work = l_pre
+
+                x0, x1 = ti * tw, (ti + 1) * tw
+                y_act_sl = l_work[act_y_s:act_y_e]
+                if d_dc_y != 0.0:
+                    y_act_sl = y_act_sl - d_dc_y * droop_ramp_np[act_y_s:act_y_e]
+                y_s = np.clip((y_act_sl - v_blk) / span, 0.0, 1.0)
+                if spp_y >= 3 and len(y_s) >= tw * spp_y:
+                    y_m = y_s[: tw * spp_y].reshape((tw, spp_y))
+                    y_px = y_m @ wy_np
+                    if tw >= 4:
+                        y_px[0] = 0.25 * y_m[0, -1] + 0.75 * y_px[1]
+                        y_px[-1] = 0.35 * y_m[-1, 0] + 0.65 * y_px[-2]
+                    Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
+                else:
+                    y_px = y_s[yc].copy()
+                    if spp_y == 1 and tw >= 4 and not dr_y_flag:
+                        if clean_pal_sharp:
+                            w0 = 0.72 if abs(float(y_px[1]) - float(y_px[2])) < 0.10 else 0.15
+                            w1 = 0.72 if abs(float(y_px[-2]) - float(y_px[-3])) < 0.10 else 0.15
+                            y_px[0] = (1.0 - w0) * y_px[0] + w0 * y_px[1]
+                            y_px[-1] = (1.0 - w1) * y_px[-1] + w1 * y_px[-2]
+                        else:
+                            y_px[0] = 0.50 * y_px[0] + 0.50 * y_px[1]
+                            y_px[-1] = 0.50 * y_px[-1] + 0.50 * y_px[-2]
+                    Y_out[r_local, x0:x1] = apply_shadow_floor_toe_numpy(y_px, np)
+                if color and act_c > 0:
+                    c_act_np = l_work[act_y_e:nom_line]
+                    if d_dc_y != 0.0:
+                        c_act_np = c_act_np - d_dc_y * droop_ramp_np[act_y_e:nom_line]
+                    c_s = (
+                        np.clip((c_act_np - v_blk) / span, 0.0, 1.0)
+                        if c_pal_neg
+                        else np.clip((v_wht - c_act_np) / span, 0.0, 1.0)
                     )
-                    d_dc_s = 0.0
+                    if spp_c >= 3 and len(c_s) >= cw * spp_c:
+                        c_m = c_s[: cw * spp_c].reshape((cw, spp_c))
+                        c_px = c_m @ wc_np
+                        if cw >= 4:
+                            c_px[0] = 0.25 * c_m[0, -1] + 0.75 * c_px[1]
+                            c_px[-1] = 0.25 * c_m[-1, 0] + 0.75 * c_px[-2]
+                    else:
+                        if spp_c == 2 and len(c_s) >= cw * 2:
+                            c_px = 0.5 * (c_s[: cw * 2 : 2] + c_s[1 : cw * 2 : 2])
+                        else:
+                            c_px = c_s[cc].copy()
+                        if cw >= 6:
+                            if not dr_c_flag:
+                                c_px[0] = c_px[1]
+                            c_px[-2] = c_px[-3]
+                            c_px[-1] = c_px[-3]
+                        elif cw >= 4:
+                            if not dr_c_flag:
+                                c_px[0] = c_px[1]
+                            c_px[-1] = c_px[-2]
+                    C_out[r_local, x0:x1] = np.interp(c_x, c_xp, c_px)
+            else:
+                med_span = _median_small(self.span_hist[-48:]) if len(self.span_hist) >= 6 else abs(span_raw)
+                if abs(span_raw) < self.doc_span_ratio * max(med_span, 0.14):
+                    valid_tile[r_local][ti] = False
+                    continue
+                self.span_hist.append(abs(span_raw))
+                if len(self.span_hist) > 96:
+                    del self.span_hist[:-48]
+                v_blk, v_wht, span, dc_cur = clamp_scanline_back_porch(
+                    v_blk_raw,
+                    v_wht_raw,
+                    med_span,
+                    self._ewma_dc,
+                    porch_blend=self.porch_blend,
+                    ewma_blk=self._ewma_v_blk,
+                    ewma_wht=self._ewma_v_wht,
+                )
+                d_dc_s = 0.0
+                used_adj_s = False
+                inv_r = 1.0 / s_rate
+                if p_idx_e + 1 < n_prep:
+                    nr_l, nti, _nra, _nsr, _nc0, _nc1, _nlp, nvb, nvw, _dy, _dc = prepared_entries[p_idx_e + 1]
+                    if (nr_l * n_tiles + nti) == (sub_i + 1) and abs(nvw - nvb) >= self.doc_span_ratio * max(med_span, 0.14):
+                        d_dc_s = estimate_intraline_droop_step(
+                            dc_cur, span, nvb, nvw, med_span, dc_prev=self._ewma_dc[1]
+                        )
+                        used_adj_s = True
+                if not used_adj_s and not use_multitap:
                     next_p_start = c1 + (hs / 2.0) * inv_r
                     if next_p_start >= 0.0 and next_p_start + (2.0 * porch) * inv_r < rx_len - 1:
                         p_pos = [next_p_start + pi * inv_r for pi in range(2 * porch)]
@@ -1857,119 +1947,122 @@ class _NBSCChannelTracker:
                         d_dc_s = estimate_intraline_droop_step(
                             dc_cur, span, vb_n, vw_n, med_span, dc_prev=self._ewma_dc[1]
                         )
+                if not use_multitap:
                     k0_s, k1_s, k3_s = estimate_porch_step_ring_coeffs(
-                        l_tbc, hs, porch, v_blk, v_wht, ewma_k=self._ewma_ring_k
+                        l_pre, hs, porch, v_blk, v_wht, ewma_k=self._ewma_ring_k
                     )
-                    do_luma_dr_s = bool(spp_y <= 2 and act_y >= 6 and (k0_s > 0.005 or abs(k1_s) > 0.005))
-                    do_chroma_dr_s = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and (k0_s > 0.005 or abs(k1_s) > 0.005))
+                    dr_y_flag = bool(spp_y <= 2 and act_y >= 6 and (k0_s > 0.005 or abs(k1_s) > 0.005))
+                    dr_c_flag = bool(color and spp_c <= 2 and act_c >= 6 and act_y >= 6 and (k0_s > 0.005 or abs(k1_s) > 0.005))
                     l_tbc = dering_scanline_seams_stdlib(
-                        l_tbc, hs, porch, act_y, act_c if color else 0, v_blk, v_wht, k0_s, k1_s, k3_s,
-                        do_luma=do_luma_dr_s, do_chroma=do_chroma_dr_s,
+                        l_pre, hs, porch, act_y, act_c if color else 0, v_blk, v_wht, k0_s, k1_s, k3_s,
+                        do_luma=dr_y_flag, do_chroma=dr_c_flag,
                     )
-                    if d_dc_s != 0.0:
-                        end_droop = nom_line if (color and act_c > 0) else act_y_e
-                        for li_k in range(act_y_s, min(len(l_tbc), end_droop)):
-                            l_tbc[li_k] -= d_dc_s * ((float(li_k) - porch_mid_f) * inv_nom_line)
-                    local_speeds.append(s_rate)
+                else:
+                    l_tbc = l_pre if d_dc_s == 0.0 else list(l_pre)
+                if d_dc_s != 0.0:
+                    end_droop = nom_line if (color and act_c > 0) else act_y_e
+                    for li_k in range(act_y_s, min(len(l_tbc), end_droop)):
+                        l_tbc[li_k] -= d_dc_s * ((float(li_k) - porch_mid_f) * inv_nom_line)
+                local_speeds.append(s_rate)
 
-                    inv_span = 1.0 / span
-                    x0 = ti * tw
-                    y_row_dst = Y_out[r_local]
-                    if spp_y >= 3:
-                        for px in range(tw):
-                            base_p = act_y_s + px * spp_y
-                            acc = 0.0
-                            for j in range(spp_y):
-                                sj = (l_tbc[base_p + j] - v_blk) * inv_span
-                                acc += (0.0 if sj < 0.0 else (1.0 if sj > 1.0 else sj)) * wy_list[j]
-                            y_row_dst[x0 + px] = acc
-                        if tw >= 4:
-                            s0_end = (l_tbc[act_y_s + spp_y - 1] - v_blk) * inv_span
-                            s0_end = 0.0 if s0_end < 0.0 else (1.0 if s0_end > 1.0 else s0_end)
-                            y_row_dst[x0] = 0.25 * s0_end + 0.75 * y_row_dst[x0 + 1]
-                            s1_beg = (l_tbc[act_y_s + (tw - 1) * spp_y] - v_blk) * inv_span
-                            s1_beg = 0.0 if s1_beg < 0.0 else (1.0 if s1_beg > 1.0 else s1_beg)
-                            y_row_dst[x0 + tw - 1] = 0.35 * s1_beg + 0.65 * y_row_dst[x0 + tw - 2]
-                    else:
-                        y_off = act_y_s + (spp_y // 2)
-                        for px in range(tw):
-                            yv = (l_tbc[y_off + px * spp_y] - v_blk) * inv_span
-                            y_row_dst[x0 + px] = 0.0 if yv < 0.0 else (1.0 if yv > 1.0 else yv)
-                        if spp_y == 1 and tw >= 4 and not do_luma_dr_s:
-                            if clean_pal_sharp:
-                                w0 = 0.72 if abs(y_row_dst[x0 + 1] - y_row_dst[x0 + 2]) < 0.10 else 0.15
-                                w1 = 0.72 if abs(y_row_dst[x0 + tw - 2] - y_row_dst[x0 + tw - 3]) < 0.10 else 0.15
-                                y_row_dst[x0] = (1.0 - w0) * y_row_dst[x0] + w0 * y_row_dst[x0 + 1]
-                                y_row_dst[x0 + tw - 1] = (1.0 - w1) * y_row_dst[x0 + tw - 1] + w1 * y_row_dst[x0 + tw - 2]
-                            else:
-                                y_row_dst[x0] = 0.50 * y_row_dst[x0] + 0.50 * y_row_dst[x0 + 1]
-                                y_row_dst[x0 + tw - 1] = 0.50 * y_row_dst[x0 + tw - 1] + 0.50 * y_row_dst[x0 + tw - 2]
+                inv_span = 1.0 / span
+                x0 = ti * tw
+                y_row_dst = Y_out[r_local]
+                if spp_y >= 3:
                     for px in range(tw):
-                        y_row_dst[x0 + px] = apply_shadow_floor_toe_scalar(y_row_dst[x0 + px])
-
-                    if color and act_c > 0:
-                        c_row_dst = C_out[r_local]
-                        c_coarse = [0.0] * cw
-                        if spp_c >= 3:
-                            for cx in range(cw):
-                                base_c = act_y_e + cx * spp_c
-                                acc_c = 0.0
-                                for j in range(spp_c):
-                                    sc = (
-                                        ((l_tbc[base_c + j] - v_blk) * inv_span)
-                                        if c_pal_neg
-                                        else ((v_wht - l_tbc[base_c + j]) * inv_span)
-                                    )
-                                    acc_c += (0.0 if sc < 0.0 else (1.0 if sc > 1.0 else sc)) * wc_list[j]
-                                c_coarse[cx] = acc_c
-                            if cw >= 4:
-                                c0_end = (
-                                    ((l_tbc[act_y_e + spp_c - 1] - v_blk) * inv_span)
-                                    if c_pal_neg
-                                    else ((v_wht - l_tbc[act_y_e + spp_c - 1]) * inv_span)
-                                )
-                                c0_end = 0.0 if c0_end < 0.0 else (1.0 if c0_end > 1.0 else c0_end)
-                                c_coarse[0] = 0.25 * c0_end + 0.75 * c_coarse[1]
-                                c1_beg = (
-                                    ((l_tbc[act_y_e + (cw - 1) * spp_c] - v_blk) * inv_span)
-                                    if c_pal_neg
-                                    else ((v_wht - l_tbc[act_y_e + (cw - 1) * spp_c]) * inv_span)
-                                )
-                                c1_beg = 0.0 if c1_beg < 0.0 else (1.0 if c1_beg > 1.0 else c1_beg)
-                                c_coarse[cw - 1] = 0.25 * c1_beg + 0.75 * c_coarse[cw - 2]
+                        base_p = act_y_s + px * spp_y
+                        acc = 0.0
+                        for j in range(spp_y):
+                            sj = (l_tbc[base_p + j] - v_blk) * inv_span
+                            acc += (0.0 if sj < 0.0 else (1.0 if sj > 1.0 else sj)) * wy_list[j]
+                        y_row_dst[x0 + px] = acc
+                    if tw >= 4:
+                        s0_end = (l_tbc[act_y_s + spp_y - 1] - v_blk) * inv_span
+                        s0_end = 0.0 if s0_end < 0.0 else (1.0 if s0_end > 1.0 else s0_end)
+                        y_row_dst[x0] = 0.25 * s0_end + 0.75 * y_row_dst[x0 + 1]
+                        s1_beg = (l_tbc[act_y_s + (tw - 1) * spp_y] - v_blk) * inv_span
+                        s1_beg = 0.0 if s1_beg < 0.0 else (1.0 if s1_beg > 1.0 else s1_beg)
+                        y_row_dst[x0 + tw - 1] = 0.35 * s1_beg + 0.65 * y_row_dst[x0 + tw - 2]
+                else:
+                    y_off = act_y_s + (spp_y // 2)
+                    for px in range(tw):
+                        yv = (l_tbc[y_off + px * spp_y] - v_blk) * inv_span
+                        y_row_dst[x0 + px] = 0.0 if yv < 0.0 else (1.0 if yv > 1.0 else yv)
+                    if spp_y == 1 and tw >= 4 and not dr_y_flag:
+                        if clean_pal_sharp:
+                            w0 = 0.72 if abs(y_row_dst[x0 + 1] - y_row_dst[x0 + 2]) < 0.10 else 0.15
+                            w1 = 0.72 if abs(y_row_dst[x0 + tw - 2] - y_row_dst[x0 + tw - 3]) < 0.10 else 0.15
+                            y_row_dst[x0] = (1.0 - w0) * y_row_dst[x0] + w0 * y_row_dst[x0 + 1]
+                            y_row_dst[x0 + tw - 1] = (1.0 - w1) * y_row_dst[x0 + tw - 1] + w1 * y_row_dst[x0 + tw - 2]
                         else:
-                            if spp_c == 2:
-                                for cx in range(cw):
-                                    b_c = act_y_e + cx * 2
-                                    v0 = ((l_tbc[b_c] - v_blk) * inv_span) if c_pal_neg else ((v_wht - l_tbc[b_c]) * inv_span)
-                                    v1 = ((l_tbc[b_c + 1] - v_blk) * inv_span) if c_pal_neg else ((v_wht - l_tbc[b_c + 1]) * inv_span)
-                                    c0 = 0.0 if v0 < 0.0 else (1.0 if v0 > 1.0 else v0)
-                                    c1 = 0.0 if v1 < 0.0 else (1.0 if v1 > 1.0 else v1)
-                                    c_coarse[cx] = 0.5 * (c0 + c1)
-                            else:
-                                c_off = act_y_e + (spp_c // 2)
-                                for cx in range(cw):
-                                    cv = (
-                                        ((l_tbc[c_off + cx * spp_c] - v_blk) * inv_span)
-                                        if c_pal_neg
-                                        else ((v_wht - l_tbc[c_off + cx * spp_c]) * inv_span)
-                                    )
-                                    c_coarse[cx] = 0.0 if cv < 0.0 else (1.0 if cv > 1.0 else cv)
-                            if cw >= 6:
-                                if not do_chroma_dr_s:
-                                    c_coarse[0] = c_coarse[1]
-                                c_coarse[cw - 2] = c_coarse[cw - 3]
-                                c_coarse[cw - 1] = c_coarse[cw - 3]
-                            elif cw >= 4:
-                                if not do_chroma_dr_s:
-                                    c_coarse[0] = c_coarse[1]
-                                c_coarse[cw - 1] = c_coarse[cw - 2]
-                        for px in range(tw):
-                            cp = px * c_step
-                            ci0 = int(cp)
-                            ci1 = ci0 + 1 if ci0 + 1 < cw else ci0
-                            cf = cp - ci0
-                            c_row_dst[x0 + px] = c_coarse[ci0] * (1.0 - cf) + c_coarse[ci1] * cf
+                            y_row_dst[x0] = 0.50 * y_row_dst[x0] + 0.50 * y_row_dst[x0 + 1]
+                            y_row_dst[x0 + tw - 1] = 0.50 * y_row_dst[x0 + tw - 1] + 0.50 * y_row_dst[x0 + tw - 2]
+                for px in range(tw):
+                    y_row_dst[x0 + px] = apply_shadow_floor_toe_scalar(y_row_dst[x0 + px])
+
+                if color and act_c > 0:
+                    c_row_dst = C_out[r_local]
+                    c_coarse = [0.0] * cw
+                    if spp_c >= 3:
+                        for cx in range(cw):
+                            base_c = act_y_e + cx * spp_c
+                            acc_c = 0.0
+                            for j in range(spp_c):
+                                sc = (
+                                    ((l_tbc[base_c + j] - v_blk) * inv_span)
+                                    if c_pal_neg
+                                    else ((v_wht - l_tbc[base_c + j]) * inv_span)
+                                )
+                                acc_c += (0.0 if sc < 0.0 else (1.0 if sc > 1.0 else sc)) * wc_list[j]
+                            c_coarse[cx] = acc_c
+                        if cw >= 4:
+                            c0_end = (
+                                ((l_tbc[act_y_e + spp_c - 1] - v_blk) * inv_span)
+                                if c_pal_neg
+                                else ((v_wht - l_tbc[act_y_e + spp_c - 1]) * inv_span)
+                            )
+                            c0_end = 0.0 if c0_end < 0.0 else (1.0 if c0_end > 1.0 else c0_end)
+                            c_coarse[0] = 0.25 * c0_end + 0.75 * c_coarse[1]
+                            c1_beg = (
+                                ((l_tbc[act_y_e + (cw - 1) * spp_c] - v_blk) * inv_span)
+                                if c_pal_neg
+                                else ((v_wht - l_tbc[act_y_e + (cw - 1) * spp_c]) * inv_span)
+                            )
+                            c1_beg = 0.0 if c1_beg < 0.0 else (1.0 if c1_beg > 1.0 else c1_beg)
+                            c_coarse[cw - 1] = 0.25 * c1_beg + 0.75 * c_coarse[cw - 2]
+                    else:
+                        if spp_c == 2:
+                            for cx in range(cw):
+                                b_c = act_y_e + cx * 2
+                                v0 = ((l_tbc[b_c] - v_blk) * inv_span) if c_pal_neg else ((v_wht - l_tbc[b_c]) * inv_span)
+                                v1 = ((l_tbc[b_c + 1] - v_blk) * inv_span) if c_pal_neg else ((v_wht - l_tbc[b_c + 1]) * inv_span)
+                                c0 = 0.0 if v0 < 0.0 else (1.0 if v0 > 1.0 else v0)
+                                c1 = 0.0 if v1 < 0.0 else (1.0 if v1 > 1.0 else v1)
+                                c_coarse[cx] = 0.5 * (c0 + c1)
+                        else:
+                            c_off = act_y_e + (spp_c // 2)
+                            for cx in range(cw):
+                                cv = (
+                                    ((l_tbc[c_off + cx * spp_c] - v_blk) * inv_span)
+                                    if c_pal_neg
+                                    else ((v_wht - l_tbc[c_off + cx * spp_c]) * inv_span)
+                                )
+                                c_coarse[cx] = 0.0 if cv < 0.0 else (1.0 if cv > 1.0 else cv)
+                        if cw >= 6:
+                            if not dr_c_flag:
+                                c_coarse[0] = c_coarse[1]
+                            c_coarse[cw - 2] = c_coarse[cw - 3]
+                            c_coarse[cw - 1] = c_coarse[cw - 3]
+                        elif cw >= 4:
+                            if not dr_c_flag:
+                                c_coarse[0] = c_coarse[1]
+                            c_coarse[cw - 1] = c_coarse[cw - 2]
+                    for px in range(tw):
+                        cp = px * c_step
+                        ci0 = int(cp)
+                        ci1 = ci0 + 1 if ci0 + 1 < cw else ci0
+                        cf = cp - ci0
+                        c_row_dst[x0 + px] = c_coarse[ci0] * (1.0 - cf) + c_coarse[ci1] * cf
 
         n_valid = sum(1 for row in valid_tile for v in row if v)
         n_total = max(1, n_r * n_tiles)
