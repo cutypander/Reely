@@ -906,7 +906,12 @@ def build_tk_calibration_page(
         bg=bg_input,
         fg=fg_main,
         insertbackground=fg_main,
+        buttonbackground="#1c1c22",
         relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#33333a",
+        highlightcolor="#dc2626",
     ).pack(side="left", padx=(0, 10))
     ttk.Label(row2, text="Deck Label:", style="Card.TLabel").pack(side="left", padx=(0, 4))
     deck_var = tk.StringVar(value=state["profile"].deck_label)

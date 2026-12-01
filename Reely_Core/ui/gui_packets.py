@@ -1583,12 +1583,12 @@ def build_tk_packets_page(
             height: int = 24,
             bg_color: str = bg_input,
         ) -> None:
-            self._w = max(44, int(width))
-            self._h = max(22, int(height))
+            self._toggle_w = max(44, int(width))
+            self._toggle_h = max(22, int(height))
             super().__init__(
                 master,
-                width=self._w,
-                height=self._h,
+                width=self._toggle_w,
+                height=self._toggle_h,
                 bg=bg_color,
                 highlightthickness=0,
                 bd=0,
@@ -1660,16 +1660,16 @@ def build_tk_packets_page(
         def _redraw(self) -> None:
             self.delete("all")
             pal = _polygon_toggle_palette(self._active, self._hovered, self._sensitive)
-            track_pts = [c for pt in _polygon_track_points(self._w, self._h, pad=2.0, chamfer=5.5) for c in pt]
+            track_pts = [c for pt in _polygon_track_points(self._toggle_w, self._toggle_h, pad=2.0, chamfer=5.5) for c in pt]
             self.create_polygon(
                 *track_pts,
                 fill=pal["track_fill_hex"],
                 outline=pal["track_outline_hex"],
                 width=2 if self._hovered else 1.5,
             )
-            thumb_r = max(5.5, (self._h - 8.5) * 0.5)
-            cx = (self._w - (self._h * 0.5)) if self._active else (self._h * 0.5)
-            cy = self._h * 0.5
+            thumb_r = max(5.5, (self._toggle_h - 8.5) * 0.5)
+            cx = (self._toggle_w - (self._toggle_h * 0.5)) if self._active else (self._toggle_h * 0.5)
+            cy = self._toggle_h * 0.5
             thumb_pts = [c for pt in _polygon_thumb_points(cx, cy, thumb_r, sides=6) for c in pt]
             self.create_polygon(
                 *thumb_pts,
@@ -1707,11 +1707,18 @@ def build_tk_packets_page(
             return
         if packet_registry is not None:
             packet_registry.rescan(create_dirs=True)
+            for s in PACKET_CATALOG:
+                p_id = s["id"]
+                if hasattr(packet_registry, "is_installed"):
+                    tk_installed[p_id] = bool(packet_registry.is_installed(p_id))
+                if hasattr(packet_registry, "is_enabled"):
+                    tk_enabled[p_id] = bool(packet_registry.is_enabled(p_id))
             ed_lbl.configure(
                 text=packet_registry.edition_badge_text,
                 bg="#78350f" if packet_registry.is_lite else "#064e3b",
                 fg="#fde68a" if packet_registry.is_lite else "#6ee7b7",
             )
+            _tk_sync_lockout_and_banner()
             append_log(f"\n[PACKETS] Rescanned packet keys -> {packet_registry.edition_badge_text}\n")
             set_status(f"Packet keys rescanned: {packet_registry.edition_badge_text}")
             return
@@ -1802,7 +1809,7 @@ def build_tk_packets_page(
     upd_card = tk.Frame(
         parent_page,
         bg=bg_input,
-        highlightbackground="#59151a",
+        highlightbackground="#991b1b",
         highlightthickness=1,
         padx=10,
         pady=8,
@@ -1866,6 +1873,14 @@ def build_tk_packets_page(
     restart_var_tk = tk.StringVar(value="")
     ttk.Label(parent_page, textvariable=restart_var_tk, style="Muted.TLabel", wraplength=680).pack(anchor="w", pady=(0, 4))
 
+    tk_installed: Dict[str, bool] = {
+        spec["id"]: (
+            bool(packet_registry.is_installed(spec["id"]))
+            if packet_registry is not None and hasattr(packet_registry, "is_installed")
+            else True
+        )
+        for spec in PACKET_CATALOG
+    }
     tk_enabled: Dict[str, bool] = {
         spec["id"]: (
             bool(packet_registry.is_enabled(spec["id"]))
@@ -1889,12 +1904,29 @@ def build_tk_packets_page(
             c = tk_cards.get(pid)
             if not c:
                 continue
+            inst = bool(tk_installed.get(pid, True))
             en = bool(tk_enabled.get(pid, True))
             tk_sync["active"] = True
             try:
                 c["enable_switch"].set_active(en, emit=False)
             finally:
                 tk_sync["active"] = False
+
+            b_lbl = c["badge"]
+            if not inst:
+                b_lbl.configure(text="Not Installed", bg="#2a1215", fg="#fca5a5")
+            elif en:
+                b_lbl.configure(text="Installed", bg="#064e3b", fg="#6ee7b7")
+            else:
+                b_lbl.configure(text="Disabled", bg="#78350f", fg="#fde68a")
+
+            act_btn = c.get("action_btn")
+            if act_btn is not None:
+                act_btn.configure(
+                    text="Remove" if inst else "Install",
+                    style="Secondary.TButton" if inst else "TButton",
+                )
+
             if s.get("role") == "interface":
                 others = [
                     x["id"] for x in PACKET_CATALOG
@@ -1905,8 +1937,8 @@ def build_tk_packets_page(
                 c["enable_switch"].set_tooltip_text(_LOCKOUT_TOOLTIP if locked else "")
                 c["hint"].configure(text="(Required: last interface)" if locked else "")
             else:
-                inst = packet_registry.is_installed(pid) if packet_registry is not None else True
                 c["enable_switch"].set_sensitive(inst)
+                c["enable_switch"].set_tooltip_text("" if inst else "Packet is not installed locally.")
                 c["hint"].configure(text="")
         parts: List[str] = []
         if tk_restart_pkts:
@@ -2033,10 +2065,12 @@ def build_tk_packets_page(
     for spec in PACKET_CATALOG:
         pid = spec["id"]
         is_iface = spec.get("role") == "interface"
+        inst_now = bool(tk_installed.get(pid, True))
+        en_now = bool(tk_enabled.get(pid, True))
         card = tk.Frame(
             parent_page,
             bg=bg_input,
-            highlightbackground="#2b2124",
+            highlightbackground="#33333a",
             highlightthickness=1,
             padx=10,
             pady=8,
@@ -2057,29 +2091,45 @@ def build_tk_packets_page(
             font=("Monospace", 8),
         ).pack(side="left", padx=(6, 2))
         badge_lbl_tk = tk.Label(
-            row, text="Installed" if tk_enabled[pid] else "Disabled",
-            bg="#064e3b" if tk_enabled[pid] else "#78350f",
-            fg="#6ee7b7" if tk_enabled[pid] else "#fde68a",
-            padx=6, pady=1, font=("Monospace", 8, "bold"),
+            row,
+            text=("Installed" if en_now else "Disabled") if inst_now else "Not Installed",
+            bg=("#064e3b" if en_now else "#78350f") if inst_now else "#2a1215",
+            fg=("#6ee7b7" if en_now else "#fde68a") if inst_now else "#fca5a5",
+            padx=6,
+            pady=1,
+            font=("Monospace", 8, "bold"),
         )
         badge_lbl_tk.pack(side="left", padx=6)
         tk.Label(row, text=spec["short_desc"], bg=bg_input, fg=fg_muted, font=("Sans", 9)).pack(side="left", padx=4)
 
+        action_btn_tk: Any = None
         if not is_iface:
-            ttk.Button(
+            def _on_tk_action(p_id: str = pid, p_title: str = spec["title"]) -> None:
+                if tk_installed.get(p_id, True):
+                    append_log(
+                        f"\n[PACKETS] Remove requested for '{p_title}' -- remove or move Reely_Core/{p_id}/packet.json "
+                        f"and click Rescan Keys to switch manually.\n"
+                    )
+                    set_status(f"Packet '{p_title}' is currently active (verified via packet.json key).")
+                else:
+                    append_log(
+                        f"\n[PACKETS] Install requested for '{p_title}' -- run install_reely.py or click Check for Updates "
+                        f"with upstream archive, then click Rescan Keys.\n"
+                    )
+                    set_status(f"Install '{p_title}' by restoring Reely_Core/{p_id}/ and clicking Rescan Keys.")
+
+            action_btn_tk = ttk.Button(
                 row,
-                text="Remove",
-                style="Secondary.TButton",
-                command=lambda p=spec["title"]: (
-                    append_log(f"\n[PACKETS] Remove requested for '{p}' -- live packet key management will be wired next.\n"),
-                    set_status(f"Remove placeholder triggered for {p}."),
-                ),
-            ).pack(side="right")
+                text="Remove" if inst_now else "Install",
+                style="Secondary.TButton" if inst_now else "TButton",
+                command=_on_tk_action,
+            )
+            action_btn_tk.pack(side="right")
 
         hint_lbl = tk.Label(row, text="", bg=bg_input, fg="#fbbf24", font=("Sans", 8))
         hint_lbl.pack(side="right", padx=(0, 6))
 
-        en_sw_tk = TkPolygonToggle(row, active=tk_enabled[pid], width=50, height=24, bg_color=bg_input)
+        en_sw_tk = TkPolygonToggle(row, active=en_now, width=50, height=24, bg_color=bg_input)
 
         def _on_tk_en_toggle(sw: Any, p_id: str = pid, b_lbl: Any = badge_lbl_tk) -> None:
             if tk_sync["active"]:
@@ -2122,7 +2172,12 @@ def build_tk_packets_page(
         en_sw_tk.connect_toggled(_on_tk_en_toggle)
         en_sw_tk.pack(side="right", padx=(0, 8))
         tk.Label(row, text="Enabled", bg=bg_input, fg=fg_muted, font=("Monospace", 8)).pack(side="right", padx=(4, 4))
-        tk_cards[pid] = {"enable_switch": en_sw_tk, "badge": badge_lbl_tk, "hint": hint_lbl}
+        tk_cards[pid] = {
+            "enable_switch": en_sw_tk,
+            "badge": badge_lbl_tk,
+            "hint": hint_lbl,
+            "action_btn": action_btn_tk,
+        }
 
         info_holder = tk.Frame(card, bg="#141418", padx=8, pady=6)
         tk.Label(
@@ -2163,6 +2218,7 @@ def build_tk_packets_page(
         "sync_from_registry": lambda reg=None: _tk_sync_lockout_and_banner(),
         "get_state": lambda: {
             "packet_ids": [spec["id"] for spec in PACKET_CATALOG],
+            "installed_map": dict(tk_installed),
             "enabled_map": dict(tk_enabled),
             "auto_update_enabled": bool(tk_auto_toggle.get_active()),
             "update_status_text": tk_upd_status_var.get(),

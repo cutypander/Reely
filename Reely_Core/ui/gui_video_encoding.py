@@ -2354,10 +2354,22 @@ def build_tk_video_encoding_page(
     )
     tape_combo.pack(side="left", padx=(0, 8))
 
+    _tk_spin_kw: Dict[str, Any] = {
+        "bg": bg_input,
+        "fg": fg_main,
+        "insertbackground": fg_main,
+        "buttonbackground": "#1c1c22",
+        "relief": "flat",
+        "bd": 0,
+        "highlightthickness": 1,
+        "highlightbackground": "#33333a",
+        "highlightcolor": "#dc2626",
+    }
+
     ttk.Label(row_tier, text="Audio Mode:", style="Card.TLabel").pack(side="left", padx=(0, 4))
-    btn_mode_vbi = tk.Button(row_tier, text=AUDIO_MUX_LABELS["vbi_video_first"], bg=accent, fg="#ffffff", relief="flat", padx=8, pady=2)
+    btn_mode_vbi = tk.Button(row_tier, text=AUDIO_MUX_LABELS["vbi_video_first"], bg=accent, fg="#ffffff", relief="flat", bd=0, highlightthickness=0, padx=8, pady=2)
     btn_mode_vbi.pack(side="left", padx=(0, 4))
-    btn_mode_split = tk.Button(row_tier, text=AUDIO_MUX_LABELS["channel_split_music_first"], bg="#1c1c22", fg=fg_muted, relief="flat", padx=8, pady=2)
+    btn_mode_split = tk.Button(row_tier, text=AUDIO_MUX_LABELS["channel_split_music_first"], bg="#1c1c22", fg=fg_muted, relief="flat", bd=0, highlightthickness=0, padx=8, pady=2)
     btn_mode_split.pack(side="left", padx=(0, 8))
     btn_reset_tk = ttk.Button(row_tier, text="Reset Defaults", style="Secondary.TButton")
     btn_reset_tk.pack(side="right")
@@ -2370,17 +2382,17 @@ def build_tk_video_encoding_page(
     row_free.pack(fill="x", pady=2)
     ttk.Label(row_free, text="Width:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     width_var = tk.IntVar(value=int(saved_prefs.get("width", 80)))
-    width_spin_tk = tk.Spinbox(row_free, from_=32, to=384, increment=8, textvariable=width_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    width_spin_tk = tk.Spinbox(row_free, from_=32, to=384, increment=8, textvariable=width_var, width=5, **_tk_spin_kw)
     width_spin_tk.pack(side="left", padx=(0, 4))
 
     ttk.Label(row_free, text="Height:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     height_var = tk.IntVar(value=int(saved_prefs.get("height", 60)))
-    height_spin_tk = tk.Spinbox(row_free, from_=24, to=320, increment=4, textvariable=height_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    height_spin_tk = tk.Spinbox(row_free, from_=24, to=320, increment=4, textvariable=height_var, width=5, **_tk_spin_kw)
     height_spin_tk.pack(side="left", padx=(0, 8))
 
     ttk.Label(row_free, text="Target FPS:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     fps_var = tk.DoubleVar(value=float(saved_prefs.get("target_fps", 15.0)))
-    fps_spin_tk = tk.Spinbox(row_free, from_=0.5, to=30.0, increment=1.0, textvariable=fps_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    fps_spin_tk = tk.Spinbox(row_free, from_=0.5, to=30.0, increment=1.0, textvariable=fps_var, width=5, **_tk_spin_kw)
     fps_spin_tk.pack(side="left", padx=(0, 8))
 
     ttk.Label(row_free, text="Channels:", style="Card.TLabel").pack(side="left", padx=(0, 4))
@@ -2397,12 +2409,12 @@ def build_tk_video_encoding_page(
     def_lo0, def_hi0 = get_default_bandwidth_hz(init_tier_key)
     ttk.Label(row_bw, text="Low Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     bw_lo_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_low_hz", def_lo0)))))
-    bw_lo_spin_tk = tk.Spinbox(row_bw, from_=10, to=400, increment=5, textvariable=bw_lo_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    bw_lo_spin_tk = tk.Spinbox(row_bw, from_=10, to=400, increment=5, textvariable=bw_lo_var, width=5, **_tk_spin_kw)
     bw_lo_spin_tk.pack(side="left", padx=(0, 6))
 
     ttk.Label(row_bw, text="High Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     bw_hi_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_high_hz", def_hi0)))))
-    bw_hi_spin_tk = tk.Spinbox(row_bw, from_=2000, to=22000, increment=250, textvariable=bw_hi_var, width=6, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    bw_hi_spin_tk = tk.Spinbox(row_bw, from_=2000, to=22000, increment=250, textvariable=bw_hi_var, width=6, **_tk_spin_kw)
     bw_hi_spin_tk.pack(side="left", padx=(0, 6))
 
     btn_match_bw_tk = ttk.Button(row_bw, text="Match Tier", style="Secondary.TButton")
@@ -2482,12 +2494,12 @@ def build_tk_video_encoding_page(
 
     ttk.Label(row_sync, text="H-Sync:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     hs_var = tk.IntVar(value=int(saved_prefs.get("hs_samples", init_tier.default_hs_samples)))
-    hs_spin = tk.Spinbox(row_sync, from_=init_tier.min_hs_samples, to=30, increment=2, textvariable=hs_var, width=4, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    hs_spin = tk.Spinbox(row_sync, from_=init_tier.min_hs_samples, to=30, increment=2, textvariable=hs_var, width=4, **_tk_spin_kw)
     hs_spin.pack(side="left", padx=(0, 6))
 
     ttk.Label(row_sync, text="Porch:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     porch_var = tk.IntVar(value=int(saved_prefs.get("porch_samples", init_tier.default_porch_samples)))
-    porch_spin = tk.Spinbox(row_sync, from_=init_tier.min_porch_samples, to=15, increment=1, textvariable=porch_var, width=4, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    porch_spin = tk.Spinbox(row_sync, from_=init_tier.min_porch_samples, to=15, increment=1, textvariable=porch_var, width=4, **_tk_spin_kw)
     porch_spin.pack(side="left")
 
     row_audio = ttk.Frame(parent_page, style="Card.TFrame")
@@ -2526,11 +2538,11 @@ def build_tk_video_encoding_page(
     vbi_combo.pack(side="left", padx=(0, 8))
     ttk.Label(row_audio, text="Audio Cap (dB):", style="Card.TLabel").pack(side="left", padx=(0, 4))
     cap_db_var = tk.IntVar(value=int(round(float(saved_prefs.get("audio_cap_db", init_tier.audio_cap_db)))))
-    cap_spin = tk.Spinbox(row_audio, from_=-24, to=int(round(init_tier.audio_cap_db)), increment=1, textvariable=cap_db_var, width=4, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    cap_spin = tk.Spinbox(row_audio, from_=-24, to=int(round(init_tier.audio_cap_db)), increment=1, textvariable=cap_db_var, width=4, **_tk_spin_kw)
     cap_spin.pack(side="left", padx=(0, 8))
     ttk.Label(row_audio, text="Max Dur (s, 0=Full):", style="Card.TLabel").pack(side="left", padx=(0, 4))
     max_dur_var = tk.IntVar(value=int(saved_prefs.get("max_duration_sec", 0) or 0))
-    max_dur_spin_tk = tk.Spinbox(row_audio, from_=0, to=7200, increment=5, textvariable=max_dur_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    max_dur_spin_tk = tk.Spinbox(row_audio, from_=0, to=7200, increment=5, textvariable=max_dur_var, width=5, **_tk_spin_kw)
     max_dur_spin_tk.pack(side="left")
 
     def _safe_tk_int(var: Any, default: int) -> int:

@@ -2908,6 +2908,190 @@ def _safe_build_tk_page(
         return fallback
 
 
+def _configure_tk_dark_theme(
+    root: Any,
+    style: Any,
+    *,
+    bg_dark: str = "#0d0d0d",
+    bg_sidebar: str = "#101013",
+    bg_card: str = "#141418",
+    bg_input: str = "#0b0b0d",
+    fg_main: str = "#f5f5f7",
+    fg_muted: str = "#9ca3af",
+    ui_font: str = TK_UI_FONT,
+    platform_name: Optional[str] = None,
+) -> str:
+    """Enforce the `clam` ttk theme and unified GTK4-aligned crimson/charcoal styles across platforms."""
+    _ = (platform_name or sys.platform).lower()
+    active_theme = ""
+    for candidate in ("clam", "alt"):
+        try:
+            style.theme_use(candidate)
+            active_theme = candidate
+            break
+        except Exception:
+            continue
+
+    root.option_add("*selectBackground", "#dc2626")
+    root.option_add("*selectForeground", "#ffffff")
+    root.option_add("*HighlightColor", "#dc2626")
+    root.option_add("*HighlightBackground", "#33333a")
+    root.option_add("*activeBackground", "#b91c1c")
+    root.option_add("*activeForeground", "#ffffff")
+    root.option_add("*Button.highlightThickness", 0)
+    root.option_add("*Button.borderWidth", 0)
+    root.option_add("*Entry.highlightThickness", 1)
+    root.option_add("*Entry.borderWidth", 0)
+    root.option_add("*Spinbox.highlightThickness", 1)
+    root.option_add("*Spinbox.borderWidth", 0)
+    root.option_add("*TCombobox*Listbox.background", bg_input)
+    root.option_add("*TCombobox*Listbox.foreground", fg_main)
+    root.option_add("*TCombobox*Listbox.selectBackground", "#dc2626")
+    root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+
+    style.configure(".", background=bg_dark, foreground=fg_main, fieldbackground=bg_card, font=(ui_font, 10))
+    style.configure("TFrame", background=bg_dark)
+    style.configure("Card.TFrame", background=bg_card)
+    style.configure("SubCard.TFrame", background="#101014")
+    style.configure("Sidebar.TFrame", background=bg_sidebar)
+    style.configure("CatHdr.TFrame", background="#121216")
+    style.configure("TLabel", background=bg_dark, foreground=fg_main, font=(ui_font, 10))
+    style.configure("Card.TLabel", background=bg_card, foreground=fg_main, font=(ui_font, 10))
+    style.configure("SubCard.TLabel", background="#101014", foreground="#fca5a5", font=(ui_font, 9, "bold"))
+    style.configure("CatTitle.TLabel", background="#121216", foreground="#ffffff", font=(ui_font, 13, "bold"))
+    style.configure("CatSub.TLabel", background="#121216", foreground=fg_muted, font=(ui_font, 9))
+    style.configure("Header.TLabel", background=bg_card, foreground="#ffffff", font=(ui_font, 12, "bold"))
+    style.configure("Muted.TLabel", background=bg_card, foreground=fg_muted, font=(ui_font, 9))
+
+    style.configure(
+        "TButton",
+        background="#b91c1c",
+        foreground="#ffffff",
+        bordercolor="#991b1b",
+        lightcolor="#b91c1c",
+        darkcolor="#7f1d1d",
+        focuscolor="#dc2626",
+        borderwidth=1,
+        relief="flat",
+        padding=(10, 5),
+        font=(ui_font, 9, "bold"),
+    )
+    style.map(
+        "TButton",
+        background=[("active", "#dc2626"), ("pressed", "#991b1b"), ("disabled", "#27272a")],
+        bordercolor=[("focus", "#ef4444"), ("active", "#dc2626"), ("disabled", "#33333a")],
+        foreground=[("disabled", "#71717a")],
+    )
+    style.configure(
+        "Secondary.TButton",
+        background="#1c1c22",
+        foreground="#e4e4e7",
+        bordercolor="#33333a",
+        lightcolor="#1c1c22",
+        darkcolor="#1c1c22",
+        focuscolor="#dc2626",
+        borderwidth=1,
+        relief="flat",
+        padding=(10, 5),
+        font=(ui_font, 9, "bold"),
+    )
+    style.map(
+        "Secondary.TButton",
+        background=[("active", "#2a1215"), ("pressed", "#991b1b"), ("disabled", "#141418")],
+        bordercolor=[("focus", "#dc2626"), ("active", "#dc2626"), ("disabled", "#27272a")],
+        foreground=[("active", "#ffffff"), ("disabled", "#52525b")],
+    )
+
+    style.configure(
+        "Vertical.TScrollbar",
+        background="#7f1d1d",
+        troughcolor="#121215",
+        bordercolor="#121215",
+        lightcolor="#7f1d1d",
+        darkcolor="#7f1d1d",
+        arrowcolor="#dc2626",
+        borderwidth=0,
+        relief="flat",
+        troughrelief="flat",
+        gripcount=0,
+        width=10,
+    )
+    style.map(
+        "Vertical.TScrollbar",
+        background=[("active", "#dc2626"), ("pressed", "#b91c1c")],
+        arrowcolor=[("active", "#fca5a5")],
+    )
+
+    for scale_style, t_bg in (("TScale", bg_card), ("Vol.Horizontal.TScale", "#2a1215")):
+        style.configure(
+            scale_style,
+            background="#dc2626",
+            troughcolor="#1a1215" if scale_style == "TScale" else "#2a1215",
+            bordercolor="#33333a" if scale_style == "TScale" else "#991b1b",
+            lightcolor="#dc2626",
+            darkcolor="#991b1b",
+            borderwidth=0,
+            troughrelief="flat",
+            sliderrelief="flat",
+            sliderthickness=12,
+        )
+        style.map(
+            scale_style,
+            background=[("active", "#ef4444"), ("pressed", "#b91c1c")],
+        )
+        _ = t_bg
+
+    for chk_style, chk_bg in (("TCheckbutton", bg_card), ("Sub.TCheckbutton", "#101014"), ("TRadiobutton", bg_card)):
+        style.configure(
+            chk_style,
+            background=chk_bg,
+            foreground=fg_main,
+            indicatorcolor="#18181d",
+            bordercolor="#3333a",
+            focuscolor="#dc2626",
+        )
+        style.map(
+            chk_style,
+            indicatorcolor=[("selected", "#dc2626"), ("active", "#ef4444")],
+            background=[("active", "#2a1215")],
+            foreground=[("selected", "#ffffff")],
+        )
+
+    for inp_style in ("TEntry", "TSpinbox", "TCombobox"):
+        style.configure(
+            inp_style,
+            fieldbackground=bg_input,
+            background="#1c1c22",
+            foreground=fg_main,
+            bordercolor="#33333a",
+            lightcolor=bg_card,
+            darkcolor=bg_card,
+            insertcolor="#dc2626",
+            arrowcolor="#f87171",
+            selectbackground="#b91c1c",
+            selectforeground="#ffffff",
+            borderwidth=1,
+            relief="flat",
+        )
+        style.map(
+            inp_style,
+            bordercolor=[("focus", "#dc2626"), ("active", "#991b1b")],
+            fieldbackground=[("readonly", bg_input)],
+        )
+
+    style.configure("TSeparator", background="#33333a")
+    style.configure(
+        "Horizontal.TProgressbar",
+        troughcolor="#121215",
+        background="#dc2626",
+        bordercolor="#33333a",
+        lightcolor="#dc2626",
+        darkcolor="#991b1b",
+        borderwidth=0,
+    )
+    return active_theme
+
+
 def _run_tkinter_gui(
     app: Any,
     dry_run: bool = False,
@@ -2985,94 +3169,18 @@ def _run_tkinter_gui(
     else:
         root._icon_img = None
 
-    root.option_add("*selectBackground", "#b91c1c")
-    root.option_add("*selectForeground", "#ffffff")
-    root.option_add("*HighlightColor", "#ea580c")
-    root.option_add("*HighlightBackground", "#7f1d1d")
-    root.option_add("*activeBackground", "#b91c1c")
-    root.option_add("*activeForeground", "#ffffff")
-    root.option_add("*TCombobox*Listbox.selectBackground", "#b91c1c")
-    root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
-
     style = ttk.Style(root)
-    try:
-        style.theme_use("clam")
-    except Exception:
-        pass
-    style.configure(".", background=BG_DARK, foreground=FG_MAIN, fieldbackground=BG_CARD, font=(TK_UI_FONT, 10))
-    style.configure("TFrame", background=BG_DARK)
-    style.configure("Card.TFrame", background=BG_CARD)
-    style.configure("SubCard.TFrame", background="#101014")
-    style.configure("Sidebar.TFrame", background=BG_SIDEBAR)
-    style.configure("CatHdr.TFrame", background="#121216")
-    style.configure("TLabel", background=BG_DARK, foreground=FG_MAIN, font=(TK_UI_FONT, 10))
-    style.configure("Card.TLabel", background=BG_CARD, foreground=FG_MAIN, font=(TK_UI_FONT, 10))
-    style.configure("SubCard.TLabel", background="#101014", foreground="#fca5a5", font=(TK_UI_FONT, 9, "bold"))
-    style.configure("CatTitle.TLabel", background="#121216", foreground="#ffffff", font=(TK_UI_FONT, 13, "bold"))
-    style.configure("CatSub.TLabel", background="#121216", foreground=FG_MUTED, font=(TK_UI_FONT, 9))
-    style.configure("Header.TLabel", background=BG_CARD, foreground="#ffffff", font=(TK_UI_FONT, 12, "bold"))
-    style.configure("Muted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=(TK_UI_FONT, 9))
-    style.configure("TButton", background="#991b1b", foreground="#ffffff", padding=(10, 5), font=(TK_UI_FONT, 9, "bold"))
-    style.map("TButton", background=[("active", "#b91c1c"), ("pressed", "#ea580c")])
-    style.configure("Secondary.TButton", background="#1c1c22", foreground="#e4e4e7", padding=(10, 5), font=(TK_UI_FONT, 9, "bold"))
-    style.map("Secondary.TButton", background=[("active", "#2b161b"), ("pressed", "#991b1b")])
-    style.configure(
-        "Vertical.TScrollbar",
-        background="#2c161b",
-        troughcolor="#0e0e12",
-        bordercolor="#1a1215",
-        arrowcolor="#f87171",
-        relief="flat",
+    _configure_tk_dark_theme(
+        root,
+        style,
+        bg_dark=BG_DARK,
+        bg_sidebar=BG_SIDEBAR,
+        bg_card=BG_CARD,
+        bg_input=BG_INPUT,
+        fg_main=FG_MAIN,
+        fg_muted=FG_MUTED,
+        ui_font=TK_UI_FONT,
     )
-    style.map(
-        "Vertical.TScrollbar",
-        background=[("active", "#7f1d1d"), ("pressed", "#b91c1c")],
-    )
-    style.configure(
-        "TCheckbutton",
-        background=BG_CARD,
-        foreground=FG_MAIN,
-        indicatorcolor="#18181d",
-        focuscolor="#ea580c",
-    )
-    style.map(
-        "TCheckbutton",
-        indicatorcolor=[("selected", "#b91c1c"), ("active", "#ea580c")],
-        background=[("active", "#1d1215")],
-        foreground=[("selected", "#ffffff")],
-    )
-    style.configure(
-        "Sub.TCheckbutton",
-        background="#101014",
-        foreground=FG_MAIN,
-        indicatorcolor="#18181d",
-        focuscolor="#ea580c",
-    )
-    style.map(
-        "Sub.TCheckbutton",
-        indicatorcolor=[("selected", "#b91c1c"), ("active", "#ea580c")],
-        background=[("active", "#1d1215")],
-        foreground=[("selected", "#ffffff")],
-    )
-    style.configure(
-        "TRadiobutton",
-        background=BG_CARD,
-        foreground=FG_MAIN,
-        indicatorcolor="#18181d",
-        focuscolor="#ea580c",
-    )
-    style.map(
-        "TRadiobutton",
-        indicatorcolor=[("selected", "#b91c1c"), ("active", "#ea580c")],
-        background=[("active", "#1d1215")],
-    )
-    style.configure("TScale", background=BG_CARD, troughcolor="#121216", sliderthickness=14)
-    style.map("TScale", background=[("active", "#ea580c")])
-    style.configure("TSpinbox", fieldbackground=BG_INPUT, background="#1c1c22", foreground=FG_MAIN, arrowcolor="#f87171")
-    style.configure("TEntry", fieldbackground=BG_INPUT, foreground=FG_MAIN, insertcolor="#ea580c")
-    style.configure("TCombobox", fieldbackground=BG_INPUT, background="#1c1c22", foreground=FG_MAIN, selectbackground="#b91c1c")
-    style.configure("TSeparator", background="#38181e")
-    style.configure("Horizontal.TProgressbar", troughcolor="#18181c", background="#b91c1c", bordercolor="#2a161a")
 
     _tk_alive = {"ok": True}
     ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
@@ -3274,7 +3382,7 @@ def _run_tkinter_gui(
         ui_queue.put(lambda: status_var.set(msg))
 
     # Top Spotify/Apple-Music Category Context Header + Global Calibration Badge + Quick Sub-Tool Pills
-    cat_header_card = tk.Frame(center_area, bg="#121216", highlightbackground="#261417", highlightthickness=1, padx=12, pady=8)
+    cat_header_card = tk.Frame(center_area, bg="#121216", highlightbackground="#33333a", highlightthickness=1, padx=12, pady=8)
     cat_header_card.pack(fill="x", pady=(0, 8))
     cat_hdr_title_var = tk.StringVar(value="Dashboard")
     cat_hdr_sub_var = tk.StringVar(value="")
@@ -3287,7 +3395,7 @@ def _run_tkinter_gui(
     _tk_init_muted = bool(_tk_vol_cfg.get("live_nbsc_muted", False))
     _tk_vol_state: Dict[str, Any] = {"vol": _tk_init_vol, "muted": _tk_init_muted, "ready": False}
 
-    tk_vol_frame = tk.Frame(cat_top_row, bg="#191114", highlightbackground="#3f1d24", highlightthickness=1, padx=6, pady=1)
+    tk_vol_frame = tk.Frame(cat_top_row, bg="#2a1215", highlightbackground="#991b1b", highlightthickness=1, padx=6, pady=2)
     tk_vol_frame.pack(side="right", padx=(8, 4))
     tk_vol_pct_var = tk.StringVar(value=("MUTE" if _tk_init_muted else f"{_tk_init_vol}%"))
 
@@ -3297,8 +3405,8 @@ def _run_tkinter_gui(
         tk_vol_pct_var.set("MUTE" if m else f"{v}%")
         tk_vol_mute_btn.configure(
             text="MUTE" if m else "VOL",
-            bg="#7f1d1d" if m else "#261417",
-            fg="#fca5a5" if m else "#e4e4e7",
+            bg="#b91c1c" if m else "#1c1c22",
+            fg="#ffffff" if m else "#e4e4e7",
         )
 
     def _on_tk_mute_click() -> None:
@@ -3328,32 +3436,26 @@ def _run_tkinter_gui(
     tk_vol_mute_btn = tk.Button(
         tk_vol_frame,
         text="MUTE" if _tk_init_muted else "VOL",
-        bg="#7f1d1d" if _tk_init_muted else "#261417",
-        fg="#fca5a5" if _tk_init_muted else "#e4e4e7",
-        activebackground="#991b1b",
+        bg="#b91c1c" if _tk_init_muted else "#1c1c22",
+        fg="#ffffff" if _tk_init_muted else "#e4e4e7",
+        activebackground="#dc2626",
         activeforeground="#ffffff",
         relief="flat",
+        bd=0,
+        highlightthickness=0,
         padx=6,
         pady=0,
         font=(TK_UI_FONT, 8, "bold"),
         command=_on_tk_mute_click,
     )
-    tk_vol_mute_btn.pack(side="left", padx=(0, 4))
-    tk_vol_scale = tk.Scale(
+    tk_vol_mute_btn.pack(side="left", padx=(0, 6))
+    tk_vol_scale = ttk.Scale(
         tk_vol_frame,
         from_=0,
         to=100,
         orient="horizontal",
-        showvalue=False,
         length=90,
-        sliderlength=12,
-        width=9,
-        troughcolor="#271419",
-        bg="#191114",
-        fg="#f4f4f5",
-        activebackground="#dc2626",
-        highlightthickness=0,
-        bd=0,
+        style="Vol.Horizontal.TScale",
         command=_on_tk_vol_change,
     )
     tk_vol_scale.set(_tk_init_vol)
@@ -3362,21 +3464,25 @@ def _run_tkinter_gui(
     tk.Label(
         tk_vol_frame,
         textvariable=tk_vol_pct_var,
-        bg="#191114",
-        fg="#e4e4e7",
+        bg="#2a1215",
+        fg="#f4f4f6",
         font=(TK_UI_FONT, 8, "bold"),
         width=5,
         anchor="e",
-    ).pack(side="left", padx=(3, 0))
+    ).pack(side="left", padx=(4, 0))
 
     tk_cal_badge_btn = tk.Button(
         cat_top_row,
         text="CAL: STALE - Recalibrate Recommended",
-        bg="#450a0a",
+        bg="#2a1215",
         fg="#fca5a5",
-        activebackground="#7f1d1d",
+        activebackground="#b91c1c",
         activeforeground="#ffffff",
         relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#991b1b",
+        highlightcolor="#dc2626",
         padx=10,
         pady=2,
         font=(TK_UI_FONT, 8, "bold"),
@@ -3459,11 +3565,13 @@ def _run_tkinter_gui(
             p_btn = tk.Button(
                 cat_pills_row,
                 text=p_lbl,
-                bg="#991b1b" if is_cur else "#1a1a20",
+                bg="#dc2626" if is_cur else "#1c1c22",
                 fg="#ffffff" if is_cur else FG_MUTED,
-                activebackground=ACCENT_HOVER,
+                activebackground="#b91c1c",
                 activeforeground="#ffffff",
                 relief="flat",
+                bd=0,
+                highlightthickness=0,
                 padx=10,
                 pady=3,
                 font=(TK_UI_FONT, 8, "bold" if is_cur else "normal"),
@@ -3526,7 +3634,7 @@ def _run_tkinter_gui(
             if btn_w is not None:
                 btn_w.configure(
                     text=f" {caret}  {c_spec['label']}",
-                    bg="#1d1114" if ck == active_cat else "#131317",
+                    bg="#2a1215" if ck == active_cat else "#131317",
                     fg="#ffffff" if ck == active_cat else "#d4d4d8",
                 )
             if frame_w is not None:
@@ -3548,10 +3656,10 @@ def _run_tkinter_gui(
             for ck in list(tk_cat_expanded.keys()):
                 tk_cat_expanded[ck] = False
             _sync_tk_sidebar_expansion("")
-            hdr_box.configure(bg="#1d1114")
-            brand_title_lbl.configure(bg="#1d1114")
+            hdr_box.configure(bg="#2a1215")
+            brand_title_lbl.configure(bg="#2a1215")
             if brand_logo_lbl is not None:
-                brand_logo_lbl.configure(bg="#1d1114")
+                brand_logo_lbl.configure(bg="#2a1215")
             cat_hdr_title_var.set("Dashboard")
             cat_hdr_sub_var.set("Quick-launch tape-spool hub -- pick a workspace or calibrate your deck.")
             cat_pills_row.pack_forget()
@@ -3594,7 +3702,7 @@ def _run_tkinter_gui(
             pages[name].pack(fill="both", expand=True)
         for k, btn_w in tk_nav_buttons.items():
             if k == name:
-                btn_w.configure(bg="#7f1d1d", fg="#ffffff")
+                btn_w.configure(bg="#b91c1c", fg="#ffffff")
             elif k == "recovery":
                 # Keep preflight state colors managed by evaluate_diagnostics
                 pass
@@ -3648,9 +3756,11 @@ def _run_tkinter_gui(
             text=f" >  {cat_spec['label']}",
             bg="#131317",
             fg="#e4e4e7",
-            activebackground="#7f1d1d",
+            activebackground="#991b1b",
             activeforeground="#ffffff",
             relief="flat",
+            bd=0,
+            highlightthickness=0,
             anchor="w",
             padx=8,
             pady=6,
@@ -3673,9 +3783,11 @@ def _run_tkinter_gui(
                 text=("  " + lbl if b_ico is not None else lbl),
                 bg="#141418",
                 fg=FG_MAIN,
-                activebackground=ACCENT,
+                activebackground="#dc2626",
                 activeforeground="#ffffff",
                 relief="flat",
+                bd=0,
+                highlightthickness=0,
                 anchor="w",
                 padx=8,
                 pady=4,
@@ -3688,8 +3800,8 @@ def _run_tkinter_gui(
                 btn_nav_recovery = s_btn
                 s_btn.configure(bg="#121215", fg="#52525b", state="disabled")
             else:
-                s_btn.bind("<Enter>", lambda _e, b=s_btn, t=target: b.configure(bg="#991b1b" if active_tk_page["name"] == t else "#1e1215"))
-                s_btn.bind("<Leave>", lambda _e, b=s_btn, t=target: b.configure(bg="#7f1d1d" if active_tk_page["name"] == t else "#141418"))
+                s_btn.bind("<Enter>", lambda _e, b=s_btn, t=target: b.configure(bg="#dc2626" if active_tk_page["name"] == t else "#2a1215"))
+                s_btn.bind("<Leave>", lambda _e, b=s_btn, t=target: b.configure(bg="#b91c1c" if active_tk_page["name"] == t else "#141418"))
             s_btn.pack(fill="x", pady=1)
             tk_nav_buttons[target] = s_btn
 

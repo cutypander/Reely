@@ -457,7 +457,18 @@ def build_tk_export_page(
     dest_row.pack(fill="x", pady=4)
     ttk.Label(dest_row, text="Destination:", style="Card.TLabel").pack(side="left", padx=(0, 6))
     dest_var = tk.StringVar(value=default_export_dir())
-    dest_entry = tk.Entry(dest_row, textvariable=dest_var, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
+    dest_entry = tk.Entry(
+        dest_row,
+        textvariable=dest_var,
+        bg=bg_input,
+        fg=fg_main,
+        insertbackground=fg_main,
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#33333a",
+        highlightcolor="#dc2626",
+    )
     dest_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
     def _choose_dir() -> None:
