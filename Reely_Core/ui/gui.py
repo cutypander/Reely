@@ -676,20 +676,27 @@ class PreflightAuditor:
                 if msg not in issues:
                     issues.append(msg)
 
-        # 3. Audio Hardware Control Binaries
-        if sim_audio or not shutil.which("pactl"):
-            msg = "[WARNING] Missing audio control binary: 'pactl' (required for PipeWire/PulseAudio device discovery)"
-            if sim_audio:
-                msg += " [Simulated via Developer Mode]"
+        # 3. Audio Hardware Backend (`sounddevice` primary; Linux CLI binaries fallback)
+        import importlib.util as _imp_util
+        has_sd = _imp_util.find_spec("sounddevice") is not None
+        if sim_audio:
+            msg = "[WARNING] Audio backend unavailable ('sounddevice' / OS driver check) [Simulated via Developer Mode]"
             if msg not in issues:
                 issues.append(msg)
-
-        if sim_audio or not (shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")):
-            msg = "[WARNING] Missing audio playback binary: expected 'pw-play', 'paplay', or 'aplay'"
-            if sim_audio:
-                msg += " [Simulated via Developer Mode]"
-            if msg not in issues:
-                issues.append(msg)
+        elif not has_sd:
+            if sys.platform.startswith("linux"):
+                if not shutil.which("pactl"):
+                    msg = "[WARNING] Missing 'sounddevice' and audio control binary: 'pactl' (install with: pip install sounddevice)"
+                    if msg not in issues:
+                        issues.append(msg)
+                if not (shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")):
+                    msg = "[WARNING] Missing 'sounddevice' and audio playback binary: expected 'pw-play', 'paplay', or 'aplay'"
+                    if msg not in issues:
+                        issues.append(msg)
+            else:
+                msg = "[WARNING] Missing Python audio backend: 'sounddevice' (install with: pip install sounddevice)"
+                if msg not in issues:
+                    issues.append(msg)
 
         # 4. Asset & Project Integrity
         assets_dir = assets_dir_for(root_dir)
@@ -8112,7 +8119,7 @@ def _run_gtk4_gui(
         dev_defs = [
             ("sim_missing_ffmpeg", "Simulate FFmpeg Missing (Triggers [FATAL] missing binary check)"),
             ("sim_missing_assets", "Simulate Asset Failure (Triggers [WARNING] broken asset paths check)"),
-            ("sim_missing_audio", "Simulate Audio Backend Failure (Triggers [WARNING] missing pactl/audio check)"),
+            ("sim_missing_audio", "Simulate Audio Backend Failure (Triggers [WARNING] missing audio backend check)"),
         ]
 
         setting_checks: Dict[str, Any] = {}

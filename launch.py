@@ -184,6 +184,24 @@ def _check_python_modules(python_exe: Optional[str] = None) -> List[str]:
     return issues
 
 
+def _has_python_module(mod_name: str, python_exe: Optional[str] = None) -> bool:
+    """Check module availability in `python_exe` via pure-stdlib spec lookup."""
+    cur_abs = os.path.abspath(sys.executable) if sys.executable else ""
+    py_abs = os.path.abspath(python_exe) if python_exe else cur_abs
+    if py_abs and cur_abs and os.path.normcase(py_abs) != os.path.normcase(cur_abs) and os.path.isfile(py_abs):
+        try:
+            proc = subprocess.run(
+                [py_abs, "-B", "-c", f"import importlib.util,sys;sys.exit(0 if importlib.util.find_spec({mod_name!r}) else 1)"],
+                capture_output=True,
+                text=True,
+                timeout=6.0,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return importlib.util.find_spec(mod_name) is not None
+
+
 def run_preflight_audit(
     root_dir: str = ROOT_DIR,
     *,
@@ -201,13 +219,20 @@ def run_preflight_audit(
         if not shutil.which(bin_name):
             issues.append(f"[FATAL] Missing core binary: '{bin_name}' (required for audio/video transcoding)")
 
-    if plat.startswith("linux"):
-        if not shutil.which("pactl"):
-            issues.append("[WARNING] Missing audio control binary: 'pactl' (PipeWire/PulseAudio device discovery)")
-        if not any(shutil.which(b) for b in ("pw-play", "paplay", "aplay")):
-            issues.append("[WARNING] Missing audio playback binary: expected 'pw-play', 'paplay', or 'aplay'")
-        if not any(shutil.which(b) for b in ("pw-record", "parecord")):
-            issues.append("[WARNING] Missing audio capture binary: expected 'pw-record' or 'parecord'")
+    # Cross-platform audio backend check (`sounddevice`); Linux CLI tools only as fallback
+    has_sounddevice = _has_python_module("sounddevice", python_exe)
+    if not has_sounddevice:
+        if plat.startswith("linux"):
+            if not shutil.which("pactl"):
+                issues.append("[WARNING] Missing 'sounddevice' and audio control binary: 'pactl' (install with: pip install sounddevice)")
+            if not any(shutil.which(b) for b in ("pw-play", "paplay", "aplay")):
+                issues.append("[WARNING] Missing 'sounddevice' and audio playback binary: expected 'pw-play', 'paplay', or 'aplay'")
+            if not any(shutil.which(b) for b in ("pw-record", "parecord", "arecord")):
+                issues.append("[WARNING] Missing 'sounddevice' and audio capture binary: expected 'pw-record', 'parecord', or 'arecord'")
+        else:
+            issues.append(
+                "[WARNING] Missing Python audio backend: 'sounddevice' (install with: pip install sounddevice)"
+            )
 
     # 2. Python runtime modules (pure-stdlib spec inspection)
     issues.extend(_check_python_modules(python_exe))

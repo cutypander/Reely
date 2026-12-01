@@ -1,0 +1,7 @@
+# Core cross-platform audio & DSP runtime dependencies for Reely
+sounddevice>=0.4.6
+numpy>=1.24.0
+
+# Optional accelerated DSP & image codecs (fallback/enhanced features)
+# scipy>=1.10.0
+# Pillow>=9.5.0

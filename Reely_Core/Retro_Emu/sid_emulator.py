@@ -2369,10 +2369,21 @@ class RetroGameManager:
         return True, info, logs
 
     _active_playback_proc: Optional[Any] = None
+    _active_sd_playing: bool = False
 
     @classmethod
     def stop_playback(cls) -> bool:
         """Terminate any currently running background audio playback process."""
+        stopped = False
+        if cls._active_sd_playing:
+            try:
+                import sounddevice as sd  # type: ignore
+
+                sd.stop()
+                stopped = True
+            except Exception:
+                pass
+            cls._active_sd_playing = False
         if cls._active_playback_proc is not None:
             try:
                 cls._active_playback_proc.terminate()
@@ -2381,22 +2392,45 @@ class RetroGameManager:
             except Exception:
                 pass
             cls._active_playback_proc = None
-        return False
+        return stopped
 
     @classmethod
     def _play_wav_nonblocking_or_short(cls, wav_path: str, duration_sec: Optional[float] = 60.0) -> Optional[str]:
-        """Attempt to play a synthesized WAV file using standard Linux audio players."""
+        """Attempt to play a synthesized WAV file via `sounddevice` or OS CLI fallback."""
         cls.stop_playback()
+        try:
+            import wave
+            import numpy as np
+            import sounddevice as sd  # type: ignore
+
+            with wave.open(wav_path, "rb") as wf:
+                sr = int(wf.getframerate())
+                nch = max(1, int(wf.getnchannels()))
+                sw = int(wf.getsampwidth())
+                max_frames = int(round(float(duration_sec) * sr)) if (duration_sec and duration_sec > 0) else wf.getnframes()
+                raw = wf.readframes(min(wf.getnframes(), max_frames))
+            if raw and sw == 2:
+                arr = (np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0).reshape(-1, nch)
+                sd.play(arr, samplerate=sr, blocking=False)
+                cls._active_sd_playing = True
+                return "sounddevice"
+        except Exception:
+            cls._active_sd_playing = False
+
         ffplay_cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]
         if duration_sec is not None and duration_sec > 0:
             ffplay_cmd.extend(["-t", f"{duration_sec:.1f}"])
         ffplay_cmd.append(wav_path)
-        candidates = [
-            ("pw-play", ["pw-play", wav_path]),
-            ("paplay", ["paplay", wav_path]),
-            ("aplay", ["aplay", "-q", wav_path]),
-            ("ffplay", ffplay_cmd),
-        ]
+        candidates: List[Tuple[str, List[str]]] = []
+        if sys.platform.startswith("linux"):
+            candidates.extend(
+                [
+                    ("pw-play", ["pw-play", wav_path]),
+                    ("paplay", ["paplay", wav_path]),
+                    ("aplay", ["aplay", "-q", wav_path]),
+                ]
+            )
+        candidates.append(("ffplay", ffplay_cmd))
         for name, cmd in candidates:
             if shutil.which(name) is not None:
                 try:

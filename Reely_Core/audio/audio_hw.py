@@ -2,7 +2,8 @@
 audio_hw.py - Audio Hardware Routing, Tape Deck I/O & Live Signal VU Meter
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Architectural Intent:
-    Abstracts Linux sound server plumbing (PipeWire, PulseAudio, and ALSA)
+    Abstracts cross-platform audio I/O (Windows, Linux, and macOS via
+    `sounddevice`, with optional Linux PipeWire/PulseAudio/ALSA CLI fallback)
     so users can explicitly choose which physical audio jack sends sound TO the
     cassette deck (Output Sink) and which physical jack receives sound FROM the
     cassette deck (Input Source).
@@ -15,18 +16,18 @@ Architectural Intent:
 
     Key Capabilities:
     1. `DeviceManager`:
-       - Queries `pactl` to enumerate all physical/virtual Sources (Inputs) and
-         Sinks (Outputs), automatically filtering out internal `.monitor` loopback
-         nodes from input lists so the user isn't confused.
-       - Persists user-selected Input and Output devices to `logs/audio_config.json`
+       - Queries `sounddevice` across Windows/Linux/macOS (falling back to Linux
+         `pactl` only if `sounddevice` is unavailable) to enumerate all physical
+         and virtual Inputs and Outputs, automatically filtering internal loopback
+         monitors when using `pactl` fallback.
+       - Persists user-selected Input and Output devices to `audio_config.json`
          and gracefully falls back to OS defaults if a USB device is unplugged.
     2. `AudioHardware`:
-       - Streams `.wav` files to the chosen Output Sink (`pw-play --target`,
-         `paplay -d`, or `aplay`) after a configurable user countdown so the user
-         has time to press RECORD + PLAY on their physical cassette deck.
-       - Captures 48 kHz 16-bit mono PCM audio from the chosen Input Source
-         (`pw-record --target`, `ffmpeg -f pulse`, or `parecord -d`) with clean
-         process termination so WAV headers are always flushed properly.
+       - Streams `.wav` files to the chosen Output device via `sounddevice` (or
+         Linux `pw-play`/`paplay`/`aplay` fallback) after a configurable user
+         countdown so the user has time to press RECORD + PLAY on the deck.
+       - Captures 48 kHz 16-bit mono PCM audio from the chosen Input device via
+         `sounddevice` (or Linux capture fallback) with guaranteed WAV header flush.
        - Renders a real-time ASCII VU meter (`live_signal_meter`) to verify cable
          continuity and recording volume levels before committing to a full tape pass.
 """
@@ -122,6 +123,287 @@ def _cleanup_all_child_procs() -> None:
 atexit.register(_cleanup_all_child_procs)
 
 
+def _is_linux() -> bool:
+    """Return True when running on Linux (enables PipeWire/Pulse/ALSA CLI fallbacks)."""
+    return sys.platform.startswith("linux")
+
+
+def _import_sounddevice() -> Tuple[Optional[Any], Optional[str]]:
+    """Safely import `sounddevice` without raising on missing PortAudio/package."""
+    try:
+        import sounddevice as sd  # type: ignore
+
+        return sd, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _resolve_sd_device_index(
+    dev: Optional[Dict[str, Any]],
+    *,
+    is_input: bool,
+    sd_mod: Any = None,
+) -> Optional[int]:
+    """Resolve a PortAudio device index for `sounddevice` (`None` uses OS default)."""
+    if not isinstance(dev, dict):
+        return None
+    name = str(dev.get("name", "") or "").strip()
+    dev_id = str(dev.get("id", "") or "").strip()
+    if (name == "default" or dev_id == "default") and dev.get("sd_index") is None:
+        return None
+
+    sd = sd_mod
+    if sd is None:
+        sd, _ = _import_sounddevice()
+    if sd is None:
+        return None
+
+    try:
+        devices = list(sd.query_devices())
+    except Exception:
+        return None
+
+    ch_key = "max_input_channels" if is_input else "max_output_channels"
+    sd_idx = dev.get("sd_index")
+    if sd_idx is not None:
+        try:
+            idx = int(sd_idx)
+            if 0 <= idx < len(devices) and int(devices[idx].get(ch_key, 0) or 0) > 0:
+                if not name or str(devices[idx].get("name", "")).strip() == name:
+                    return idx
+        except (TypeError, ValueError):
+            pass
+
+    if name:
+        for idx, info in enumerate(devices):
+            if int(info.get(ch_key, 0) or 0) > 0 and str(info.get("name", "")).strip() == name:
+                return idx
+
+    desc = str(dev.get("desc", "") or "").strip()
+    if desc:
+        for idx, info in enumerate(devices):
+            if int(info.get(ch_key, 0) or 0) > 0:
+                dn = str(info.get("name", "")).strip()
+                if dn and (dn == desc or desc.startswith(dn + " (")):
+                    return idx
+
+    if dev.get("backend") == "sounddevice" and dev_id:
+        try:
+            idx = int(dev_id)
+            if 0 <= idx < len(devices) and int(devices[idx].get(ch_key, 0) or 0) > 0:
+                return idx
+        except (TypeError, ValueError):
+            pass
+
+    return None
+
+
+class _SoundDeviceStdinWriter:
+    def __init__(self, adapter: "_SoundDeviceOutputAdapter") -> None:
+        self._adapter = adapter
+
+    def write(self, data: bytes) -> int:
+        return self._adapter.write_bytes(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self._adapter.terminate()
+
+
+class _SoundDeviceOutputAdapter:
+    """File-like `.stdin` streaming output adapter backed by `sounddevice.OutputStream`."""
+
+    def __init__(
+        self,
+        sample_rate: int,
+        channels: int,
+        output_device: Optional[Dict[str, Any]] = None,
+        *,
+        latency: float = 0.05,
+        sd_mod: Any = None,
+    ) -> None:
+        import numpy as np
+
+        self._np = np
+        self.sample_rate = max(8000, int(sample_rate))
+        self.channels = max(1, min(2, int(channels)))
+        self._lock = threading.RLock()
+        self._closed = False
+        self._remainder = b""
+        sd = sd_mod
+        if sd is None:
+            sd, err = _import_sounddevice()
+            if sd is None:
+                raise AudioHWError(
+                    f"sounddevice unavailable: {err}. Install it with: pip install sounddevice"
+                )
+        dev_idx = _resolve_sd_device_index(output_device, is_input=False, sd_mod=sd)
+        self._stream = sd.OutputStream(
+            samplerate=self.sample_rate,
+            channels=self.channels,
+            dtype="int16",
+            device=dev_idx,
+            latency=float(latency),
+        )
+        self._stream.start()
+        self.stdin = _SoundDeviceStdinWriter(self)
+
+    def write_bytes(self, pcm_bytes: bytes) -> int:
+        if not pcm_bytes:
+            return 0
+        frame_bytes = 2 * self.channels
+        with self._lock:
+            if self._closed:
+                raise BrokenPipeError("sounddevice OutputStream closed")
+            buf = self._remainder + bytes(pcm_bytes)
+            usable = (len(buf) // frame_bytes) * frame_bytes
+            self._remainder = buf[usable:]
+            stream = self._stream
+        if usable <= 0:
+            return len(pcm_bytes)
+        arr = self._np.frombuffer(buf[:usable], dtype="<i2").astype(self._np.int16, copy=False)
+        arr = arr.reshape(-1, self.channels)
+        stream.write(arr)
+        return len(pcm_bytes)
+
+    def poll(self) -> Optional[int]:
+        with self._lock:
+            return 0 if self._closed else None
+
+    def terminate(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            stream = self._stream
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def kill(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            stream = self._stream
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        return 0
+
+
+class _SoundDeviceStdoutReader:
+    def __init__(self, adapter: "_SoundDeviceInputAdapter") -> None:
+        self._adapter = adapter
+
+    def read(self, n_bytes: int) -> bytes:
+        return self._adapter.read_bytes(n_bytes)
+
+    def close(self) -> None:
+        self._adapter.terminate()
+
+
+class _SoundDeviceInputAdapter:
+    """File-like `.stdout` blocking capture adapter backed by `sounddevice.InputStream`."""
+
+    def __init__(
+        self,
+        sample_rate: int,
+        channels: int,
+        input_device: Optional[Dict[str, Any]] = None,
+        *,
+        blocksize: int = 1024,
+        sd_mod: Any = None,
+    ) -> None:
+        import numpy as np
+
+        self._np = np
+        self.sample_rate = max(8000, int(sample_rate))
+        self.channels = max(1, min(2, int(channels)))
+        self._lock = threading.RLock()
+        self._closed = False
+        sd = sd_mod
+        if sd is None:
+            sd, err = _import_sounddevice()
+            if sd is None:
+                raise AudioHWError(
+                    f"sounddevice unavailable: {err}. Install it with: pip install sounddevice"
+                )
+        dev_idx = _resolve_sd_device_index(input_device, is_input=True, sd_mod=sd)
+        self._stream = sd.InputStream(
+            samplerate=self.sample_rate,
+            channels=self.channels,
+            dtype="int16",
+            device=dev_idx,
+            blocksize=max(64, int(blocksize)),
+        )
+        self._stream.start()
+        self.stdout = _SoundDeviceStdoutReader(self)
+
+    def read_bytes(self, n_bytes: int) -> bytes:
+        with self._lock:
+            if self._closed:
+                return b""
+            stream = self._stream
+        n_frames = max(1, int(n_bytes) // (2 * self.channels))
+        try:
+            data, _overflowed = stream.read(n_frames)
+        except Exception:
+            return b""
+        with self._lock:
+            if self._closed:
+                return b""
+        if data is None or len(data) == 0:
+            return b""
+        arr = self._np.asarray(data, dtype="<i2")
+        return arr.tobytes()
+
+    def poll(self) -> Optional[int]:
+        with self._lock:
+            return 0 if self._closed else None
+
+    def terminate(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            stream = self._stream
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def kill(self) -> None:
+        self.terminate()
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        return 0
+
+
 def _build_gentle_cue_pcm(kind: str = "lock", sample_rate: int = 48000) -> bytes:
     """
     Synthesize a soft, non-startling 16-bit mono chime in pure Python.
@@ -166,18 +448,32 @@ def _resolve_pw_target(dev: Optional[Dict[str, Any]]) -> str:
 
 
 def _play_gentle_cue(kind: str = "lock", output_device: Optional[Dict[str, Any]] = None) -> None:
-    """Play a gentle chime asynchronously via pw-play/paplay/aplay without blocking."""
-    pw_play = shutil.which("pw-play")
-    paplay = shutil.which("paplay")
-    aplay = shutil.which("aplay")
-    if not (pw_play or paplay or aplay):
-        return
+    """Play a gentle chime asynchronously via `sounddevice` (or Linux CLI fallback)."""
+    sd, _ = _import_sounddevice()
+    pw_play = paplay = aplay = None
+    if sd is None:
+        if not _is_linux():
+            return
+        pw_play = shutil.which("pw-play")
+        paplay = shutil.which("paplay")
+        aplay = shutil.which("aplay")
+        if not (pw_play or paplay or aplay):
+            return
 
     def _worker() -> None:
         tmp_path = ""
         proc: Optional[subprocess.Popen] = None
         try:
             pcm = _build_gentle_cue_pcm(kind=kind, sample_rate=48000)
+            if sd is not None:
+                import numpy as np
+
+                arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                dev_idx = _resolve_sd_device_index(output_device, is_input=False, sd_mod=sd)
+                sd.play(arr, samplerate=48000, device=dev_idx)
+                sd.wait()
+                return
+
             fd, tmp_path = tempfile.mkstemp(prefix=f"cassette_cue_{kind}_", suffix=".wav")
             os.close(fd)
             with wave.open(tmp_path, "wb") as wf:
@@ -241,20 +537,115 @@ class DeviceManager:
     def get_devices(cls, force_refresh: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
         Discovers all available audio inputs (sources) and outputs (sinks) with a
-        short 1.5s TTL cache to avoid redundant `pactl` subprocess spawns.
+        short 1.5s TTL cache, using cross-platform `sounddevice` primarily and
+        Linux `pactl` only as a fallback when `sounddevice` is unavailable.
 
         Returns:
             Tuple of `(input_sources, output_sinks)`, where each element is a
             dictionary containing `'id'`, `'name'`, `'desc'`, and `'is_default'`.
 
         Raises:
-            AudioHWError: If `pactl` queries fail unexpectedly.
+            AudioHWError: If device discovery fails across available backends.
         """
         now = time.monotonic()
         if not force_refresh and cls._cached_devices is not None and (now - cls._cache_ts) < cls._CACHE_TTL_SEC:
             src_copy = [dict(s) for s in cls._cached_devices[0]]
             snk_copy = [dict(s) for s in cls._cached_devices[1]]
             return src_copy, snk_copy
+
+        sd, sd_err = _import_sounddevice()
+        if sd is not None:
+            try:
+                devices = list(sd.query_devices())
+                try:
+                    hostapis = list(sd.query_hostapis())
+                except Exception:
+                    hostapis = []
+
+                def_in_idx: Optional[int] = None
+                def_out_idx: Optional[int] = None
+                def_hostapi: Optional[int] = None
+                try:
+                    def_dev = getattr(getattr(sd, "default", None), "device", (None, None))
+                    if isinstance(def_dev, (tuple, list)) and len(def_dev) >= 2:
+                        def_in_idx = int(def_dev[0]) if def_dev[0] is not None and int(def_dev[0]) >= 0 else None
+                        def_out_idx = int(def_dev[1]) if def_dev[1] is not None and int(def_dev[1]) >= 0 else None
+                except Exception:
+                    pass
+                try:
+                    dha = getattr(getattr(sd, "default", None), "hostapi", None)
+                    if dha is not None and int(dha) >= 0:
+                        def_hostapi = int(dha)
+                except Exception:
+                    pass
+
+                # Deduplicate multi-API hosts (e.g. Windows MME/DirectSound/WASAPI) by preferring
+                # default_hostapi whenever it exposes both capture inputs and playback outputs.
+                if def_hostapi is not None:
+                    has_in_dha = any(
+                        int(d.get("hostapi", -1)) == def_hostapi and int(d.get("max_input_channels", 0) or 0) > 0
+                        for d in devices
+                    )
+                    has_out_dha = any(
+                        int(d.get("hostapi", -1)) == def_hostapi and int(d.get("max_output_channels", 0) or 0) > 0
+                        for d in devices
+                    )
+                    filter_hostapi = def_hostapi if (has_in_dha and has_out_dha) else None
+                else:
+                    filter_hostapi = None
+
+                sources: List[Dict[str, Any]] = []
+                sinks: List[Dict[str, Any]] = []
+                for idx, d in enumerate(devices):
+                    ha_idx = int(d.get("hostapi", 0) or 0)
+                    if filter_hostapi is not None and ha_idx != filter_hostapi:
+                        continue
+                    dev_name = str(d.get("name", f"Device {idx}") or f"Device {idx}").strip()
+                    ha_name = ""
+                    if 0 <= ha_idx < len(hostapis):
+                        ha_name = str(hostapis[ha_idx].get("name", "") or "").strip()
+                    desc = dev_name if (filter_hostapi is not None or not ha_name) else f"{dev_name} ({ha_name})"
+                    in_ch = int(d.get("max_input_channels", 0) or 0)
+                    out_ch = int(d.get("max_output_channels", 0) or 0)
+                    sr_def = float(d.get("default_samplerate", 48000.0) or 48000.0)
+
+                    base_meta = {
+                        "id": str(idx),
+                        "sd_index": idx,
+                        "name": dev_name,
+                        "desc": desc,
+                        "backend": "sounddevice",
+                        "hostapi": ha_name,
+                        "max_input_channels": in_ch,
+                        "max_output_channels": out_ch,
+                        "default_samplerate": sr_def,
+                    }
+                    if in_ch > 0:
+                        in_entry = dict(base_meta)
+                        in_entry["is_default"] = (idx == def_in_idx)
+                        sources.append(in_entry)
+                    if out_ch > 0:
+                        out_entry = dict(base_meta)
+                        out_entry["is_default"] = (idx == def_out_idx)
+                        sinks.append(out_entry)
+
+                if sources and not any(s["is_default"] for s in sources):
+                    sources[0]["is_default"] = True
+                if sinks and not any(s["is_default"] for s in sinks):
+                    sinks[0]["is_default"] = True
+
+                cls._cached_devices = (sources, sinks)
+                cls._cache_ts = time.monotonic()
+                return [dict(s) for s in sources], [dict(s) for s in sinks]
+            except Exception as e:
+                if not _is_linux():
+                    raise AudioHWError(f"Failed to query audio devices via sounddevice: {e}")
+
+        if not _is_linux():
+            raise AudioHWError(
+                f"Python package 'sounddevice' is required for audio device discovery ({sd_err}). "
+                "Install it with: pip install sounddevice"
+            )
 
         def_source = ""
         def_sink = ""
@@ -268,8 +659,8 @@ class DeviceManager:
         except Exception:
             pass
 
-        # Enumerate input sources
-        sources: List[Dict[str, Any]] = []
+        # Enumerate input sources (Linux pactl fallback)
+        sources = []
         try:
             res_src = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True, timeout=3)
             curr: Dict[str, Any] = {}
@@ -288,8 +679,8 @@ class DeviceManager:
         except Exception as e:
             raise AudioHWError(f"Failed to query audio inputs: {e}")
 
-        # Enumerate output sinks
-        sinks: List[Dict[str, Any]] = []
+        # Enumerate output sinks (Linux pactl fallback)
+        sinks = []
         try:
             res_snk = subprocess.run(["pactl", "list", "sinks"], capture_output=True, text=True, timeout=3)
             curr = {}
@@ -327,9 +718,17 @@ class DeviceManager:
         dev_a: Optional[Dict[str, Any]],
         dev_b: Optional[Dict[str, Any]],
     ) -> bool:
-        """Return True when two device descriptors refer to the same PipeWire/ALSA node."""
+        """Return True when two device descriptors refer to the same audio endpoint."""
         if not dev_a or not dev_b:
             return False
+        sdi_a = dev_a.get("sd_index")
+        sdi_b = dev_b.get("sd_index")
+        if sdi_a is not None and sdi_b is not None:
+            try:
+                if int(sdi_a) == int(sdi_b):
+                    return True
+            except (TypeError, ValueError):
+                pass
         na = str(dev_a.get("name", "") or "").strip()
         nb = str(dev_b.get("name", "") or "").strip()
         if na and nb and na != "default" and nb != "default":
@@ -474,6 +873,8 @@ class PipeWireMixer:
         is_source: bool = False,
     ) -> str:
         fallback = "@DEFAULT_AUDIO_SOURCE@" if is_source else "@DEFAULT_AUDIO_SINK@"
+        if not _is_linux():
+            return fallback
         node_name = str((device or {}).get("name", "") or "").strip()
         if not node_name or node_name == "default" or not shutil.which("wpctl"):
             return fallback
@@ -505,7 +906,7 @@ class PipeWireMixer:
         device: Optional[Dict[str, Any]] = None,
         is_source: bool = False,
     ) -> Optional[float]:
-        if not shutil.which("wpctl"):
+        if not _is_linux() or not shutil.which("wpctl"):
             return None
         target = cls.resolve_wpctl_id(device, is_source=is_source)
         try:
@@ -523,7 +924,7 @@ class PipeWireMixer:
         level: float,
         is_source: bool = False,
     ) -> bool:
-        if not shutil.which("wpctl"):
+        if not _is_linux() or not shutil.which("wpctl"):
             return False
         target = cls.resolve_wpctl_id(device, is_source=is_source)
         clamped = max(0.0, min(1.5, float(level)))
@@ -601,6 +1002,8 @@ class ReelyRouteMonitor:
         sample_rate: int = 48000,
         channels: int = 2,
     ) -> Optional[List[str]]:
+        if not _is_linux():
+            return None
         pw_target = _resolve_pw_target(monitor_output_device)
         out_name = str((monitor_output_device or {}).get("name", "default") or "default")
         pw_play = shutil.which("pw-play")
@@ -653,12 +1056,26 @@ class ReelyRouteMonitor:
             ]
         return None
 
-    def _spawn_player(self, channels: Optional[int] = None) -> Optional[subprocess.Popen]:
+    def _spawn_player(self, channels: Optional[int] = None) -> Optional[Any]:
         with self._lock:
             mon_dev = self._monitor_device
             ch = self.channels if channels is None else max(1, min(2, int(channels)))
             self.channels = ch
-            cmd = self._build_monitor_cmd(mon_dev, sample_rate=self.sample_rate, channels=ch)
+            sr = self.sample_rate
+        sd, _ = _import_sounddevice()
+        if sd is not None:
+            try:
+                proc: Any = _SoundDeviceOutputAdapter(
+                    sr, ch, mon_dev, latency=0.04, sd_mod=sd
+                )
+                _register_child_proc(proc)
+                with self._lock:
+                    self._play_proc = proc
+                return proc
+            except Exception:
+                pass
+
+        cmd = self._build_monitor_cmd(mon_dev, sample_rate=sr, channels=ch)
         if not cmd:
             return None
         try:
@@ -741,6 +1158,29 @@ class ReelyRouteMonitor:
                 in_dev, _ = DeviceManager.get_active_devices()
             except Exception:
                 in_dev = {"id": "default", "name": "default"}
+
+        sd, _ = _import_sounddevice()
+        if sd is not None:
+            try:
+                self._stop_event.clear()
+                cap_p: Any = _SoundDeviceInputAdapter(
+                    self.sample_rate, self.channels, in_dev, blocksize=1024, sd_mod=sd
+                )
+                _register_child_proc(cap_p)
+                with self._lock:
+                    self._cap_proc = cap_p
+                    self._pump_thread = threading.Thread(
+                        target=self._pump_standalone_loop,
+                        daemon=True,
+                        name="ReelyRouteStandalonePump",
+                    )
+                    self._pump_thread.start()
+                return
+            except Exception:
+                pass
+
+        if not _is_linux():
+            return
         pw_rec = shutil.which("pw-record")
         parec = shutil.which("parecord")
         in_target = _resolve_pw_target(in_dev)
@@ -988,6 +1428,8 @@ class LivePCMPlayer:
             self._muted = bool(muted)
 
     def _build_player_cmd(self) -> Optional[List[str]]:
+        if not _is_linux():
+            return None
         dev = self.output_device
         if not dev:
             try:
@@ -1044,7 +1486,24 @@ class LivePCMPlayer:
 
         return None
 
-    def _spawn_raw_player_proc(self) -> Optional[subprocess.Popen]:
+    def _spawn_raw_player_proc(self) -> Optional[Any]:
+        sd, _ = _import_sounddevice()
+        if sd is not None:
+            dev = self.output_device
+            if not dev:
+                try:
+                    _, dev = DeviceManager.get_active_devices()
+                except Exception:
+                    dev = {"id": "default", "name": "default"}
+            try:
+                proc: Any = _SoundDeviceOutputAdapter(
+                    self.sample_rate, self.channels, dev, latency=0.06, sd_mod=sd
+                )
+                _register_child_proc(proc)
+                return proc
+            except Exception:
+                pass
+
         cmd = self._build_player_cmd()
         if not cmd:
             return None
@@ -1221,18 +1680,48 @@ class AudioHardware:
 
         print("\n  🔴 [RECORD NOW! Audio is streaming to tape deck]...")
 
-        env = os.environ.copy()
-        if out_name and out_name != "default":
-            env["PULSE_SINK"] = out_name
+        sd, sd_err = _import_sounddevice()
 
-        pw_play = shutil.which("pw-play")
-        paplay = shutil.which("paplay")
-        aplay = shutil.which("aplay")
+        def _play_with_sounddevice(play_path: str, gain_scale: float) -> None:
+            import numpy as np
 
-        from Reely_Core.Data_Archival.vault_tags import is_nbsc_vault_file
-        is_vault = is_nbsc_vault_file(wav_path)
+            dev_idx = _resolve_sd_device_index(output_device, is_input=False, sd_mod=sd)
+            with wave.open(play_path, "rb") as rf:
+                nch = max(1, int(rf.getnchannels()))
+                sw = int(rf.getsampwidth())
+                fr = max(8000, int(rf.getframerate()))
+                if sw != 2:
+                    raise AudioHWError(f"Unsupported WAV sample width ({sw * 8}-bit) for playback.")
+                with sd.OutputStream(
+                    samplerate=fr,
+                    channels=nch,
+                    dtype="int16",
+                    device=dev_idx,
+                ) as stream:
+                    while True:
+                        raw = rf.readframes(4096)
+                        if not raw:
+                            break
+                        if abs(gain_scale - 1.0) > 0.005:
+                            raw = scale_pcm16_bytes(raw, gain_scale)
+                        usable = (len(raw) // (2 * nch)) * (2 * nch)
+                        if usable <= 0:
+                            continue
+                        arr = np.frombuffer(raw[:usable], dtype="<i2").astype(np.int16, copy=False)
+                        arr = arr.reshape(-1, nch)
+                        stream.write(arr)
 
-        def _play_file(play_path: str, vault_hint: bool) -> None:
+        def _play_file_cli(play_path: str, vault_hint: bool) -> None:
+            if not _is_linux():
+                raise AudioHWError(
+                    f"sounddevice backend unavailable ({sd_err}). Install it with: pip install sounddevice"
+                )
+            env = os.environ.copy()
+            if out_name and out_name != "default":
+                env["PULSE_SINK"] = out_name
+            pw_play = shutil.which("pw-play")
+            paplay = shutil.which("paplay")
+            aplay = shutil.which("aplay")
             if pw_play:
                 pw_target = _resolve_pw_target(output_device)
                 cmd = ["pw-play"]
@@ -1257,30 +1746,35 @@ class AudioHardware:
                 cmd.append(play_path)
                 subprocess.run(cmd, env=env, check=True)
             else:
-                raise AudioHWError("No supported audio player (pw-play, paplay, or aplay) found on system.")
+                raise AudioHWError("No supported audio player (sounddevice, pw-play, paplay, or aplay) found on system.")
 
         try:
             with ReelyRouteMonitor.instance().tx_guard(output_device):
-                if abs(eff_gain - 1.0) > 0.005:
-                    with tempfile.TemporaryDirectory(prefix="reely_txgain_") as td:
-                        scaled_wav = os.path.join(td, "tx_scaled.wav")
-                        with wave.open(wav_path, "rb") as rf:
-                            nch = rf.getnchannels()
-                            sw = rf.getsampwidth()
-                            fr = rf.getframerate()
-                            raw = rf.readframes(rf.getnframes())
-                        if sw == 2 and raw:
-                            scaled_raw = scale_pcm16_bytes(raw, eff_gain)
-                            with wave.open(scaled_wav, "wb") as wf:
-                                wf.setnchannels(nch)
-                                wf.setsampwidth(2)
-                                wf.setframerate(fr)
-                                wf.writeframes(scaled_raw)
-                            _play_file(scaled_wav, False)
-                        else:
-                            _play_file(wav_path, is_vault)
+                if sd is not None:
+                    _play_with_sounddevice(wav_path, eff_gain)
                 else:
-                    _play_file(wav_path, is_vault)
+                    from Reely_Core.Data_Archival.vault_tags import is_nbsc_vault_file
+                    is_vault = is_nbsc_vault_file(wav_path)
+                    if abs(eff_gain - 1.0) > 0.005:
+                        with tempfile.TemporaryDirectory(prefix="reely_txgain_") as td:
+                            scaled_wav = os.path.join(td, "tx_scaled.wav")
+                            with wave.open(wav_path, "rb") as rf:
+                                nch = rf.getnchannels()
+                                sw = rf.getsampwidth()
+                                fr = rf.getframerate()
+                                raw = rf.readframes(rf.getnframes())
+                            if sw == 2 and raw:
+                                scaled_raw = scale_pcm16_bytes(raw, eff_gain)
+                                with wave.open(scaled_wav, "wb") as wf:
+                                    wf.setnchannels(nch)
+                                    wf.setsampwidth(2)
+                                    wf.setframerate(fr)
+                                    wf.writeframes(scaled_raw)
+                                _play_file_cli(scaled_wav, False)
+                            else:
+                                _play_file_cli(wav_path, is_vault)
+                    else:
+                        _play_file_cli(wav_path, is_vault)
 
             print("  ✔ Playback finished successfully!\n")
             return True
@@ -1289,6 +1783,10 @@ class AudioHardware:
             return False
         except subprocess.CalledProcessError as e:
             raise AudioHWError(f"Playback failed (code {e.returncode})")
+        except AudioHWError:
+            raise
+        except Exception as e:
+            raise AudioHWError(f"Playback failed: {e}")
 
     @staticmethod
     def record_from_tape(
@@ -1299,20 +1797,9 @@ class AudioHardware:
         """
         Captures 48 kHz 16-bit mono PCM audio from the specified input device.
 
-         Supports both timed recordings (`duration_sec`) and manual stop via `Ctrl+C`,
-        terminating the underlying recorder gracefully with `SIGINT` / `SIGTERM`
-        so the RIFF WAV header is always finalized cleanly on disk.
-
-        Args:
-            output_wav_path: Destination `.wav` file path.
-            duration_sec: Optional recording duration in seconds (None for manual Ctrl+C).
-            input_device: Target input source dictionary (defaults to active input).
-
-        Returns:
-            Path to the saved `.wav` recording.
-
-        Raises:
-            AudioHWError: If the recording process fails to launch or write audio.
+        Uses `sounddevice` streaming directly with `numpy` arrays across
+        Windows, Linux, and macOS (falling back to Linux CLI recorders only if
+        `sounddevice` is unavailable), finalizing RIFF WAV headers cleanly.
         """
         if not input_device:
             input_device, _ = DeviceManager.get_active_devices()
@@ -1335,6 +1822,59 @@ class AudioHardware:
         print("\nStarting recording in 2 seconds... Press PLAY on your tape deck!")
         time.sleep(2.0)
         print("  🔴 RECORDING IN PROGRESS... (Press Ctrl+C when tape finishes)")
+
+        try:
+            _, deck_out = DeviceManager.get_active_devices()
+        except Exception:
+            deck_out = None
+
+        sd, sd_err = _import_sounddevice()
+        if sd is not None:
+            try:
+                import numpy as np
+
+                dev_idx = _resolve_sd_device_index(input_device, is_input=True, sd_mod=sd)
+                target_frames = int(round(float(duration_sec) * 48000)) if duration_sec else None
+                recorded_frames = 0
+                with ReelyRouteMonitor.instance().tx_guard(deck_out):
+                    with wave.open(output_wav_path, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(48000)
+                        with sd.InputStream(
+                            samplerate=48000,
+                            channels=1,
+                            dtype="int16",
+                            device=dev_idx,
+                            blocksize=2048,
+                        ) as stream:
+                            try:
+                                while True:
+                                    n_want = 2048
+                                    if target_frames is not None:
+                                        rem = target_frames - recorded_frames
+                                        if rem <= 0:
+                                            break
+                                        n_want = min(n_want, rem)
+                                    data, _overflow = stream.read(n_want)
+                                    if data is None or len(data) == 0:
+                                        break
+                                    arr = np.asarray(data, dtype="<i2")
+                                    wf.writeframes(arr.tobytes())
+                                    recorded_frames += len(arr)
+                            except KeyboardInterrupt:
+                                print("\n  ⏹ Stopping recording and finalizing WAV header...")
+                print(f"  ✔ Recording saved: {output_wav_path}\n")
+                return output_wav_path
+            except AudioHWError:
+                raise
+            except Exception as e:
+                raise AudioHWError(f"Recording failed: {e}")
+
+        if not _is_linux():
+            raise AudioHWError(
+                f"sounddevice backend unavailable ({sd_err}). Install it with: pip install sounddevice"
+            )
 
         pw_record = shutil.which("pw-record")
         ffmpeg = shutil.which("ffmpeg")
@@ -1360,12 +1900,8 @@ class AudioHardware:
                 else ["parecord", "--format=s16le", "--rate=48000", "--channels=1", output_wav_path]
             )
         else:
-            raise AudioHWError("No supported audio recorder (pw-record, ffmpeg, or parecord) found on system.")
+            raise AudioHWError("No supported audio recorder (sounddevice, pw-record, ffmpeg, or parecord) found on system.")
 
-        try:
-            _, deck_out = DeviceManager.get_active_devices()
-        except Exception:
-            deck_out = None
         try:
             with ReelyRouteMonitor.instance().tx_guard(deck_out):
                 proc = subprocess.Popen(cmd)
@@ -1402,69 +1938,94 @@ class AudioHardware:
 
         in_name = input_device.get("name", "default")
         in_desc = input_device.get("desc", in_name)
-        pw_target = _resolve_pw_target(input_device)
 
         print(f"\nMonitoring audio signal from: {in_desc}")
         print("Play your cassette tape (or make sound) to see the level meter:")
         print("Press Ctrl+C anytime to stop.\n")
 
-        pw_record = shutil.which("pw-record")
-        ffmpeg = shutil.which("ffmpeg")
+        def _render_peak_bar(peak_val: int) -> None:
+            pct = min(100, int((peak_val / 32767.0) * 100))
+            bars = int(pct / 5)
+            meter = "█" * bars + "░" * (20 - bars)
+            if pct > 40:
+                status = "🔊 Strong Signal (Good)"
+            elif pct > 10:
+                status = "🔉 Moderate Signal"
+            elif pct > 1:
+                status = "🔈 Weak Signal (Turn volume up)"
+            else:
+                status = "🔇 Silence / No Input Detected"
+            print(f"\r  Level: [{meter}] {pct:3d}% | {status}    ", end="", flush=True)
 
-        if pw_record and pw_target != "default":
-            cmd = ["pw-record", "--raw", "--target", pw_target, "--format=s16", "--rate=48000", "--channels=1", "-"]
-        elif ffmpeg and in_name != "default":
-            cmd = ["ffmpeg", "-f", "pulse", "-i", in_name, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]
-        elif pw_record:
-            cmd = ["pw-record", "--raw", "--format=s16", "--rate=48000", "--channels=1", "-"]
-        else:
-            cmd = ["parecord", "--raw", "--format=s16le", "--rate=48000", "--channels=1"]
-
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        chunk_size = 4800 * 2  # 0.1-second window (9,600 bytes at 48 kHz 16-bit mono)
+        sd, sd_err = _import_sounddevice()
         start_time = time.time()
         max_seen = 0
 
-        try:
-            while time.time() - start_time < duration_sec:
-                if proc.stdout is None:
-                    break
-                raw = proc.stdout.read(chunk_size)
-                if not raw or len(raw) < 2:
-                    break
-                usable = len(raw) - (len(raw) % 2)
-                pcm_arr = array.array("h")
-                pcm_arr.frombytes(raw[:usable])
-                if sys.byteorder != "little":
-                    pcm_arr.byteswap()
+        if sd is not None:
+            import numpy as np
 
-                peak = max(max(pcm_arr), -min(pcm_arr)) if pcm_arr else 0
-                if peak > max_seen:
-                    max_seen = peak
-
-                pct = min(100, int((peak / 32767.0) * 100))
-                bars = int(pct / 5)
-                meter = "█" * bars + "░" * (20 - bars)
-
-                if pct > 40:
-                    status = "🔊 Strong Signal (Good)"
-                elif pct > 10:
-                    status = "🔉 Moderate Signal"
-                elif pct > 1:
-                    status = "🔈 Weak Signal (Turn volume up)"
-                else:
-                    status = "🔇 Silence / No Input Detected"
-
-                print(f"\r  Level: [{meter}] {pct:3d}% | {status}    ", end="", flush=True)
-
-        except KeyboardInterrupt:
-            pass
-        finally:
-            proc.terminate()
+            dev_idx = _resolve_sd_device_index(input_device, is_input=True, sd_mod=sd)
             try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+                with sd.InputStream(
+                    samplerate=48000,
+                    channels=1,
+                    dtype="int16",
+                    device=dev_idx,
+                    blocksize=4800,
+                ) as stream:
+                    while time.time() - start_time < duration_sec:
+                        data, _overflow = stream.read(4800)
+                        if data is None or len(data) == 0:
+                            break
+                        peak = int(np.max(np.abs(np.asarray(data, dtype=np.int32))))
+                        if peak > max_seen:
+                            max_seen = peak
+                        _render_peak_bar(peak)
+            except KeyboardInterrupt:
+                pass
+        else:
+            if not _is_linux():
+                raise AudioHWError(
+                    f"sounddevice backend unavailable ({sd_err}). Install it with: pip install sounddevice"
+                )
+            pw_target = _resolve_pw_target(input_device)
+            pw_record = shutil.which("pw-record")
+            ffmpeg = shutil.which("ffmpeg")
+            if pw_record and pw_target != "default":
+                cmd = ["pw-record", "--raw", "--target", pw_target, "--format=s16", "--rate=48000", "--channels=1", "-"]
+            elif ffmpeg and in_name != "default":
+                cmd = ["ffmpeg", "-f", "pulse", "-i", in_name, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]
+            elif pw_record:
+                cmd = ["pw-record", "--raw", "--format=s16", "--rate=48000", "--channels=1", "-"]
+            else:
+                cmd = ["parecord", "--raw", "--format=s16le", "--rate=48000", "--channels=1"]
+
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            chunk_size = 4800 * 2  # 0.1-second window (9,600 bytes at 48 kHz 16-bit mono)
+            try:
+                while time.time() - start_time < duration_sec:
+                    if proc.stdout is None:
+                        break
+                    raw = proc.stdout.read(chunk_size)
+                    if not raw or len(raw) < 2:
+                        break
+                    usable = len(raw) - (len(raw) % 2)
+                    pcm_arr = array.array("h")
+                    pcm_arr.frombytes(raw[:usable])
+                    if sys.byteorder != "little":
+                        pcm_arr.byteswap()
+                    peak = max(max(pcm_arr), -min(pcm_arr)) if pcm_arr else 0
+                    if peak > max_seen:
+                        max_seen = peak
+                    _render_peak_bar(peak)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
         print("\n\nTest Finished.")
         if max_seen > 3000:
@@ -2321,6 +2882,10 @@ class AutoDecodeSquelchDaemon:
         self._use_right_for_mono = False
 
     def _build_capture_cmd(self) -> List[str]:
+        if not _is_linux():
+            raise AudioHWError(
+                "Linux CLI capture tools are unavailable on this platform; install 'sounddevice' (pip install sounddevice)."
+            )
         dev = self.input_device
         if not dev:
             dev, _ = DeviceManager.get_active_devices()
@@ -2352,7 +2917,27 @@ class AutoDecodeSquelchDaemon:
             )
         if arecord:
             return ["arecord", "-f", "S16_LE", "-r", str(self.sample_rate), "-c", str(cap_ch), "-t", "raw", "-"]
-        raise AudioHWError("No supported PCM capture tool found (pw-record, ffmpeg, parecord, or arecord).")
+        raise AudioHWError("No supported PCM capture tool found (sounddevice, pw-record, ffmpeg, parecord, or arecord).")
+
+    def _open_capture_handle(self, cap_ch: int) -> Any:
+        sd, sd_err = _import_sounddevice()
+        if sd is not None:
+            dev = self.input_device
+            if not dev:
+                try:
+                    dev, _ = DeviceManager.get_active_devices()
+                except Exception:
+                    dev = {"id": "default", "name": "default"}
+            blk = max(64, int(self.hop_samples // max(1, cap_ch)))
+            return _SoundDeviceInputAdapter(
+                self.sample_rate, cap_ch, dev, blocksize=blk, sd_mod=sd
+            )
+        if not _is_linux():
+            raise AudioHWError(
+                f"sounddevice backend unavailable ({sd_err}). Install it with: pip install sounddevice"
+            )
+        cmd = self._build_capture_cmd()
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def start(self) -> None:
         """Start the rolling buffer listener and Carrier Detect / Live Scope daemon thread."""
@@ -2402,9 +2987,9 @@ class AutoDecodeSquelchDaemon:
         if self.capture_mode == "manual_feed":
             return
 
-        cmd = self._build_capture_cmd()
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            cap_ch = max(1, int(getattr(self, "_active_capture_channels", 1)))
+            proc = self._open_capture_handle(cap_ch)
             self._proc = proc
             _register_child_proc(proc)
         except Exception as exc:
@@ -2592,8 +3177,7 @@ class AutoDecodeSquelchDaemon:
                 self._active_capture_channels = 1
                 self._emit_status(last_event="Input device rejected 2-ch capture; falling back to mono capture.")
                 try:
-                    cmd = self._build_capture_cmd()
-                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    proc = self._open_capture_handle(1)
                     self._proc = proc
                     _register_child_proc(proc)
                     continue

@@ -73,7 +73,7 @@ class StartupDiagnostics:
       1. Workspace directories & real R/W/Delete permission probing (`export/`, `logs/`, etc.)
       2. Heavy DSP dependency imports (`numpy`, `scipy`, `librosa`, `sid_converter`) + cache warmup
       3. External binary checks (`ffmpeg` & `ffprobe` in PATH + execution test)
-      4. Audio subsystem & I/O stream accessibility (`pactl` sinks/sources + PCM WAV round-trip)
+      4. Audio subsystem & I/O stream accessibility (`sounddevice` cross-platform check with Linux CLI fallback + PCM WAV round-trip)
       5. JSON config & C64 SID LUT sanity validation
     """
 
@@ -312,15 +312,25 @@ class StartupDiagnostics:
     def check_audio_environment(
         cls,
         simulate_error: Optional[str] = None,
+        *,
+        platform_name: Optional[str] = None,
     ) -> Tuple[List[str], List[str], List[str], Dict[str, Any]]:
         """
-        Verify audio playback/recording tools, PipeWire/PulseAudio daemon & sinks/sources,
-        and validate in-memory PCM WAV stream serialization/deserialization.
+        Verify cross-platform audio accessibility via `sounddevice` (checking
+        accessible input & output devices), falling back to Linux CLI tools
+        (`pactl`, `pw-play`/`paplay`/`aplay`, `pw-record`/`parecord`/`arecord`)
+        only on Linux when `sounddevice` is unavailable, plus PCM WAV stream validation.
         """
         fatal: List[str] = []
         warnings: List[str] = []
         summary: List[str] = []
+        plat = (platform_name or sys.platform).lower()
         info: Dict[str, Any] = {
+            "backend": "none",
+            "sounddevice_ok": False,
+            "sounddevice_error": None,
+            "input_devices": 0,
+            "output_devices": 0,
             "pactl_ok": False,
             "sinks": 0,
             "sources": 0,
@@ -331,32 +341,12 @@ class StartupDiagnostics:
 
         if simulate_error == "audio_io":
             fatal.append(
-                "Audio I/O environment unreachable (simulated PipeWire/PulseAudio disconnect: "
-                "no active playback sinks or capture sources accessible)."
+                "Audio I/O environment unreachable (simulated audio disconnect: "
+                "no active playback outputs or capture inputs accessible)."
             )
             return fatal, warnings, summary, info
 
-        play_tools = [t for t in ("pw-play", "paplay", "aplay") if shutil.which(t)]
-        rec_tools = [t for t in ("pw-record", "parecord", "arecord") if shutil.which(t)]
-        info["playback_tools"] = play_tools
-        info["record_tools"] = rec_tools
-
-        pactl_bin = shutil.which("pactl")
-        if pactl_bin:
-            try:
-                p_info = subprocess.run([pactl_bin, "info"], capture_output=True, text=True, timeout=4)
-                if p_info.returncode == 0:
-                    info["pactl_ok"] = True
-                    p_sinks = subprocess.run([pactl_bin, "list", "short", "sinks"], capture_output=True, text=True, timeout=4)
-                    p_srcs = subprocess.run([pactl_bin, "list", "short", "sources"], capture_output=True, text=True, timeout=4)
-                    sinks = [ln for ln in (p_sinks.stdout or "").splitlines() if ln.strip()]
-                    srcs = [ln for ln in (p_srcs.stdout or "").splitlines() if ln.strip()]
-                    info["sinks"] = len(sinks)
-                    info["sources"] = len(srcs)
-            except (OSError, subprocess.SubprocessError) as exc:
-                warnings.append(f"PipeWire/PulseAudio query issue (`pactl`): {exc}")
-
-        # In-memory 48 kHz stereo/mono PCM WAV stream write + read verification
+        # In-memory 48 kHz mono PCM WAV stream write + read verification
         try:
             buf = io.BytesIO()
             with wave.open(buf, "wb") as wf:
@@ -371,25 +361,107 @@ class StartupDiagnostics:
         except Exception as exc:
             fatal.append(f"In-memory PCM WAV stream validation failed: {exc}")
 
-        if not play_tools and not rec_tools and not info["pactl_ok"]:
-            fatal.append(
-                "No accessible audio output or input stream drivers found "
-                "(missing PipeWire/PulseAudio `pactl` and ALSA/Pulse CLI players/recorders)."
-            )
-        elif info["pactl_ok"] and info["sinks"] == 0 and not play_tools:
-            fatal.append("Audio daemon is running but reports 0 output sinks and no fallback player.")
-        else:
-            if not play_tools:
-                warnings.append("No native playback binary (`pw-play`/`paplay`/`aplay`) detected in PATH.")
-            if not rec_tools:
-                warnings.append("No native recording binary (`pw-record`/`parecord`/`arecord`) detected in PATH.")
-            if info["pactl_ok"] and info["sources"] == 0:
-                warnings.append("No active audio capture sources detected; cassette deck recording may require input routing.")
-            summary.append(
-                f"[PASS] Audio environment checked (PipeWire/Pulse={'OK' if info['pactl_ok'] else 'Fallback'}, "
-                f"Sinks={info['sinks']}, Sources={info['sources']}, Players={play_tools or ['none']}, PCM=OK)."
-            )
+        # 1. Primary cross-platform backend: sounddevice (PortAudio)
+        sd_mod = None
+        sd_err: Optional[str] = None
+        try:
+            import sounddevice as sd_mod  # type: ignore
+        except Exception as exc:
+            sd_mod = None
+            sd_err = str(exc)
+            info["sounddevice_error"] = sd_err
 
+        if sd_mod is not None:
+            try:
+                devices = list(sd_mod.query_devices())
+                n_in = sum(1 for d in devices if int(d.get("max_input_channels", 0) or 0) > 0)
+                n_out = sum(1 for d in devices if int(d.get("max_output_channels", 0) or 0) > 0)
+                info["sounddevice_ok"] = True
+                info["backend"] = "sounddevice"
+                info["input_devices"] = n_in
+                info["output_devices"] = n_out
+                info["sources"] = n_in
+                info["sinks"] = n_out
+
+                if n_out == 0 and n_in == 0:
+                    fatal.append(
+                        "No accessible audio output or input devices found via `sounddevice`. "
+                        "Connect/enable an audio output and input device, then retry."
+                    )
+                elif n_out == 0:
+                    fatal.append(
+                        "No accessible audio output devices found via `sounddevice`."
+                    )
+                else:
+                    if n_in == 0:
+                        warnings.append(
+                            "No accessible audio input devices found via `sounddevice`; "
+                            "cassette recording requires an input device."
+                        )
+                    summary.append(
+                        f"[PASS] Audio environment checked (Backend=sounddevice, "
+                        f"Outputs={n_out}, Inputs={n_in}, PCM={'OK' if info['pcm_stream_ok'] else 'ERR'})."
+                    )
+                return fatal, warnings, summary, info
+            except Exception as exc:
+                sd_err = str(exc)
+                info["sounddevice_error"] = sd_err
+
+        # 2. Linux-only CLI fallback if sounddevice is missing or failed to query PortAudio
+        if plat.startswith("linux"):
+            play_tools = [t for t in ("pw-play", "paplay", "aplay") if shutil.which(t)]
+            rec_tools = [t for t in ("pw-record", "parecord", "arecord") if shutil.which(t)]
+            info["playback_tools"] = play_tools
+            info["record_tools"] = rec_tools
+
+            pactl_bin = shutil.which("pactl")
+            if pactl_bin:
+                try:
+                    p_info = subprocess.run([pactl_bin, "info"], capture_output=True, text=True, timeout=4)
+                    if p_info.returncode == 0:
+                        info["pactl_ok"] = True
+                        p_sinks = subprocess.run([pactl_bin, "list", "short", "sinks"], capture_output=True, text=True, timeout=4)
+                        p_srcs = subprocess.run([pactl_bin, "list", "short", "sources"], capture_output=True, text=True, timeout=4)
+                        sinks = [ln for ln in (p_sinks.stdout or "").splitlines() if ln.strip()]
+                        srcs = [ln for ln in (p_srcs.stdout or "").splitlines() if ln.strip()]
+                        info["sinks"] = len(sinks)
+                        info["sources"] = len(srcs)
+                        info["output_devices"] = len(sinks)
+                        info["input_devices"] = len(srcs)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    warnings.append(f"PipeWire/PulseAudio query issue (`pactl`): {exc}")
+
+            if not play_tools and not rec_tools and not info["pactl_ok"]:
+                fatal.append(
+                    "No accessible audio backend found. Install the recommended cross-platform "
+                    "package (`pip install sounddevice`) or ensure PipeWire/PulseAudio tools are available."
+                )
+            elif info["pactl_ok"] and info["sinks"] == 0 and not play_tools:
+                fatal.append("Audio daemon is running but reports 0 output sinks and no fallback player.")
+            else:
+                info["backend"] = "linux_cli_fallback"
+                warnings.append(
+                    "Python package `sounddevice` not active; using Linux CLI audio fallback "
+                    "(install with: pip install sounddevice)."
+                )
+                if not play_tools:
+                    warnings.append("No native playback binary (`pw-play`/`paplay`/`aplay`) detected in PATH.")
+                if not rec_tools:
+                    warnings.append("No native recording binary (`pw-record`/`parecord`/`arecord`) detected in PATH.")
+                if info["pactl_ok"] and info["sources"] == 0:
+                    warnings.append("No active audio capture sources detected; cassette deck recording may require input routing.")
+                summary.append(
+                    f"[PASS] Audio environment checked (Backend=linux_cli_fallback, "
+                    f"Sinks={info['sinks']}, Sources={info['sources']}, Players={play_tools or ['none']}, PCM=OK)."
+                )
+            return fatal, warnings, summary, info
+
+        # 3. Non-Linux (Windows / macOS): require sounddevice cleanly without checking Linux CLI binaries
+        fatal.append(
+            f"Cross-platform audio backend `sounddevice` is unavailable"
+            f"{f' ({sd_err})' if sd_err else ''}. "
+            "Install it with: pip install sounddevice"
+        )
         return fatal, warnings, summary, info
 
     @classmethod
@@ -464,7 +536,7 @@ class StartupDiagnostics:
             summary.extend(s_ff)
             details["ffmpeg"] = d_ff
 
-            emit(78, "Verifying Audio Environment...", "Inspecting PipeWire/PulseAudio sinks, sources & PCM stream...")
+            emit(78, "Verifying Audio Environment...", "Inspecting sounddevice endpoints & PCM audio stream...")
             f_aud, w_aud, s_aud, d_aud = cls.check_audio_environment(simulate_error=simulate_error)
             fatal.extend(f_aud)
             warnings.extend(w_aud)
