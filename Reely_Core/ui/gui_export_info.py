@@ -17,6 +17,7 @@ from Reely_Core.core.file_io import (
     default_external_export_dir as _core_default_external_export_dir,
     export_file_to_destination as _core_export_file_to_destination,
     is_nbsc_vault_filename as _core_is_nbsc_vault_filename,
+    open_path_in_os,
 )
 
 from Reely_Core.core.packet_registry import is_packet_enabled_in_config
@@ -535,10 +536,20 @@ def build_tk_export_page(
             set_status(err)
             return None
 
+    def _open_output_folder() -> bool:
+        target_dir = dest_var.get().strip() or default_export_dir()
+        ok, detail = open_path_in_os(target_dir, create_dir=True)
+        set_status(f"Opened output folder: {detail}" if ok else f"Could not open folder: {detail}")
+        return ok
+
     file_lb.bind("<<ListboxSelect>>", _update_preview)
+    dest_entry.bind("<KeyRelease>", _update_preview)
+    dest_entry.bind("<FocusOut>", _update_preview)
     ribbon = make_tk_ribbon(parent_page)
     ttk.Button(ribbon, text="Export Playable .wav", command=export_selected).pack(side="left", padx=(0, 6))
-    ttk.Button(ribbon, text="Refresh Vault List", style="Secondary.TButton", command=refresh_files).pack(side="left")
+    ttk.Button(ribbon, text="Refresh Vault List", style="Secondary.TButton", command=refresh_files).pack(side="left", padx=(0, 6))
+    btn_open_out = ttk.Button(ribbon, text="Open Output Folder", style="Secondary.TButton", command=_open_output_folder)
+    btn_open_out.pack(side="left")
     ttk.Label(parent_page, textvariable=result_var, style="Muted.TLabel", wraplength=700).pack(anchor="w", pady=4)
 
     refresh_files()
@@ -547,6 +558,8 @@ def build_tk_export_page(
         "get_dest_dir": lambda: dest_var.get().strip() or default_export_dir(),
         "set_dest_dir": lambda p: (dest_var.set(os.path.abspath(os.path.expanduser(p or default_export_dir()))), _update_preview()),
         "export_selected": export_selected,
+        "open_output_folder": _open_output_folder,
+        "widgets": {"btn_open_out": btn_open_out},
     }
 
 

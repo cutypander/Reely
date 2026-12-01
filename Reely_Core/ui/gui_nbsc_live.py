@@ -60,7 +60,9 @@ except ImportError:
         return {}
 from Reely_Core.ui.gui_file_io import (
     open_gtk4_export_dialog,
+    open_tk_export_dialog,
     run_packet_import_flow,
+    run_tk_packet_import_flow,
 )
 
 
@@ -849,6 +851,7 @@ def build_tk_nbsc_live_page(
     toggle_global_dcd_cb: Callable[[], None],
     alive_flag: Dict[str, bool],
     root: Any,
+    refresh_global_cb: Optional[Callable[[], None]] = None,
     bg_input: str = "#121216",
     fg_main: str = "#f4f4f5",
     fg_muted: str = "#a1a1aa",
@@ -969,6 +972,55 @@ def build_tk_nbsc_live_page(
         paths = ui_state["wav_paths"]
         return paths[idx] if 0 <= idx < len(paths) else ""
 
+    def _on_tk_live_import_wav() -> None:
+        def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
+            refresh_wavs()
+            if refresh_global_cb is not None:
+                refresh_global_cb()
+            if copied:
+                first_rp = os.path.realpath(copied[0])
+                for idx_w, cand in enumerate(ui_state.get("wav_paths", [])):
+                    if os.path.realpath(cand) == first_rp:
+                        wav_combo.current(idx_w)
+                        break
+                names = ", ".join(os.path.basename(p) for p in copied)
+                set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
+                append_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
+            elif errors:
+                set_status(f"WAV import failed: {errors[0][1]}")
+
+        run_tk_packet_import_flow(
+            root,
+            title="Import NBSC+ Cassette WAV for Live Receiver",
+            dest_dir=app.received_dir,
+            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            multiple=True,
+            on_done=_done,
+        )
+
+    def _on_tk_live_export_wav() -> None:
+        target = _sel_wav()
+        if not target or not os.path.isfile(target):
+            target = find_latest_file_in_dirs(
+                [getattr(app, "export_videos_dir", ""), app.export_dir, app.received_dir],
+                (".wav",),
+            ) or ""
+        if not target or not os.path.isfile(target):
+            set_status("No NBSC+ WAV file found to export.")
+            return
+        open_tk_export_dialog(
+            root,
+            src_path=target,
+            title="Export Playable NBSC+ WAV",
+            clean_nbsc_name=True,
+            filters=[("WAV Audio", ["*.wav"])],
+            on_exported=lambda dst: (
+                set_status(f"Exported playable WAV -> {dst}"),
+                append_log(f"\n[EXPORT] Playable WAV saved: {dst}\n"),
+            ),
+            on_error=lambda err: set_status(f"WAV export failed: {err}"),
+        )
+
     ttk.Button(
         ribbon2,
         text="Stream WAV Live",
@@ -979,7 +1031,18 @@ def build_tk_nbsc_live_page(
         text="Simulate DCD Auto-Open",
         style="Secondary.TButton",
         command=lambda: ctrl.start_wav_live_playback(_sel_wav(), sim_profile=tk_sim_var.get(), via_dcd_test=True),
-    ).pack(side="left")
+    ).pack(side="left", padx=(0, 6))
+    btn_live_imp = ttk.Button(ribbon2, text="Import WAV...", style="Secondary.TButton", command=_on_tk_live_import_wav)
+    btn_live_imp.pack(side="left", padx=(0, 6))
+    btn_live_exp = ttk.Button(ribbon2, text="Export Playable .wav...", style="Secondary.TButton", command=_on_tk_live_export_wav)
+    btn_live_exp.pack(side="left", padx=(0, 6))
+    btn_live_ref = ttk.Button(
+        ribbon2,
+        text="Refresh WAVs",
+        style="Secondary.TButton",
+        command=lambda: (refresh_wavs(), refresh_global_cb() if refresh_global_cb is not None else None, set_status("Refreshed Live NBSC+ WAV list.")),
+    )
+    btn_live_ref.pack(side="left")
 
     def _render_tk_frame(frame: Any) -> None:
         w = int(frame.width)
@@ -1075,4 +1138,9 @@ def build_tk_nbsc_live_page(
         "set_dcd_button_armed": lambda armed: tk_dcd_var.set(
             "Disarm Live DCD" if armed else "Arm / Toggle Live DCD"
         ),
+        "widgets": {
+            "btn_import_wav": btn_live_imp,
+            "btn_export_wav": btn_live_exp,
+            "btn_refresh_wavs": btn_live_ref,
+        },
     }

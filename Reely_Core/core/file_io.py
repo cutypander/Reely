@@ -9,6 +9,10 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
+import sys
+import webbrowser
+from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 VAULT_MARKER = ".wav.NBSC_plus"
@@ -311,3 +315,47 @@ def find_latest_file_in_dirs(
                 best_path = full
 
     return best_path
+
+
+def open_path_in_os(
+    path: str,
+    *,
+    platform_name: Optional[str] = None,
+    create_dir: bool = True,
+) -> Tuple[bool, str]:
+    """Open a local folder or file in the host OS file manager cross-platform."""
+    raw = str(path or "").strip()
+    if not raw:
+        return False, "No path specified."
+    target = os.path.abspath(os.path.expanduser(raw))
+    if create_dir and not os.path.exists(target) and not os.path.splitext(target)[1]:
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as exc:
+            return False, str(exc)
+    if not os.path.exists(target):
+        return False, f"Path not found: {target}"
+
+    plat = (platform_name or sys.platform).lower()
+    try:
+        if plat.startswith("win"):
+            startfile = getattr(os, "startfile", None)
+            if callable(startfile):
+                startfile(target)
+                return True, target
+            if shutil.which("explorer"):
+                subprocess.Popen(["explorer", target])
+                return True, target
+            webbrowser.open(Path(target).as_uri())
+            return True, target
+        if plat == "darwin":
+            subprocess.Popen(["open", target])
+            return True, target
+        xdg = shutil.which("xdg-open")
+        if xdg:
+            subprocess.Popen([xdg, target])
+            return True, target
+        webbrowser.open(Path(target).as_uri())
+        return True, target
+    except Exception as exc:
+        return False, str(exc)

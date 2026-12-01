@@ -151,7 +151,10 @@ from Reely_Core.core.file_io import (
 )
 from Reely_Core.ui.gui_file_io import (
     open_gtk4_export_dialog,
+    open_path_in_os,
+    open_tk_export_dialog,
     run_packet_import_flow,
+    run_tk_packet_import_flow,
 )
 try:
     if not is_packet_enabled_in_config("Data_Archival"):
@@ -2261,6 +2264,9 @@ def build_tk_video_encoding_page(
     make_tk_ribbon: Callable[..., Any],
     get_profile_key: Callable[[], str],
     set_status: Callable[[str], None],
+    parent_window: Any = None,
+    append_log: Optional[Callable[[str], None]] = None,
+    refresh_global_cb: Optional[Callable[[], None]] = None,
     initial_override: bool = False,
     bg_input: str = "#16161a",
     fg_main: str = "#f5f5f7",
@@ -2332,7 +2338,16 @@ def build_tk_video_encoding_page(
     )
     tk_cap_badge.pack(side="right")
 
-    ttk.Label(parent_page, text="Source Video / Image in 'Convert/':", style="Card.TLabel").pack(anchor="w")
+    src_hdr_row = ttk.Frame(parent_page, style="Card.TFrame")
+    src_hdr_row.pack(fill="x", pady=(2, 1))
+    ttk.Label(src_hdr_row, text="Source Video / Image in 'Convert/':", style="Card.TLabel").pack(side="left")
+    btn_open_out = ttk.Button(src_hdr_row, text="Open Output Folder", style="Secondary.TButton")
+    btn_open_out.pack(side="right", padx=(4, 0))
+    btn_refresh_media = ttk.Button(src_hdr_row, text="Refresh Convert/", style="Secondary.TButton")
+    btn_refresh_media.pack(side="right", padx=(4, 0))
+    btn_imp_media = ttk.Button(src_hdr_row, text="Import Media...", style="Secondary.TButton")
+    btn_imp_media.pack(side="right")
+
     src_list = tk.Listbox(
         parent_page, height=3, bg=bg_input, fg=fg_main,
         selectbackground=accent, selectforeground="#ffffff", relief="flat",
@@ -2358,7 +2373,12 @@ def build_tk_video_encoding_page(
         "bg": bg_input,
         "fg": fg_main,
         "insertbackground": fg_main,
-        "buttonbackground": "#1c1c22",
+        "buttonbackground": "#27272e",
+        "disabledbackground": "#141418",
+        "disabledforeground": "#71717a",
+        "readonlybackground": bg_input,
+        "selectbackground": "#b91c1c",
+        "selectforeground": "#ffffff",
         "relief": "flat",
         "bd": 0,
         "highlightthickness": 1,
@@ -2401,7 +2421,8 @@ def build_tk_video_encoding_page(
     ch_combo.pack(side="left", padx=(0, 10))
 
     override_var = tk.BooleanVar(value=eff_init_override)
-    ttk.Checkbutton(row_free, text="Override Limits", style="Sub.TCheckbutton", variable=override_var).pack(side="left")
+    override_chk_tk = ttk.Checkbutton(row_free, text="Override Limits", style="Sub.TCheckbutton", variable=override_var)
+    override_chk_tk.pack(side="left")
 
     # Bandwidth Range [Low Hz] – [High Hz]
     row_bw = ttk.Frame(parent_page, style="Card.TFrame")
@@ -2436,21 +2457,25 @@ def build_tk_video_encoding_page(
     preset_combo = ttk.Combobox(row_preset, textvariable=preset_var, values=[], state="readonly", width=36)
     preset_combo.pack(side="left", padx=(0, 8))
     color_var = tk.BooleanVar(value=bool(saved_prefs.get("color", True)))
-    ttk.Checkbutton(row_preset, text="NTSC Color", style="Sub.TCheckbutton", variable=color_var).pack(side="left", padx=(0, 6))
+    color_chk_tk = ttk.Checkbutton(row_preset, text="NTSC Color", style="Sub.TCheckbutton", variable=color_var)
+    color_chk_tk.pack(side="left", padx=(0, 6))
     autocrop_var = tk.BooleanVar(value=bool(saved_prefs.get("auto_crop_black_bars", False)))
-    ttk.Checkbutton(row_preset, text="Auto-Crop", style="Sub.TCheckbutton", variable=autocrop_var).pack(side="left", padx=(0, 6))
+    autocrop_chk_tk = ttk.Checkbutton(row_preset, text="Auto-Crop", style="Sub.TCheckbutton", variable=autocrop_var)
+    autocrop_chk_tk.pack(side="left", padx=(0, 6))
     autorot_var = tk.BooleanVar(value=bool(saved_prefs.get("auto_rotate_vertical", True)))
-    ttk.Checkbutton(row_preset, text="Auto-Rotate 9:16", style="Sub.TCheckbutton", variable=autorot_var).pack(side="left")
+    autorot_chk_tk = ttk.Checkbutton(row_preset, text="Auto-Rotate 9:16", style="Sub.TCheckbutton", variable=autorot_var)
+    autorot_chk_tk.pack(side="left")
 
     row_movie = ttk.Frame(parent_page, style="Card.TFrame")
     row_movie.pack(fill="x", pady=2)
     movie_mode_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_mode", False)))
-    ttk.Checkbutton(
+    movie_mode_chk_tk = ttk.Checkbutton(
         row_movie,
         text="Movie Mode (Lookahead + ROI Checkerboard)",
         style="Sub.TCheckbutton",
         variable=movie_mode_var,
-    ).pack(side="left", padx=(0, 8))
+    )
+    movie_mode_chk_tk.pack(side="left", padx=(0, 8))
     movie_ch2_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_detail_ch2", False)))
     movie_ch2_chk_tk = ttk.Checkbutton(
         row_movie,
@@ -2461,12 +2486,13 @@ def build_tk_video_encoding_page(
     movie_ch2_chk_tk.pack(side="left", padx=(0, 8))
     movie_ch2_chk_tk.configure(state="normal" if movie_mode_var.get() else "disabled")
     movie_restore_dar_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_restore_dar", True)))
-    ttk.Checkbutton(
+    movie_restore_dar_chk_tk = ttk.Checkbutton(
         row_movie,
         text="Restore DAR on Decode (Bicubic Vertical)",
         style="Sub.TCheckbutton",
         variable=movie_restore_dar_var,
-    ).pack(side="left")
+    )
+    movie_restore_dar_chk_tk.pack(side="left")
 
     row_movie_res = ttk.Frame(parent_page, style="Card.TFrame")
     row_movie_res.pack(fill="x", pady=2)
@@ -2485,12 +2511,14 @@ def build_tk_video_encoding_page(
     row_sync.pack(fill="x", pady=2)
     ttk.Label(row_sync, text="Tape Sim:", style="Card.TLabel").pack(side="left", padx=(0, 4))
     sim_var = tk.StringVar(value=str(saved_prefs.get("tape_sim_profile", "clean")))
-    ttk.Combobox(row_sync, textvariable=sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=18).pack(side="left", padx=(0, 8))
+    sim_combo = ttk.Combobox(row_sync, textvariable=sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=18)
+    sim_combo.pack(side="left", padx=(0, 8))
     ttk.Label(row_sync, text="Target:", style="Card.TLabel").pack(side="left", padx=(0, 4))
     mode_var = tk.StringVar(
         value=str(saved_prefs.get("encoding_mode", init_prof.encoding_target_mode if init_prof.encoding_target_mode in ENCODING_MODE_KEYS else init_tier.default_encoding_mode))
     )
-    ttk.Combobox(row_sync, textvariable=mode_var, values=list(ENCODING_MODE_KEYS), state="readonly", width=11).pack(side="left", padx=(0, 8))
+    mode_combo = ttk.Combobox(row_sync, textvariable=mode_var, values=list(ENCODING_MODE_KEYS), state="readonly", width=11)
+    mode_combo.pack(side="left", padx=(0, 8))
 
     ttk.Label(row_sync, text="H-Sync:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     hs_var = tk.IntVar(value=int(saved_prefs.get("hs_samples", init_tier.default_hs_samples)))
@@ -2584,8 +2612,33 @@ def build_tk_video_encoding_page(
     wav_combo.pack(side="left", fill="x", expand=True, padx=(0, 6))
     btn_decode = ttk.Button(wav_row, text="Decode -> .mp4", style="Secondary.TButton")
     btn_decode.pack(side="left")
+
+    dec_io_row = ttk.Frame(parent_page, style="Card.TFrame")
+    dec_io_row.pack(fill="x", pady=(1, 3))
+    btn_imp_wav = ttk.Button(dec_io_row, text="Import WAV...", style="Secondary.TButton")
+    btn_imp_wav.pack(side="left", padx=(0, 6))
+    btn_exp_wav = ttk.Button(dec_io_row, text="Export Playable .wav...", style="Secondary.TButton")
+    btn_exp_wav.pack(side="left", padx=(0, 6))
+    btn_exp_mp4 = ttk.Button(dec_io_row, text="Export Decoded .mp4...", style="Secondary.TButton")
+    btn_exp_mp4.pack(side="left", padx=(0, 6))
+    btn_open_fmt = ttk.Button(dec_io_row, text="Open Formatted Folder", style="Secondary.TButton")
+    btn_open_fmt.pack(side="left")
+
     wav_hint_var = tk.StringVar(value="")
     ttk.Label(parent_page, textvariable=wav_hint_var, style="Muted.TLabel", wraplength=740).pack(anchor="w", pady=(0, 2))
+
+    def _tk_combo_index(combo: Any, var: Any, values: Sequence[str]) -> int:
+        try:
+            idx = int(combo.current())
+            if 0 <= idx < len(values):
+                return idx
+        except Exception:
+            pass
+        val = str(var.get() or "")
+        for i, item in enumerate(values):
+            if str(item) == val:
+                return i
+        return -1
 
     def _selected_src_media() -> str:
         sel = src_list.curselection()
@@ -2602,10 +2655,18 @@ def build_tk_video_encoding_page(
         return vids[0] if vids else ""
 
     def _selected_wav() -> str:
-        idx = wav_combo.current()
         wavs = state.get("wavs", [])
+        try:
+            idx = int(wav_combo.current())
+        except Exception:
+            idx = -1
         if 0 <= idx < len(wavs):
             return wavs[idx]
+        lbl_now = str(wav_var.get() or "")
+        if lbl_now and wavs:
+            for w in wavs:
+                if format_vault_display_label(w) == lbl_now:
+                    return w
         return wavs[0] if wavs else ""
 
     def _persist_tk_prefs() -> None:
@@ -2731,6 +2792,11 @@ def build_tk_video_encoding_page(
 
             is_mov_dar = bool(movie_restore_dar_var.get())
             is_mov_custom = bool(state["movie_res_mode"] == "custom")
+            if is_mov_on:
+                autocrop_var.set(True)
+                autocrop_chk_tk.configure(state="disabled")
+            else:
+                autocrop_chk_tk.configure(state="normal")
             movie_ch2_chk_tk.configure(state="normal" if is_mov_on else "disabled")
             movie_res_combo.configure(state="readonly" if is_mov_on else "disabled")
             width_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
@@ -2956,7 +3022,14 @@ def build_tk_video_encoding_page(
             mode_var.set(enc_m)
         _update_policy_ui(repopulate=True)
 
-    tape_combo.bind("<<ComboboxSelected>>", lambda _e: set_tape_type(tape_label_to_key.get(tape_var.get(), "type_i")))
+    def _on_tk_tape_sel(_e: Any) -> None:
+        tk_key = tape_label_to_key.get(tape_var.get())
+        if tk_key is None:
+            idx = _tk_combo_index(tape_combo, tape_var, [TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER])
+            tk_key = TAPE_TIER_ORDER[idx] if 0 <= idx < len(TAPE_TIER_ORDER) else "type_i"
+        set_tape_type(tk_key)
+
+    tape_combo.bind("<<ComboboxSelected>>", _on_tk_tape_sel)
     btn_mode_vbi.configure(command=lambda: set_audio_mode("vbi_video_first"))
     btn_mode_split.configure(command=lambda: set_audio_mode("channel_split_music_first"))
     btn_reset_tk.configure(command=reset_to_defaults_tk)
@@ -2978,7 +3051,8 @@ def build_tk_video_encoding_page(
     def _on_tk_preset(_e: Any) -> None:
         if state["syncing"]:
             return
-        idx = preset_combo.current()
+        vals = list(preset_combo["values"] or [])
+        idx = _tk_combo_index(preset_combo, preset_var, vals)
         if 1 <= idx <= len(PRESET_ORDER):
             set_preset(PRESET_ORDER[idx - 1])
         else:
@@ -2988,7 +3062,8 @@ def build_tk_video_encoding_page(
     def _on_tk_vbi(_e: Any) -> None:
         if state["syncing"]:
             return
-        idx = vbi_combo.current()
+        vals = list(vbi_combo["values"] or [])
+        idx = _tk_combo_index(vbi_combo, vbi_var, vals)
         if state.get("vbi_dd_is_movie", False):
             if 0 <= idx < len(MOVIE_AUDIO_ORDER):
                 state["movie_audio_mode"] = MOVIE_AUDIO_ORDER[idx]
@@ -3003,22 +3078,187 @@ def build_tk_video_encoding_page(
         is_on = bool(movie_mode_var.get())
         was_on = bool(state.get("prev_movie_mode", False))
         state["prev_movie_mode"] = is_on
-        if is_on and not was_on:
+        if is_on:
             state["syncing"] = True
             try:
                 autocrop_var.set(True)
-                if not state["override"] and int(porch_var.get()) < 5:
+                if not was_on and not state["override"] and _safe_tk_int(porch_var, 6) < 5:
                     porch_var.set(5)
             finally:
                 state["syncing"] = False
         _update_policy_ui(repopulate=True)
 
+    def _on_tk_autocrop_changed(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        if bool(movie_mode_var.get()) and not bool(autocrop_var.get()):
+            state["syncing"] = True
+            try:
+                autocrop_var.set(True)
+            finally:
+                state["syncing"] = False
+        _update_policy_ui(repopulate=False)
+
     def _on_tk_movie_res(_e: Any) -> None:
         if state["syncing"]:
             return
-        idx = movie_res_combo.current()
+        vals = [MOVIE_RES_LABELS[k] for k in MOVIE_RES_ORDER]
+        idx = _tk_combo_index(movie_res_combo, movie_res_var, vals)
         state["movie_res_mode"] = MOVIE_RES_ORDER[idx] if 0 <= idx < len(MOVIE_RES_ORDER) else "auto"
         _update_policy_ui(repopulate=False)
+
+    def _emit_io_log(msg: str) -> None:
+        if append_log is not None:
+            append_log(msg)
+
+    def _refresh_after_io() -> None:
+        refresh_media()
+        if refresh_global_cb is not None:
+            refresh_global_cb()
+
+    def _on_tk_import_media() -> Tuple[List[str], List[Tuple[str, str]]]:
+        def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
+            _refresh_after_io()
+            if copied:
+                first_rp = os.path.realpath(copied[0])
+                for idx_m, cand in enumerate(state.get("media", [])):
+                    if os.path.realpath(cand) == first_rp:
+                        try:
+                            src_list.selection_clear(0, "end")
+                        except Exception:
+                            pass
+                        src_list.selection_set(idx_m)
+                        break
+                names = ", ".join(os.path.basename(p) for p in copied)
+                set_status(f"Imported {len(copied)} media file(s): {names}")
+                _emit_io_log(f"\n[IMPORT] Added to Convert/: {names}\n")
+            elif errors:
+                set_status(f"Media import failed: {errors[0][1]}")
+
+        return run_tk_packet_import_flow(
+            parent_window,
+            title="Import Source Video or Image (NBSC+)",
+            convert_root=app.to_convert_dir,
+            allowed_subdirs=("Video", "Images"),
+            fallback_subdir="Video",
+            filters=[
+                (
+                    "Video & Image Files",
+                    ["*.mp4", "*.mkv", "*.avi", "*.mov", "*.webm", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp", "*.gif"],
+                )
+            ],
+            multiple=True,
+            on_done=_done,
+        )
+
+    def _on_tk_import_wav() -> Tuple[List[str], List[Tuple[str, str]]]:
+        def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
+            _refresh_after_io()
+            if copied:
+                first_rp = os.path.realpath(copied[0])
+                for idx_w, cand in enumerate(state.get("wavs", [])):
+                    if os.path.realpath(cand) == first_rp:
+                        wav_combo.current(idx_w)
+                        _on_tk_wav_sel(None)
+                        break
+                names = ", ".join(os.path.basename(p) for p in copied)
+                set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
+                _emit_io_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
+            elif errors:
+                set_status(f"WAV import failed: {errors[0][1]}")
+
+        return run_tk_packet_import_flow(
+            parent_window,
+            title="Import NBSC+ Cassette WAV",
+            dest_dir=app.received_dir,
+            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            multiple=True,
+            on_done=_done,
+        )
+
+    def _on_tk_export_wav() -> Optional[str]:
+        target = _selected_wav()
+        if not target or not os.path.isfile(target):
+            target = find_latest_file_in_dirs(
+                [getattr(app, "export_videos_dir", ""), app.export_dir, app.received_dir],
+                (".wav",),
+            ) or ""
+        if not target or not os.path.isfile(target):
+            set_status("No NBSC+ WAV file found to export.")
+            return None
+        return open_tk_export_dialog(
+            parent_window,
+            src_path=target,
+            title="Export Playable NBSC+ WAV",
+            clean_nbsc_name=True,
+            filters=[("WAV Audio", ["*.wav"])],
+            on_exported=lambda dst: (
+                set_status(f"Exported playable WAV -> {dst}"),
+                _emit_io_log(f"\n[EXPORT] Playable WAV saved: {dst}\n"),
+            ),
+            on_error=lambda err: set_status(f"WAV export failed: {err}"),
+        )
+
+    def _on_tk_export_mp4() -> Optional[str]:
+        sel_wav = _selected_wav()
+        search_dirs = [
+            getattr(app, "formatted_video_dir", ""),
+            app.converted_dir,
+            getattr(app, "export_videos_dir", ""),
+            app.export_dir,
+        ]
+        target = None
+        if sel_wav:
+            stem = strip_vault_suffix(os.path.basename(sel_wav))
+            if stem:
+                target = find_latest_file_in_dirs(search_dirs, (".mp4",), contains_any=(stem,))
+        if not target:
+            target = find_latest_file_in_dirs(search_dirs, (".mp4",))
+        if not target or not os.path.isfile(target):
+            set_status("No decoded or processed .mp4 file found to export.")
+            return None
+        return open_tk_export_dialog(
+            parent_window,
+            src_path=target,
+            title="Export NBSC+ MP4 Video",
+            clean_nbsc_name=False,
+            filters=[("MP4 Video", ["*.mp4"])],
+            on_exported=lambda dst: (
+                set_status(f"Exported MP4 -> {dst}"),
+                _emit_io_log(f"\n[EXPORT] MP4 saved: {dst}\n"),
+            ),
+            on_error=lambda err: set_status(f"MP4 export failed: {err}"),
+        )
+
+    def _on_tk_open_output_folder() -> bool:
+        out_dir = getattr(app, "export_videos_dir", "") or app.export_dir
+        ok, detail = open_path_in_os(out_dir, create_dir=True)
+        set_status(f"Opened output folder: {detail}" if ok else f"Could not open output folder: {detail}")
+        return ok
+
+    def _on_tk_open_formatted_folder() -> bool:
+        fmt_dir = getattr(app, "formatted_video_dir", "") or app.converted_dir
+        ok, detail = open_path_in_os(fmt_dir, create_dir=True)
+        set_status(f"Opened formatted folder: {detail}" if ok else f"Could not open formatted folder: {detail}")
+        return ok
+
+    def _on_tk_param_change(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        _update_policy_ui(repopulate=False)
+
+    def _on_tk_param_repop(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        _update_policy_ui(repopulate=True)
+
+    btn_imp_media.configure(command=_on_tk_import_media)
+    btn_refresh_media.configure(command=lambda: (_refresh_after_io(), set_status("Refreshed Convert/ & WAV lists.")))
+    btn_open_out.configure(command=_on_tk_open_output_folder)
+    btn_imp_wav.configure(command=_on_tk_import_wav)
+    btn_exp_wav.configure(command=_on_tk_export_wav)
+    btn_exp_mp4.configure(command=_on_tk_export_mp4)
+    btn_open_fmt.configure(command=_on_tk_open_formatted_folder)
 
     ch_combo.bind("<<ComboboxSelected>>", _on_tk_freeform)
     width_spin_tk.configure(command=_on_tk_freeform)
@@ -3026,11 +3266,34 @@ def build_tk_video_encoding_page(
     fps_spin_tk.configure(command=_on_tk_freeform)
     bw_lo_spin_tk.configure(command=_on_tk_bw)
     bw_hi_spin_tk.configure(command=_on_tk_bw)
+    hs_spin.configure(command=_on_tk_param_repop)
+    porch_spin.configure(command=_on_tk_param_repop)
+    cap_spin.configure(command=_on_tk_param_repop)
+    max_dur_spin_tk.configure(command=_on_tk_param_change)
+    for sp_w, sp_fn in (
+        (width_spin_tk, _on_tk_freeform),
+        (height_spin_tk, _on_tk_freeform),
+        (fps_spin_tk, _on_tk_freeform),
+        (bw_lo_spin_tk, _on_tk_bw),
+        (bw_hi_spin_tk, _on_tk_bw),
+        (hs_spin, _on_tk_param_repop),
+        (porch_spin, _on_tk_param_repop),
+        (cap_spin, _on_tk_param_repop),
+        (max_dur_spin_tk, _on_tk_param_change),
+    ):
+        sp_w.bind("<FocusOut>", lambda _e, fn=sp_fn: fn())
+        sp_w.bind("<Return>", lambda _e, fn=sp_fn: fn())
+
     override_var.trace_add("write", lambda *_: None if state["syncing"] else set_override(bool(override_var.get())))
+    color_var.trace_add("write", _on_tk_param_repop)
+    autocrop_var.trace_add("write", _on_tk_autocrop_changed)
+    autorot_var.trace_add("write", _on_tk_param_change)
     movie_mode_var.trace_add("write", _on_tk_movie_mode_changed)
-    movie_ch2_var.trace_add("write", lambda *_: None if state["syncing"] else _update_policy_ui(repopulate=True))
-    movie_restore_dar_var.trace_add("write", lambda *_: None if state["syncing"] else _update_policy_ui(repopulate=False))
+    movie_ch2_var.trace_add("write", _on_tk_param_repop)
+    movie_restore_dar_var.trace_add("write", _on_tk_param_change)
     movie_res_combo.bind("<<ComboboxSelected>>", _on_tk_movie_res)
+    sim_combo.bind("<<ComboboxSelected>>", _on_tk_param_change)
+    mode_combo.bind("<<ComboboxSelected>>", _on_tk_param_repop)
     preset_combo.bind("<<ComboboxSelected>>", _on_tk_preset)
     vbi_combo.bind("<<ComboboxSelected>>", _on_tk_vbi)
     btn_fix_safe.configure(command=select_safe_preset)
@@ -3146,6 +3409,74 @@ def build_tk_video_encoding_page(
         "reset_to_defaults": reset_to_defaults_tk,
         "sync_from_calibration": sync_from_calibration,
         "select_safe_preset": select_safe_preset,
+        "widgets": {
+            "src_list": src_list,
+            "tape_combo": tape_combo,
+            "preset_combo": preset_combo,
+            "movie_res_combo": movie_res_combo,
+            "sim_combo": sim_combo,
+            "mode_combo": mode_combo,
+            "vbi_combo": vbi_combo,
+            "ch_combo": ch_combo,
+            "wav_combo": wav_combo,
+            "override_chk": override_chk_tk,
+            "color_chk": color_chk_tk,
+            "autocrop_chk": autocrop_chk_tk,
+            "autorot_chk": autorot_chk_tk,
+            "movie_mode_chk": movie_mode_chk_tk,
+            "movie_ch2_chk": movie_ch2_chk_tk,
+            "movie_restore_dar_chk": movie_restore_dar_chk_tk,
+            "width_spin": width_spin_tk,
+            "height_spin": height_spin_tk,
+            "fps_spin": fps_spin_tk,
+            "bw_lo_spin": bw_lo_spin_tk,
+            "bw_hi_spin": bw_hi_spin_tk,
+            "hs_spin": hs_spin,
+            "porch_spin": porch_spin,
+            "cap_spin": cap_spin,
+            "max_dur_spin": max_dur_spin_tk,
+            "btn_imp_media": btn_imp_media,
+            "btn_refresh_media": btn_refresh_media,
+            "btn_open_out": btn_open_out,
+            "btn_imp_wav": btn_imp_wav,
+            "btn_exp_wav": btn_exp_wav,
+            "btn_exp_mp4": btn_exp_mp4,
+            "btn_open_fmt": btn_open_fmt,
+            "btn_mode_vbi": btn_mode_vbi,
+            "btn_mode_split": btn_mode_split,
+            "btn_encode": btn_encode,
+            "btn_crush_nbsc": btn_crush_nbsc,
+            "btn_decode": btn_decode,
+        },
+        "vars": {
+            "tape_var": tape_var,
+            "preset_var": preset_var,
+            "movie_res_var": movie_res_var,
+            "sim_var": sim_var,
+            "mode_var": mode_var,
+            "vbi_var": vbi_var,
+            "ch_var": ch_var,
+            "wav_var": wav_var,
+            "override_var": override_var,
+            "color_var": color_var,
+            "autocrop_var": autocrop_var,
+            "autorot_var": autorot_var,
+            "movie_mode_var": movie_mode_var,
+            "movie_ch2_var": movie_ch2_var,
+            "movie_restore_dar_var": movie_restore_dar_var,
+            "width_var": width_var,
+            "height_var": height_var,
+            "fps_var": fps_var,
+            "porch_var": porch_var,
+        },
+        "io_actions": {
+            "import_media": _on_tk_import_media,
+            "import_wav": _on_tk_import_wav,
+            "export_wav": _on_tk_export_wav,
+            "export_mp4": _on_tk_export_mp4,
+            "open_output_folder": _on_tk_open_output_folder,
+            "open_formatted_folder": _on_tk_open_formatted_folder,
+        },
         "get_state": lambda: {
             "tape_type": state["tape_type"],
             "audio_mode": state["audio_mode"],
@@ -3168,5 +3499,7 @@ def build_tk_video_encoding_page(
             "movie_res_mode": str(state["movie_res_mode"]),
             "movie_restore_dar": bool(movie_restore_dar_var.get()),
             "movie_audio_mode": str(state["movie_audio_mode"]),
+            "tape_sim_profile": sim_var.get(),
+            "encoding_mode": mode_var.get(),
         },
     }

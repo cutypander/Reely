@@ -39,6 +39,7 @@ sys.dont_write_bytecode = True
 import builtins
 import io
 import json
+import math
 import queue
 import re
 import shutil
@@ -104,6 +105,7 @@ from Reely_Core.core.file_io import (
     find_latest_file_in_dirs,
     import_files_to_workspace,
     is_nbsc_vault_filename,
+    open_path_in_os,
 )
 try:
     if not is_packet_enabled_in_config("Data_Archival"):
@@ -150,7 +152,9 @@ except ImportError:
 from Reely_Core.ui.gui_file_io import (
     open_gtk4_export_dialog,
     open_gtk4_import_dialog,
+    open_tk_export_dialog,
     run_packet_import_flow,
+    run_tk_packet_import_flow,
 )
 from Reely_Core.core.shortcuts import create_shortcut, shortcut_exists
 from Reely_Core.ui.gui_calibration import build_gtk4_calibration_page, build_tk_calibration_page
@@ -2908,6 +2912,255 @@ def _safe_build_tk_page(
         return fallback
 
 
+def _blend_tk_hex(hex_a: str, hex_b: str, t: float) -> str:
+    """Linearly interpolate between two `#rrggbb` colors with clamping."""
+    t_c = max(0.0, min(1.0, float(t)))
+
+    def _parse(h: str, fb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+        s = str(h or "").strip().lstrip("#")
+        if len(s) != 6:
+            return fb
+        try:
+            return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+        except Exception:
+            return fb
+
+    r0, g0, b0 = _parse(hex_a, (77, 18, 24))
+    r1, g1, b1 = _parse(hex_b, (18, 18, 22))
+    r = int(round(r0 + (r1 - r0) * t_c))
+    g = int(round(g0 + (g1 - g0) * t_c))
+    b = int(round(b0 + (b1 - b0) * t_c))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _clip_polygon_halfspace(
+    poly: Sequence[Tuple[float, float]],
+    eval_fn: Callable[[float, float], float],
+) -> List[Tuple[float, float]]:
+    """Clip a 2D polygon against `eval_fn(x, y) >= 0` using Sutherland-Hodgman."""
+    if not poly:
+        return []
+    out: List[Tuple[float, float]] = []
+    n = len(poly)
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        da = eval_fn(ax, ay)
+        db = eval_fn(bx, by)
+        in_a = da >= -1e-9
+        in_b = db >= -1e-9
+        if in_a and in_b:
+            out.append((bx, by))
+        elif in_a and not in_b:
+            denom = da - db
+            t = 0.0 if abs(denom) < 1e-12 else da / denom
+            out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+        elif not in_a and in_b:
+            denom = da - db
+            t = 0.0 if abs(denom) < 1e-12 else da / denom
+            out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+            out.append((bx, by))
+    return out
+
+
+def render_tk_header_decor(
+    canvas: Any,
+    width: int,
+    height: int,
+    *,
+    bg_hex: str = "#121216",
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Draw left-to-right fading dark-maroon hexagons and (on Windows) top-right corner stripes."""
+    for tag in ("hdr_hex", "hdr_win_stripe"):
+        try:
+            canvas.delete(tag)
+        except Exception:
+            pass
+
+    w = int(width)
+    h = int(height)
+    is_win = (platform_name or sys.platform).lower() == "win32"
+    stripe_perp_px = 10.0
+    step_u = stripe_perp_px * math.sqrt(2.0)
+    corner_w = max(24.0, float(w) / 28.0) if (is_win and w >= 16) else 0.0
+
+    if w < 16 or h < 16:
+        return {
+            "hex_count": 0,
+            "win_stripe_count": 0,
+            "corner_width": corner_w,
+            "stripe_perp_px": stripe_perp_px,
+            "stripe_edge_step_px": step_u,
+            "is_windows": is_win,
+        }
+
+    # 1. Left-to-right fading dark-maroon hexagonal honeycomb
+    hex_r = 14.0
+    dx = math.sqrt(3.0) * hex_r
+    dy = 1.5 * hex_r
+    fade_end_x = max(120.0, float(w) * 0.62)
+    max_col = int(math.ceil((fade_end_x + hex_r * 2.0) / dx)) + 1
+    max_row = int(math.ceil(float(h) / dy)) + 2
+    hex_count = 0
+
+    for row_i in range(-1, max_row):
+        hy = float(row_i) * dy
+        x_off = (0.5 * dx) if (row_i & 1) else 0.0
+        for col_i in range(-1, max_col):
+            hx = float(col_i) * dx + x_off
+            if hx + hex_r < 0.0 or hx - hex_r > fade_end_x:
+                continue
+            t_x = max(0.0, min(1.0, hx / fade_end_x))
+            if t_x >= 0.99:
+                continue
+            fade = 0.22 + 0.78 * (t_x ** 1.25)
+            col = _blend_tk_hex("#59121a", bg_hex, fade)
+            pts: List[float] = []
+            for k in range(6):
+                ang = math.radians(60 * k - 30)
+                pts.extend((hx + hex_r * math.cos(ang), hy + hex_r * math.sin(ang)))
+            canvas.create_polygon(*pts, fill="", outline=col, width=1, tags="hdr_hex")
+            hex_count += 1
+
+    # 2. Windows-only top-right corner diagonal hazard/accent stripe cluster (10 px perpendicular bands)
+    win_stripe_count = 0
+    if is_win and corner_w > 0.0:
+        rect: List[Tuple[float, float]] = [(0.0, 0.0), (float(w), 0.0), (float(w), float(h)), (0.0, float(h))]
+        u0 = 0.0
+        while u0 < corner_w - 0.5:
+            u1 = min(corner_w, u0 + step_u)
+            if u1 - u0 > 0.5:
+                band = _clip_polygon_halfspace(rect, lambda x, y, lo=u0: (float(w) - x) + y - lo)
+                band = _clip_polygon_halfspace(band, lambda x, y, hi=u1: hi - ((float(w) - x) + y))
+                if len(band) >= 3:
+                    flat = [coord for pt in band for coord in pt]
+                    canvas.create_polygon(*flat, fill="#7f1d1d", outline="", tags="hdr_win_stripe")
+                    win_stripe_count += 1
+            u0 += 2.0 * step_u
+
+    for tag in ("hdr_win_stripe", "hdr_hex"):
+        if hasattr(canvas, "lower"):
+            try:
+                canvas.lower(tag)
+            except Exception:
+                pass
+
+    return {
+        "hex_count": hex_count,
+        "win_stripe_count": win_stripe_count,
+        "corner_width": corner_w,
+        "stripe_perp_px": stripe_perp_px,
+        "stripe_edge_step_px": step_u,
+        "is_windows": is_win,
+    }
+
+
+def _apply_tk_settings_state(
+    settings: Dict[str, Any],
+    *,
+    voice_var: Any = None,
+    set_pipeline_visibility: Optional[Callable[[bool], None]] = None,
+    inc_status_var: Any = None,
+    last_inc_count: int = 0,
+    advanced_frames: Sequence[Any] = (),
+    dev_frame: Any = None,
+    video_enc_ui: Optional[Dict[str, Any]] = None,
+    mtrans_play_dur_var: Any = None,
+    mtrans_conv_dur_var: Any = None,
+    mtrans_legato_gap_var: Any = None,
+    mtrans_min_blip_var: Any = None,
+    evaluate_diagnostics_cb: Optional[Callable[[], None]] = None,
+) -> None:
+    """Propagate current Reely settings dictionary across live Tkinter workspace widgets."""
+    if voice_var is not None:
+        voice_var.set(bool(settings.get("default_voice_intro", True)))
+    if set_pipeline_visibility is not None:
+        set_pipeline_visibility(bool(settings.get("show_pipeline", False)))
+    curr_lim = int(settings.get("increment_limit", 0) or 0)
+    if inc_status_var is not None:
+        lim_lbl = "Infinite (0)" if curr_lim == 0 else str(curr_lim)
+        inc_status_var.set(f"Increments Taken: {int(last_inc_count)} | Active Limiter: {lim_lbl}")
+    is_simple = bool(settings.get("simpler_gui", False))
+    for frame in advanced_frames or ():
+        if is_simple:
+            frame.pack_forget()
+        else:
+            frame.pack(fill="x", pady=4)
+    if dev_frame is not None:
+        if bool(settings.get("dev_mode", False)):
+            dev_frame.pack(fill="x", pady=6)
+        else:
+            dev_frame.pack_forget()
+    if video_enc_ui is not None and "set_override" in video_enc_ui:
+        video_enc_ui["set_override"](bool(settings.get("override_empirical_limits", False)))
+    if mtrans_play_dur_var is not None and "sid_playback_duration" in settings:
+        mtrans_play_dur_var.set(int(settings["sid_playback_duration"]))
+    if mtrans_conv_dur_var is not None and "music_conversion_max_duration" in settings:
+        mtrans_conv_dur_var.set(int(settings["music_conversion_max_duration"]))
+    if mtrans_legato_gap_var is not None and "legato_gap_ms" in settings:
+        mtrans_legato_gap_var.set(int(settings["legato_gap_ms"]))
+    if mtrans_min_blip_var is not None and "min_blip_duration_ms" in settings:
+        mtrans_min_blip_var.set(int(settings["min_blip_duration_ms"]))
+    if evaluate_diagnostics_cb is not None:
+        evaluate_diagnostics_cb()
+
+
+def _apply_tk_packet_actuation(
+    packet_registry: Any,
+    *,
+    root: Any = None,
+    brand_title_lbl: Any = None,
+    dash_ui: Optional[Dict[str, Any]] = None,
+    tk_nav_buttons: Optional[Dict[str, Any]] = None,
+    tk_cat_buttons: Optional[Dict[str, Any]] = None,
+    active_tk_page: Optional[Dict[str, str]] = None,
+    show_page: Optional[Callable[..., None]] = None,
+    rebuild_pills_cb: Optional[Callable[[str, str], None]] = None,
+) -> str:
+    """Propagate PacketRegistry edition branding and lockouts across Tkinter shell widgets."""
+    ed_name = str(getattr(packet_registry, "edition_name", "Reely") or "Reely")
+    if root is not None and hasattr(root, "title"):
+        root.title(f"{ed_name} -- Analog Tape Data, NBSC+ Video & SID Suite")
+    if brand_title_lbl is not None:
+        brand_title_lbl.configure(text=ed_name.upper())
+    if dash_ui is not None:
+        if "set_edition_name" in dash_ui:
+            dash_ui["set_edition_name"](ed_name)
+        if "set_button_locked" in dash_ui and "buttons" in dash_ui:
+            for dk in dash_ui["buttons"]:
+                dash_ui["set_button_locked"](dk, bool(packet_registry.is_view_locked(dk)))
+
+    cur_page = (active_tk_page or {}).get("name", "")
+    cur_cat = (active_tk_page or {}).get("cat", "")
+
+    for k, btn in (tk_nav_buttons or {}).items():
+        if k == "recovery":
+            continue
+        locked = bool(packet_registry.is_view_locked(k))
+        if locked:
+            btn.configure(state="disabled", bg="#121215", fg="#52525b")
+        else:
+            btn.configure(
+                state="normal",
+                bg="#b91c1c" if k == cur_page else ("#18181d" if k == "settings" else "#141418"),
+                fg="#ffffff" if k == cur_page else ("#f5f5f7" if k == "settings" else "#f5f5f7"),
+            )
+
+    for ck, cbtn in (tk_cat_buttons or {}).items():
+        if hasattr(packet_registry, "is_category_locked") and packet_registry.is_category_locked(ck):
+            cbtn.configure(state="disabled", fg="#52525b")
+        else:
+            cbtn.configure(state="normal", fg="#ffffff" if ck == cur_cat else "#d4d4d8")
+
+    if cur_page and cur_page not in ("dashboard", "packets") and packet_registry.is_view_locked(cur_page):
+        if show_page is not None:
+            show_page("packets", persist_last=False)
+    elif cur_page and cur_page != "dashboard" and cur_cat and rebuild_pills_cb is not None:
+        rebuild_pills_cb(cur_cat, cur_page)
+    return ed_name
+
+
 def _configure_tk_dark_theme(
     root: Any,
     style: Any,
@@ -2940,10 +3193,48 @@ def _configure_tk_dark_theme(
     root.option_add("*activeForeground", "#ffffff")
     root.option_add("*Button.highlightThickness", 0)
     root.option_add("*Button.borderWidth", 0)
+    root.option_add("*Checkbutton.background", bg_card)
+    root.option_add("*Checkbutton.foreground", fg_main)
+    root.option_add("*Checkbutton.activeBackground", "#2a1215")
+    root.option_add("*Checkbutton.activeForeground", "#ffffff")
+    root.option_add("*Checkbutton.selectColor", "#1c1c21")
+    root.option_add("*Checkbutton.disabledForeground", "#52525b")
+    root.option_add("*Checkbutton.borderWidth", 0)
+    root.option_add("*Checkbutton.highlightThickness", 1)
+    root.option_add("*Checkbutton.highlightBackground", "#33333a")
+    root.option_add("*Checkbutton.highlightColor", "#dc2626")
+    root.option_add("*Radiobutton.background", bg_card)
+    root.option_add("*Radiobutton.foreground", fg_main)
+    root.option_add("*Radiobutton.activeBackground", "#2a1215")
+    root.option_add("*Radiobutton.activeForeground", "#ffffff")
+    root.option_add("*Radiobutton.selectColor", "#1c1c21")
+    root.option_add("*Radiobutton.disabledForeground", "#52525b")
+    root.option_add("*Entry.background", bg_input)
+    root.option_add("*Entry.foreground", fg_main)
+    root.option_add("*Entry.insertBackground", fg_main)
+    root.option_add("*Entry.disabledBackground", "#141418")
+    root.option_add("*Entry.disabledForeground", "#71717a")
+    root.option_add("*Entry.readonlyBackground", bg_input)
     root.option_add("*Entry.highlightThickness", 1)
     root.option_add("*Entry.borderWidth", 0)
+    root.option_add("*Spinbox.background", bg_input)
+    root.option_add("*Spinbox.foreground", fg_main)
+    root.option_add("*Spinbox.buttonBackground", "#27272e")
+    root.option_add("*Spinbox.insertBackground", fg_main)
+    root.option_add("*Spinbox.disabledBackground", "#141418")
+    root.option_add("*Spinbox.disabledForeground", "#71717a")
+    root.option_add("*Spinbox.readonlyBackground", bg_input)
     root.option_add("*Spinbox.highlightThickness", 1)
+    root.option_add("*Spinbox.highlightBackground", "#33333a")
+    root.option_add("*Spinbox.highlightColor", "#dc2626")
     root.option_add("*Spinbox.borderWidth", 0)
+    root.option_add("*Listbox.background", bg_input)
+    root.option_add("*Listbox.foreground", fg_main)
+    root.option_add("*Listbox.selectBackground", "#b91c1c")
+    root.option_add("*Listbox.selectForeground", "#ffffff")
+    root.option_add("*Listbox.highlightThickness", 1)
+    root.option_add("*Listbox.highlightBackground", "#33333a")
+    root.option_add("*Listbox.highlightColor", "#dc2626")
     root.option_add("*TCombobox*Listbox.background", bg_input)
     root.option_add("*TCombobox*Listbox.foreground", fg_main)
     root.option_add("*TCombobox*Listbox.selectBackground", "#dc2626")
@@ -3046,22 +3337,27 @@ def _configure_tk_dark_theme(
             chk_style,
             background=chk_bg,
             foreground=fg_main,
-            indicatorcolor="#18181d",
-            bordercolor="#3333a",
+            indicatorcolor="#1c1c21",
+            indicatorbackground="#1c1c21",
+            indicatorforeground="#ffffff",
+            bordercolor="#33333a",
+            lightcolor="#1c1c21",
+            darkcolor="#1c1c21",
             focuscolor="#dc2626",
         )
         style.map(
             chk_style,
-            indicatorcolor=[("selected", "#dc2626"), ("active", "#ef4444")],
+            indicatorcolor=[("disabled", "#141418"), ("selected", "#dc2626"), ("active", "#2a1215")],
+            indicatorbackground=[("disabled", "#141418"), ("selected", "#dc2626"), ("active", "#2a1215")],
             background=[("active", "#2a1215")],
-            foreground=[("selected", "#ffffff")],
+            foreground=[("disabled", "#52525b"), ("selected", "#ffffff")],
         )
 
     for inp_style in ("TEntry", "TSpinbox", "TCombobox"):
         style.configure(
             inp_style,
             fieldbackground=bg_input,
-            background="#1c1c22",
+            background="#27272e",
             foreground=fg_main,
             bordercolor="#33333a",
             lightcolor=bg_card,
@@ -3076,7 +3372,10 @@ def _configure_tk_dark_theme(
         style.map(
             inp_style,
             bordercolor=[("focus", "#dc2626"), ("active", "#991b1b")],
-            fieldbackground=[("readonly", bg_input)],
+            background=[("active", "#3a1b20"), ("pressed", "#991b1b"), ("disabled", "#141418")],
+            fieldbackground=[("disabled", "#141418"), ("readonly", bg_input)],
+            foreground=[("disabled", "#71717a")],
+            arrowcolor=[("disabled", "#52525b"), ("active", "#fca5a5")],
         )
 
     style.configure("TSeparator", background="#33333a")
@@ -3382,20 +3681,36 @@ def _run_tkinter_gui(
         ui_queue.put(lambda: status_var.set(msg))
 
     # Top Spotify/Apple-Music Category Context Header + Global Calibration Badge + Quick Sub-Tool Pills
-    cat_header_card = tk.Frame(center_area, bg="#121216", highlightbackground="#33333a", highlightthickness=1, padx=12, pady=8)
+    cat_header_card = tk.Frame(center_area, bg="#121216", highlightbackground="#33333a", highlightthickness=1)
     cat_header_card.pack(fill="x", pady=(0, 8))
+    cat_header_canvas = tk.Canvas(cat_header_card, bg="#121216", highlightthickness=0, bd=0, height=58)
+    cat_header_canvas.pack(fill="both", expand=True)
     cat_hdr_title_var = tk.StringVar(value="Dashboard")
     cat_hdr_sub_var = tk.StringVar(value="")
-    cat_top_row = tk.Frame(cat_header_card, bg="#121216")
-    cat_top_row.pack(fill="x")
-    tk.Label(cat_top_row, textvariable=cat_hdr_title_var, bg="#121216", fg="#ffffff", font=(TK_UI_FONT, 13, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+    cat_hdr_title_item = cat_header_canvas.create_text(
+        14, 14, anchor="nw", text=cat_hdr_title_var.get(),
+        fill="#ffffff", font=(TK_UI_FONT, 13, "bold"),
+    )
+    cat_hdr_sub_item = cat_header_canvas.create_text(
+        14, 38, anchor="nw", text=cat_hdr_sub_var.get(),
+        fill=FG_MUTED, font=(TK_UI_FONT, 9),
+    )
+    cat_hdr_title_var.trace_add(
+        "write",
+        lambda *_: cat_header_canvas.itemconfigure(cat_hdr_title_item, text=cat_hdr_title_var.get()),
+    )
+    cat_hdr_sub_var.trace_add(
+        "write",
+        lambda *_: cat_header_canvas.itemconfigure(cat_hdr_sub_item, text=cat_hdr_sub_var.get()),
+    )
+    cat_right_controls = tk.Frame(cat_header_canvas, bg="#121216")
     tk_live_holder: Dict[str, Any] = {"ui": None}
     _tk_vol_cfg = SettingsManager.load()
     _tk_init_vol = max(0, min(100, int(_tk_vol_cfg.get("live_nbsc_volume", 80))))
     _tk_init_muted = bool(_tk_vol_cfg.get("live_nbsc_muted", False))
     _tk_vol_state: Dict[str, Any] = {"vol": _tk_init_vol, "muted": _tk_init_muted, "ready": False}
 
-    tk_vol_frame = tk.Frame(cat_top_row, bg="#2a1215", highlightbackground="#991b1b", highlightthickness=1, padx=6, pady=2)
+    tk_vol_frame = tk.Frame(cat_right_controls, bg="#2a1215", highlightbackground="#991b1b", highlightthickness=1, padx=6, pady=2)
     tk_vol_frame.pack(side="right", padx=(8, 4))
     tk_vol_pct_var = tk.StringVar(value=("MUTE" if _tk_init_muted else f"{_tk_init_vol}%"))
 
@@ -3472,7 +3787,7 @@ def _run_tkinter_gui(
     ).pack(side="left", padx=(4, 0))
 
     tk_cal_badge_btn = tk.Button(
-        cat_top_row,
+        cat_right_controls,
         text="CAL: STALE - Recalibrate Recommended",
         bg="#2a1215",
         fg="#fca5a5",
@@ -3489,9 +3804,24 @@ def _run_tkinter_gui(
         command=lambda: show_page("calibration"),
     )
     tk_cal_badge_btn.pack(side="right", padx=(6, 0))
-    tk.Label(cat_header_card, textvariable=cat_hdr_sub_var, bg="#121216", fg=FG_MUTED, font=(TK_UI_FONT, 9), anchor="w", pady=2).pack(fill="x")
-    cat_pills_row = tk.Frame(cat_header_card, bg="#121216")
-    cat_pills_row.pack(fill="x", pady=(4, 0))
+    cat_right_win_id = cat_header_canvas.create_window(760, 24, window=cat_right_controls, anchor="e")
+    cat_pills_row = tk.Frame(cat_header_canvas, bg="#121216")
+    cat_pills_win_id = cat_header_canvas.create_window(14, 60, window=cat_pills_row, anchor="nw")
+
+    def _render_tk_header(event: Optional[Any] = None) -> None:
+        w = max(120, int(event.width) if event is not None else int(cat_header_canvas.winfo_width() or 780))
+        h = max(48, int(event.height) if event is not None else int(cat_header_canvas.winfo_height() or 58))
+        deco = render_tk_header_decor(cat_header_canvas, w, h, bg_hex="#121216")
+        right_pad = max(12, int(math.ceil(deco.get("corner_width", 0.0))) + 10) if deco.get("is_windows") else 12
+        cat_header_canvas.coords(cat_right_win_id, max(180, w - right_pad), 24)
+        cat_header_canvas.itemconfigure(cat_hdr_sub_item, width=max(180, w - 360))
+
+    def _set_tk_pills_visible(show_pills: bool) -> None:
+        cat_header_canvas.itemconfigure(cat_pills_win_id, state="normal" if show_pills else "hidden")
+        cat_header_canvas.configure(height=92 if show_pills else 58)
+        _render_tk_header()
+
+    cat_header_canvas.bind("<Configure>", _render_tk_header)
 
     pages_scroll_wrap = ttk.Frame(center_area)
     pages_scroll_wrap.pack(fill="both", expand=True)
@@ -3662,7 +3992,7 @@ def _run_tkinter_gui(
                 brand_logo_lbl.configure(bg="#2a1215")
             cat_hdr_title_var.set("Dashboard")
             cat_hdr_sub_var.set("Quick-launch tape-spool hub -- pick a workspace or calibrate your deck.")
-            cat_pills_row.pack_forget()
+            _set_tk_pills_visible(False)
             for f in pages.values():
                 f.pack_forget()
             pages["dashboard"].pack(fill="both", expand=True)
@@ -3685,8 +4015,7 @@ def _run_tkinter_gui(
         brand_title_lbl.configure(bg=BG_SIDEBAR)
         if brand_logo_lbl is not None:
             brand_logo_lbl.configure(bg=BG_SIDEBAR)
-        if not cat_pills_row.winfo_ismapped():
-            cat_pills_row.pack(fill="x", pady=(4, 0))
+        _set_tk_pills_visible(True)
 
         active_tk_page["name"] = name
         cat_key = PAGE_TO_CATEGORY.get(name, "cat_data")
@@ -3880,6 +4209,32 @@ def _run_tkinter_gui(
         text="Stages: (1) File Parsing -> (2) Bandwidth Filtering (27-4250 Hz, A0-C8) -> (3) Polyphonic MIDI Extraction -> (4) 3-Voice C64 SID Generation.",
         style="Muted.TLabel",
     ).pack(anchor="w", pady=(0, 4))
+    mtrans_src_row = ttk.Frame(p_mtrans, style="Card.TFrame")
+    mtrans_src_row.pack(fill="x", pady=(2, 1))
+    ttk.Label(mtrans_src_row, text="Source Audio / MIDI / SID:", style="Card.TLabel").pack(side="left")
+    ttk.Button(
+        mtrans_src_row,
+        text="Open Music Folder",
+        style="Secondary.TButton",
+        command=lambda: _tk_open_folder(app.cassette_music_dir, "Formatted/Music/"),
+    ).pack(side="right", padx=(4, 0))
+    ttk.Button(
+        mtrans_src_row,
+        text="Refresh Music/",
+        style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Music Translator lists.")),
+    ).pack(side="right", padx=(4, 0))
+    ttk.Button(
+        mtrans_src_row,
+        text="Import Audio / MIDI / SID...",
+        style="Secondary.TButton",
+        command=lambda: _tk_import_packet(
+            "Import Audio, MIDI, or SID File (Music)",
+            dest_dir=app.convert_music_dir,
+            routed_exts={(".sid",): app.cassette_music_dir},
+            filters=[("Audio / MIDI / SID", ["*.wav", "*.mp3", "*.flac", "*.ogg", "*.m4a", "*.mp4", "*.mid", "*.midi", "*.sid"])],
+        ),
+    ).pack(side="right")
     mtrans_audio_list = tk.Listbox(p_mtrans, height=4, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
     mtrans_audio_list.pack(fill="x", pady=2)
     mtrans_sid_list = tk.Listbox(p_mtrans, height=3, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
@@ -4036,6 +4391,37 @@ def _run_tkinter_gui(
         text="Videos: -50px width / -5 FPS per turn across 10 stages (KCS archival). Images: Keep Original or Convert to compact .jpg.",
         style="Muted.TLabel",
     ).pack(anchor="w", pady=(0, 4))
+    crush_src_row = ttk.Frame(p_crush, style="Card.TFrame")
+    crush_src_row.pack(fill="x", pady=(2, 1))
+    ttk.Label(crush_src_row, text="Videos & Images in 'Convert/':", style="Card.TLabel").pack(side="left")
+    ttk.Button(
+        crush_src_row,
+        text="Open Output Folder",
+        style="Secondary.TButton",
+        command=lambda: _tk_open_folder(getattr(app, "export_videos_dir", None) or app.export_dir, "Export/Videos/"),
+    ).pack(side="right", padx=(4, 0))
+    ttk.Button(
+        crush_src_row,
+        text="Refresh Convert/",
+        style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Video & Image lists.")),
+    ).pack(side="right", padx=(4, 0))
+    ttk.Button(
+        crush_src_row,
+        text="Import Video / Image...",
+        style="Secondary.TButton",
+        command=lambda: _tk_import_packet(
+            "Import Video or Image to Convert/",
+            convert_root=app.to_convert_dir,
+            allowed_subdirs=("Video", "Images"),
+            filters=[
+                (
+                    "Video & Image Files",
+                    ["*.mp4", "*.mkv", "*.avi", "*.mov", "*.webm", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp", "*.gif", "*.svg"],
+                )
+            ],
+        ),
+    ).pack(side="right")
     vid_list = tk.Listbox(p_crush, height=5, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
     vid_list.pack(fill="x", pady=3)
     img_list = tk.Listbox(p_crush, height=4, bg=BG_INPUT, fg=FG_MAIN, selectbackground=ACCENT, selectforeground="#ffffff", relief="flat")
@@ -4044,6 +4430,7 @@ def _run_tkinter_gui(
     ttk.Label(p_crush, textvariable=inc_status_var, style="Card.TLabel", font=("Sans", 9, "bold")).pack(anchor="w", pady=4)
     tk_crush_baud_row = ttk.Frame(p_crush, style="Card.TFrame")
     tk_crush_baud_row.pack(fill="x", pady=2)
+    advanced_frames.append(tk_crush_baud_row)
     ttk.Label(tk_crush_baud_row, text="KCS Archival Baud Profile:", style="Card.TLabel").pack(side="left", padx=(0, 6))
     ttk.Combobox(tk_crush_baud_row, textvariable=prof_var, values=list(PROFILES.keys()), state="readonly", width=12).pack(side="left")
 
@@ -4650,26 +5037,21 @@ def _run_tkinter_gui(
     inc_limit_var = tk.IntVar(value=int(bridge.settings.get("increment_limit", 0)))
 
     def apply_settings_to_ui(trigger_diag: bool = False) -> None:
-        voice_var.set(bridge.settings.get("default_voice_intro", True))
-        set_pipeline_visibility(bridge.settings.get("show_pipeline", False))
-        curr_lim = int(bridge.settings.get("increment_limit", 0))
-        lim_lbl = "Infinite (0)" if curr_lim == 0 else str(curr_lim)
-        inc_status_var.set(f"Increments Taken: {VideoCrusher.last_increment_count} | Active Limiter: {lim_lbl}")
-        is_simple = bridge.settings.get("simpler_gui", False)
-        for frame in advanced_frames:
-            if is_simple:
-                frame.pack_forget()
-            else:
-                frame.pack(fill="x", pady=4)
-        if bridge.settings.get("dev_mode", False):
-            dev_frame.pack(fill="x", pady=6)
-        else:
-            dev_frame.pack_forget()
-        if tk_video_enc_holder["ui"] is not None:
-            tk_video_enc_holder["ui"]["set_override"](
-                bool(bridge.settings.get("override_empirical_limits", False))
-            )
-        evaluate_diagnostics(switch_on_issue=trigger_diag)
+        _apply_tk_settings_state(
+            bridge.settings,
+            voice_var=voice_var,
+            set_pipeline_visibility=set_pipeline_visibility,
+            inc_status_var=inc_status_var,
+            last_inc_count=VideoCrusher.last_increment_count,
+            advanced_frames=advanced_frames,
+            dev_frame=dev_frame,
+            video_enc_ui=tk_video_enc_holder["ui"],
+            mtrans_play_dur_var=mtrans_play_dur_var,
+            mtrans_conv_dur_var=mtrans_conv_dur_var,
+            mtrans_legato_gap_var=mtrans_legato_gap_var,
+            mtrans_min_blip_var=mtrans_min_blip_var,
+            evaluate_diagnostics_cb=lambda: evaluate_diagnostics(switch_on_issue=trigger_diag),
+        )
 
     for s_key, s_desc in setting_defs:
         var = tk.BooleanVar(value=bool(bridge.settings.get(s_key, False)))
@@ -4712,6 +5094,7 @@ def _run_tkinter_gui(
             val = max(5, min(600, int(sid_play_dur_setting_var.get())))
         except Exception:
             val = 60
+        mtrans_play_dur_var.set(val)
         bridge.update_setting("sid_playback_duration", val)
         set_status(f"Default SID Playback Duration set to {val}s")
     ttk.Spinbox(dur_setting_row, from_=5, to=600, increment=5, textvariable=sid_play_dur_setting_var, width=6, command=_on_sid_dur_setting_changed).pack(side="left", padx=4)
@@ -4723,6 +5106,7 @@ def _run_tkinter_gui(
             val = max(10, min(600, int(music_conv_dur_setting_var.get())))
         except Exception:
             val = 120
+        mtrans_conv_dur_var.set(val)
         bridge.update_setting("music_conversion_max_duration", val)
         set_status(f"Default Music Conversion Max set to {val}s")
     ttk.Spinbox(dur_setting_row, from_=10, to=600, increment=10, textvariable=music_conv_dur_setting_var, width=6, command=_on_music_conv_setting_changed).pack(side="left", padx=4)
@@ -4816,6 +5200,96 @@ def _run_tkinter_gui(
 
         ttk.Checkbutton(dev_frame, text=d_desc, variable=d_var, command=_on_dev_toggle).pack(anchor="w", pady=2)
 
+    def _tk_list_sel(key: str, lb: Any) -> str:
+        items = state_files.get(key, [])
+        sel = lb.curselection()
+        if sel and 0 <= sel[0] < len(items):
+            return items[sel[0]]
+        return items[0] if items else ""
+
+    def _tk_open_folder(folder_path: str, label: str = "folder") -> None:
+        ok, detail = open_path_in_os(folder_path, create_dir=True)
+        if ok:
+            set_status(f"Opened {label}: {detail}")
+        else:
+            set_status(f"Could not open {label}: {detail}")
+
+    def _tk_import_packet(
+        title: str,
+        *,
+        dest_dir: Optional[str] = None,
+        convert_root: Optional[str] = None,
+        allowed_subdirs: Optional[Sequence[str]] = None,
+        routed_exts: Optional[Dict[Sequence[str], str]] = None,
+        filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+    ) -> None:
+        def _after(copied: List[str], errors: List[Tuple[str, str]]) -> None:
+            refresh_lists()
+            if copied:
+                names = ", ".join(os.path.basename(p) for p in copied)
+                append_log(f"\n[IMPORT] Added {len(copied)} file(s): {names}\n")
+                set_status(f"Imported {len(copied)} file(s): {names}")
+            elif errors:
+                set_status(f"Import failed: {errors[0][1]}")
+
+        run_tk_packet_import_flow(
+            root,
+            title=title,
+            dest_dir=dest_dir,
+            convert_root=convert_root,
+            allowed_subdirs=allowed_subdirs,
+            routed_exts=routed_exts,
+            filters=filters,
+            multiple=True,
+            on_done=_after,
+        )
+
+    def _tk_export_packet(
+        title: str,
+        src_path: str,
+        *,
+        clean_nbsc_name: bool = True,
+        filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
+        empty_msg: str = "No output file selected or found to export.",
+    ) -> None:
+        if not src_path or not os.path.isfile(src_path):
+            set_status(empty_msg)
+            return
+        open_tk_export_dialog(
+            root,
+            src_path=src_path,
+            title=title,
+            clean_nbsc_name=clean_nbsc_name,
+            filters=filters,
+            on_exported=lambda dst: (
+                append_log(f"\n[EXPORT] Saved -> {dst}\n"),
+                set_status(f"Exported -> {dst}"),
+            ),
+            on_error=lambda err: set_status(f"Export failed: {err}"),
+        )
+
+    def _find_tk_music_midi() -> str:
+        sel_src = _tk_list_sel("modern_audio", mtrans_audio_list)
+        search_m = [app.cassette_music_dir, app.export_music_dir, app.converted_dir, app.convert_music_dir]
+        if sel_src:
+            stem = os.path.splitext(os.path.basename(sel_src))[0]
+            if stem:
+                matched = find_latest_file_in_dirs(search_m, (".mid", ".midi"), contains_any=(stem,))
+                if matched:
+                    return matched
+        return find_latest_file_in_dirs(search_m, (".mid", ".midi")) or ""
+
+    def _find_tk_music_wav() -> str:
+        sel_sid = _tk_list_sel("sid_files", mtrans_sid_list)
+        search_w = [app.export_music_dir, app.cassette_music_dir, app.export_dir]
+        if sel_sid:
+            stem = os.path.splitext(os.path.basename(sel_sid))[0]
+            if stem:
+                matched = find_latest_file_in_dirs(search_w, (".wav",), contains_any=(stem,))
+                if matched:
+                    return matched
+        return find_latest_file_in_dirs(search_w, (".wav",)) or ""
+
     # Buttons for Page 1: Text & Data Storage
     txt_btn_ribbon = _make_tk_ribbon(p_txt)
     ttk.Button(
@@ -4835,9 +5309,7 @@ def _run_tkinter_gui(
         style="Secondary.TButton",
         command=lambda: bridge.encode_text_blocks(
             "",
-            state_files["text_files"][txt_file_list.curselection()[0]]
-            if txt_file_list.curselection()
-            else (state_files["text_files"][0] if state_files["text_files"] else ""),
+            _tk_list_sel("text_files", txt_file_list),
             txt_doc_var.get(),
             prof_var.get(),
             txt_blk_var.get(),
@@ -4848,12 +5320,45 @@ def _run_tkinter_gui(
     ttk.Button(
         txt_btn_ribbon, text="Decode Selected WAV -> Console",
         command=lambda: bridge.decode_wav_to_text_console(
-            state_files["text_wavs"][txt_wav_list.curselection()[0]]
-            if txt_wav_list.curselection()
-            else (state_files["text_wavs"][0] if state_files["text_wavs"] else ""),
+            _tk_list_sel("text_wavs", txt_wav_list),
             prof_var.get(),
             out_cb=set_tk_text_console,
         )
+    ).pack(side="left")
+
+    txt_io_ribbon = _make_tk_ribbon(p_txt, pad_top=4)
+    ttk.Button(
+        txt_io_ribbon, text="Import Text / WAV...", style="Secondary.TButton",
+        command=lambda: _tk_import_packet(
+            "Import Text or FSK Cassette WAV (Data_Archival)",
+            dest_dir=app.cassette_text_dir,
+            routed_exts={(".wav",): app.received_dir},
+            filters=[("Text & Cassette WAV", ["*.txt", "*.md", "*.json", "*.csv", "*.log", "*.wav"])],
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        txt_io_ribbon, text="Export Text / WAV...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export FSK WAV or Text File (Data_Archival)",
+            (
+                _tk_list_sel("text_wavs", txt_wav_list)
+                or _tk_list_sel("text_files", txt_file_list)
+                or find_latest_file_in_dirs(
+                    [app.export_loop_dir, app.cassette_text_dir, app.export_dir],
+                    (".wav", ".txt", ".md"),
+                )
+                or ""
+            ),
+            empty_msg="No FSK WAV or text file selected/found to export.",
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        txt_io_ribbon, text="Refresh Convert/", style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Text & Data Storage lists.")),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        txt_io_ribbon, text="Open Output Folder", style="Secondary.TButton",
+        command=lambda: _tk_open_folder(app.cassette_text_dir, "Formatted/Text/"),
     ).pack(side="left")
 
     # Buttons for Page 2: Mystery Cassette Inspection Sandbox
@@ -4861,12 +5366,33 @@ def _run_tkinter_gui(
     ttk.Button(
         sand_ribbon_1, text="1. Load & Inspect Cassette WAV Header",
         command=lambda: bridge.sandbox_inspect_wav(
-            state_files["text_wavs"][sand_wav_list.curselection()[0]]
-            if sand_wav_list.curselection()
-            else (state_files["text_wavs"][0] if state_files["text_wavs"] else ""),
+            _tk_list_sel("text_wavs", sand_wav_list),
             prof_var.get(),
             out_cb=set_tk_sandbox_report,
         )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_1, text="Import WAV...", style="Secondary.TButton",
+        command=lambda: _tk_import_packet(
+            "Import Cassette WAV into Mystery Sandbox",
+            dest_dir=app.received_dir,
+            filters=[("Cassette WAV", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_1, text="Export Inspected WAV...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export Inspected Cassette WAV",
+            _tk_list_sel("text_wavs", sand_wav_list)
+            or find_latest_file_in_dirs([app.received_dir, app.export_dir], (".wav",))
+            or "",
+            filters=[("WAV Audio", ["*.wav"])],
+            empty_msg="No cassette WAV selected/found to export.",
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        sand_ribbon_1, text="Refresh", style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Sandbox WAV list.")),
     ).pack(side="left")
     sand_ribbon_2 = _make_tk_ribbon(p_sand, pad_top=4)
     ttk.Button(
@@ -4911,9 +5437,7 @@ def _run_tkinter_gui(
     ttk.Button(
         mtrans_modern_btns, text="Extract Audio -> MIDI", style="Secondary.TButton",
         command=lambda: bridge.extract_audio_to_midi_only(
-            state_files["modern_audio"][mtrans_audio_list.curselection()[0]]
-            if mtrans_audio_list.curselection()
-            else (state_files["modern_audio"][0] if state_files["modern_audio"] else ""),
+            _tk_list_sel("modern_audio", mtrans_audio_list),
             title=mtrans_title_var.get(),
             max_dur_sec=float(mtrans_conv_dur_var.get()),
             stress_mode=mtrans_stress_var.get(),
@@ -4922,7 +5446,17 @@ def _run_tkinter_gui(
             omni_mode=mtrans_omni_var.get(),
             out_cb=set_tk_mtrans_log,
         )
-    ).pack(side="left", padx=(0, 8))
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        mtrans_modern_btns, text="Export .mid...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export Extracted MIDI (.mid)",
+            _find_tk_music_midi(),
+            clean_nbsc_name=False,
+            filters=[("MIDI Sequence", ["*.mid", "*.midi"])],
+            empty_msg="No extracted .mid file found in Formatted/Music/ or Export/Music/.",
+        ),
+    ).pack(side="left", padx=(0, 6))
     ttk.Checkbutton(
         mtrans_modern_btns,
         text="Keep Extracted MIDI",
@@ -4946,9 +5480,7 @@ def _run_tkinter_gui(
     ttk.Button(
         mtrans_retro_btns, text="Convert to 3-Voice .sid",
         command=lambda: bridge.translate_modern_music_to_sid(
-            state_files["modern_audio"][mtrans_audio_list.curselection()[0]]
-            if mtrans_audio_list.curselection()
-            else (state_files["modern_audio"][0] if state_files["modern_audio"] else ""),
+            _tk_list_sel("modern_audio", mtrans_audio_list),
             title=mtrans_title_var.get(),
             max_dur_sec=float(mtrans_conv_dur_var.get()),
             playback_dur_sec=float(mtrans_play_dur_var.get()),
@@ -4964,9 +5496,7 @@ def _run_tkinter_gui(
     ttk.Button(
         mtrans_retro_btns, text="Play .sid", style="Secondary.TButton",
         command=lambda: bridge.play_sid_internally(
-            state_files["sid_files"][mtrans_sid_list.curselection()[0]]
-            if mtrans_sid_list.curselection()
-            else (state_files["sid_files"][0] if state_files["sid_files"] else ""),
+            _tk_list_sel("sid_files", mtrans_sid_list),
             duration_sec=float(mtrans_play_dur_var.get()),
             stress_mode=mtrans_stress_var.get(),
             out_cb=set_tk_mtrans_log,
@@ -4979,9 +5509,7 @@ def _run_tkinter_gui(
     ttk.Button(
         mtrans_retro_btns, text="Encode to Tape", style="Secondary.TButton",
         command=lambda: bridge.encode_retro_game(
-            state_files["sid_files"][mtrans_sid_list.curselection()[0]]
-            if mtrans_sid_list.curselection()
-            else (state_files["sid_files"][0] if state_files["sid_files"] else ""),
+            _tk_list_sel("sid_files", mtrans_sid_list),
             prof_var.get(),
             voice_var.get(),
             report_cb=set_tk_mtrans_log,
@@ -4990,11 +5518,30 @@ def _run_tkinter_gui(
     ttk.Button(
         mtrans_retro_btns, text="Export .prg", style="Secondary.TButton",
         command=lambda: bridge.export_sid_to_prg(
-            state_files["sid_files"][mtrans_sid_list.curselection()[0]]
-            if mtrans_sid_list.curselection()
-            else (state_files["sid_files"][0] if state_files["sid_files"] else ""),
+            _tk_list_sel("sid_files", mtrans_sid_list),
             out_cb=set_tk_mtrans_log,
         )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        mtrans_retro_btns, text="Export .sid...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export 3-Voice C64 SID (.sid)",
+            _tk_list_sel("sid_files", mtrans_sid_list)
+            or find_latest_file_in_dirs([app.cassette_music_dir, app.export_music_dir], (".sid",))
+            or "",
+            clean_nbsc_name=False,
+            filters=[("C64 SID Tune", ["*.sid"])],
+            empty_msg="No .sid tune selected or found in Formatted/Music/.",
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        mtrans_retro_btns, text="Export .wav...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export Rendered / Cassette Audio (.wav)",
+            _find_tk_music_wav(),
+            filters=[("WAV Audio", ["*.wav"])],
+            empty_msg="No rendered or cassette .wav file found for Music Translator.",
+        ),
     ).pack(side="left")
 
     conv_ribbon = _make_tk_ribbon(p_conv)
@@ -5010,38 +5557,72 @@ def _run_tkinter_gui(
         command=lambda: bridge.encode_files(
             list(state_files["to_convert"]), prof_var.get(), voice_var.get(), out_wav_var.get()
         )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        conv_ribbon, text="Import Files...", style="Secondary.TButton",
+        command=lambda: _tk_import_packet(
+            "Import Files to Bulk Tape Archive (Convert/)",
+            dest_dir=app.to_convert_dir,
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        conv_ribbon, text="Export Archive WAV...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export Bulk Archive Tape WAV",
+            find_latest_file_in_dirs([app.export_loop_dir, app.export_dir], (".wav",)) or "",
+            empty_msg="No encoded archive WAV found in Export/Loop_folder/ or Export/.",
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        conv_ribbon, text="Refresh Convert/", style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Convert/ file list.")),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        conv_ribbon, text="Open Output Folder", style="Secondary.TButton",
+        command=lambda: _tk_open_folder(app.export_dir, "Export/"),
     ).pack(side="left")
 
     crush_ribbon = _make_tk_ribbon(p_crush)
     ttk.Button(
         crush_ribbon, text="Crush Video (10-Stage)",
         command=lambda: bridge.crush_video(
-            state_files["videos"][vid_list.curselection()[0]] if vid_list.curselection() else "",
+            _tk_list_sel("videos", vid_list),
             prof_var.get(), force_monochrome=False
         )
     ).pack(side="left", padx=(0, 6))
     ttk.Button(
         crush_ribbon, text="Monochrome Video (B&W)", style="Secondary.TButton",
         command=lambda: bridge.crush_video(
-            state_files["videos"][vid_list.curselection()[0]] if vid_list.curselection() else "",
+            _tk_list_sel("videos", vid_list),
             prof_var.get(), force_monochrome=True
         )
     ).pack(side="left", padx=(0, 6))
     ttk.Button(
         crush_ribbon, text="Simplify Image (.jpg)", style="Secondary.TButton",
         command=lambda: bridge.convert_image_file(
-            state_files["images"][img_list.curselection()[0]] if img_list.curselection() else "",
+            _tk_list_sel("images", img_list),
             prof_var.get(), force_convert=True
         )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        crush_ribbon, text="Export Crushed Output...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export Crushed Video / Image / Archive WAV",
+            find_latest_file_in_dirs(
+                [app.converted_dir, getattr(app, "formatted_video_dir", ""), getattr(app, "formatted_images_dir", ""), getattr(app, "export_videos_dir", ""), app.export_dir],
+                (".mp4", ".jpg", ".jpeg", ".png", ".wav"),
+            )
+            or "",
+            clean_nbsc_name=False,
+            empty_msg="No crushed video, image, or WAV output found to export.",
+        ),
     ).pack(side="left")
 
     games_ribbon = _make_tk_ribbon(p_games)
     ttk.Button(
         games_ribbon, text="Inspect Hardware", style="Secondary.TButton",
         command=lambda: bridge.inspect_retro_game(
-            state_files["retro"][retro_list.curselection()[0]]
-            if retro_list.curselection()
-            else (state_files["retro"][0] if state_files["retro"] else ""),
+            _tk_list_sel("retro", retro_list),
             prof_var.get(),
             report_cb=set_tk_retro_report,
         )
@@ -5049,9 +5630,7 @@ def _run_tkinter_gui(
     ttk.Button(
         games_ribbon, text="Emulate / Play Game",
         command=lambda: bridge.emulate_retro_game(
-            state_files["retro"][retro_list.curselection()[0]]
-            if retro_list.curselection()
-            else (state_files["retro"][0] if state_files["retro"] else ""),
+            _tk_list_sel("retro", retro_list),
             duration_sec=8.0,
             report_cb=set_tk_retro_report,
         )
@@ -5059,9 +5638,7 @@ def _run_tkinter_gui(
     ttk.Button(
         games_ribbon, text="Encode Game -> WAV", style="Secondary.TButton",
         command=lambda: bridge.encode_retro_game(
-            state_files["retro"][retro_list.curselection()[0]]
-            if retro_list.curselection()
-            else (state_files["retro"][0] if state_files["retro"] else ""),
+            _tk_list_sel("retro", retro_list),
             prof_var.get(),
             voice_var.get(),
             report_cb=set_tk_retro_report,
@@ -5070,13 +5647,37 @@ def _run_tkinter_gui(
     ttk.Button(
         games_ribbon, text="Inspect Tape WAV in Sandbox", style="Secondary.TButton",
         command=lambda: bridge.load_and_emulate_from_tape(
-            state_files["rx"][rx_list.curselection()[0]]
-            if rx_list.curselection()
-            else (state_files["rx"][0] if state_files["rx"] else ""),
+            _tk_list_sel("rx", rx_list),
             prof_var.get(),
             duration_sec=8.0,
             report_cb=set_tk_retro_report,
         )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        games_ribbon, text="Import Retro / WAV...", style="Secondary.TButton",
+        command=lambda: _tk_import_packet(
+            "Import Retro Binary / Game or Cassette WAV",
+            dest_dir=app.cassette_games_dir,
+            routed_exts={(".wav",): app.received_dir},
+            filters=[("Retro Binaries & Cassette WAV", ["*.prg", "*.sid", "*.d64", "*.t64", "*.tap", "*.rom", "*.bin", "*.wav"])],
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        games_ribbon, text="Export Retro File...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export Retro Binary or Cassette File",
+            (
+                _tk_list_sel("retro", retro_list)
+                or _tk_list_sel("rx", rx_list)
+                or find_latest_file_in_dirs([app.cassette_games_dir, app.export_dir])
+                or ""
+            ),
+            empty_msg="No retro binary or tape file selected to export.",
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        games_ribbon, text="Refresh", style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Retro Games list.")),
     ).pack(side="left")
 
     play_ribbon = _make_tk_ribbon(p_play)
@@ -5085,6 +5686,14 @@ def _run_tkinter_gui(
         command=lambda: bridge.play_audio(
             state_files["export"][exp_list.curselection()[0]] if exp_list.curselection() else "", 5
         )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        play_ribbon, text="Refresh Export/", style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Export/ WAV list.")),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        play_ribbon, text="Open Export Folder", style="Secondary.TButton",
+        command=lambda: _tk_open_folder(app.export_dir, "Export/"),
     ).pack(side="left")
 
     _tk_snack_cache: Dict[str, Any] = {"visible": False, "locked": None, "live_nbsc": None}
@@ -5300,6 +5909,9 @@ def _run_tkinter_gui(
                 make_tk_ribbon=_make_tk_ribbon,
                 get_profile_key=lambda: prof_var.get(),
                 set_status=set_status,
+                parent_window=root,
+                append_log=append_log,
+                refresh_global_cb=refresh_lists,
                 initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
                 bg_input=BG_INPUT,
                 fg_main=FG_MAIN,
@@ -5353,21 +5965,53 @@ def _run_tkinter_gui(
         append_log=append_log,
     )
 
+    tk_packets_holder: Dict[str, Any] = {"ui": None}
+
+    def _tk_apply_packet_actuation() -> None:
+        reg = getattr(app, "packet_registry", None)
+        if reg is None:
+            return
+        _apply_tk_packet_actuation(
+            reg,
+            root=root,
+            brand_title_lbl=brand_title_lbl,
+            dash_ui=tk_dash_holder.get("ui"),
+            tk_nav_buttons=tk_nav_buttons,
+            tk_cat_buttons=tk_cat_buttons,
+            active_tk_page=active_tk_page,
+            show_page=show_page,
+            rebuild_pills_cb=_rebuild_tk_cat_pills,
+        )
+        pkt_ui = tk_packets_holder.get("ui")
+        if pkt_ui is not None and "sync_from_registry" in pkt_ui:
+            pkt_ui["sync_from_registry"](reg)
+
+    def _tk_rescan_packet_keys() -> Dict[str, Any]:
+        reg = getattr(app, "packet_registry", None)
+        if reg is None:
+            return {}
+        reg.rescan(create_dirs=True)
+        _tk_apply_packet_actuation()
+        refresh_lists()
+        summary = reg.summary_dict()
+        append_log(
+            f"\n[PACKETS] Rescan Keys -> {reg.edition_badge_text} "
+            f"(active={summary['installed_packets']}, missing={summary['missing_packets']})\n"
+        )
+        set_status(f"Rescanned packet keys: {reg.edition_badge_text}")
+        return summary
+
     def _tk_toggle_packet_enabled(packet_id: str, enabled: bool) -> Dict[str, Any]:
         reg = getattr(app, "packet_registry", None)
         if reg is None:
             return {"ok": True, "packet_id": packet_id, "enabled": bool(enabled), "restart_required": not bool(enabled)}
         res = reg.set_packet_enabled(packet_id, bool(enabled), raise_on_lockout=False)
-        dash_ui = tk_dash_holder.get("ui")
-        if dash_ui is not None:
-            dash_ui["set_edition_name"](reg.edition_name)
-            for dk in dash_ui["buttons"]:
-                dash_ui["set_button_locked"](dk, reg.is_view_locked(dk))
+        _tk_apply_packet_actuation()
         append_log(f"\n[PACKETS] {res.get('message', '')}\n")
         set_status(res.get("message", ""))
         return res
 
-    _safe_build_tk_page(
+    tk_packets_ui = _safe_build_tk_page(
         "packets",
         pages["packets"],
         lambda: build_tk_packets_page(
@@ -5381,12 +6025,14 @@ def _run_tkinter_gui(
             fg_main=FG_MAIN,
             fg_muted=FG_MUTED,
             packet_registry=tk_reg,
+            on_rescan=_tk_rescan_packet_keys,
             on_toggle_enabled=_tk_toggle_packet_enabled,
             enable_auto_update_boot=(not dry_run),
         ),
         bg_card=BG_CARD,
         append_log=append_log,
     )
+    tk_packets_holder["ui"] = tk_packets_ui
 
     _tk_live_stub: Dict[str, Any] = {
         "controller": SimpleNamespace(buffer_mode="auto"),
@@ -5413,6 +6059,7 @@ def _run_tkinter_gui(
                 toggle_global_dcd_cb=_toggle_tk_dcd,
                 alive_flag=_tk_alive,
                 root=root,
+                refresh_global_cb=refresh_lists,
                 bg_input=BG_INPUT,
                 fg_main=FG_MAIN,
                 fg_muted=FG_MUTED,
@@ -5495,8 +6142,42 @@ def _run_tkinter_gui(
     ttk.Button(
         dec_ribbon, text="Decode & Restore Selected Recording",
         command=lambda: bridge.decode_audio(
-            state_files["rx"][rx_list.curselection()[0]] if rx_list.curselection() else "", prof_var.get()
+            _tk_list_sel("rx", rx_list), prof_var.get()
         )
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        dec_ribbon, text="Import WAV...", style="Secondary.TButton",
+        command=lambda: _tk_import_packet(
+            "Import Cassette Audio Recording (Convert/Loop_folder/)",
+            dest_dir=app.received_dir,
+            filters=[("Cassette Audio", ["*.wav", "*.mp3", "*.flac", "*.ogg", "*.m4a"])],
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        dec_ribbon, text="Export Restored File...", style="Secondary.TButton",
+        command=lambda: _tk_export_packet(
+            "Export Restored File (Data_Archival)",
+            find_latest_file_in_dirs(
+                [
+                    app.cassette_text_dir,
+                    app.converted_dir,
+                    app.formatted_images_dir,
+                    app.formatted_video_dir,
+                    app.cassette_music_dir,
+                ]
+            )
+            or "",
+            clean_nbsc_name=False,
+            empty_msg="No restored file found in Formatted/ to export.",
+        ),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        dec_ribbon, text="Refresh List", style="Secondary.TButton",
+        command=lambda: (refresh_lists(), set_status("Refreshed Decode WAV list.")),
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        dec_ribbon, text="Open Formatted Folder", style="Secondary.TButton",
+        command=lambda: _tk_open_folder(app.converted_dir, "Formatted/"),
     ).pack(side="left")
 
     hw_ribbon = _make_tk_ribbon(p_hw)
@@ -5537,6 +6218,7 @@ def _run_tkinter_gui(
 
     root.protocol("WM_DELETE_WINDOW", _on_tk_close)
     show_page(resolve_startup_view(bridge.settings, pages.keys()), persist_last=False)
+    _tk_apply_packet_actuation()
     apply_settings_to_ui(trigger_diag=True)
     try:
         root.after_idle(lambda: (_sync_pages_scrolllayout(), _sync_sidebar_scroll()) if _tk_alive.get("ok") else None)
@@ -5566,6 +6248,7 @@ def _run_tkinter_gui(
     if dry_run:
         root.update_idletasks()
         _render_tk_aurora()
+        _render_tk_header()
         _on_tk_close()
         return
 
