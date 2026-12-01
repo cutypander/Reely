@@ -1592,7 +1592,7 @@ def build_tk_packets_page(
                 bg=bg_color,
                 highlightthickness=0,
                 bd=0,
-                cursor="pointer" if tk.TkVersion else "hand2",
+                cursor="hand2",
             )
             self._active: bool = bool(active)
             self._hovered: bool = False
