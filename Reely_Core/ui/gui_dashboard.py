@@ -747,6 +747,26 @@ def show_gtk4_shortcut_prompt(
     return dlg
 
 
+def _blend_hex_color(hex_a: str, hex_b: str, t: float) -> str:
+    """Linearly blend two `#RRGGBB` colors cleanly in pure stdlib."""
+    def _parse(h: str, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
+        s = str(h or "").strip().lstrip("#")
+        if len(s) == 6:
+            try:
+                return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+            except ValueError:
+                pass
+        return default
+
+    tt = max(0.0, min(1.0, float(t)))
+    r0, g0, b0 = _parse(hex_a, (89, 15, 15))
+    r1, g1, b1 = _parse(hex_b, (20, 20, 24))
+    r = int(round(r1 + (r0 - r1) * tt))
+    g = int(round(g1 + (g0 - g1) * tt))
+    b = int(round(b1 + (b0 - b1) * tt))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
 def build_tk_dashboard_page(
     *,
     app: Any,
@@ -758,82 +778,188 @@ def build_tk_dashboard_page(
     initial_edition_name: str = "Reely",
     is_dest_locked: Optional[Callable[[str], bool]] = None,
     bg_card: str = "#141418",
-    bg_tile: str = "#101014",
+    bg_tile: str = "#19191f",
     fg_main: str = "#f5f5f7",
     fg_muted: str = "#9ca3af",
     accent: str = "#991b1b",
     ui_font: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the Tkinter 7-Button Tape-Spool Hub Dashboard view."""
+    """Build the Tkinter 7-Button Radial Tape-Spool Hub Dashboard view."""
     import tkinter as tk
-    from tkinter import ttk
 
     font_fam = ui_font or (
         "Segoe UI" if os.name == "nt" else ("Helvetica" if sys.platform == "darwin" else "Sans")
     )
 
+    HUB_W = 716
+    HUB_H = 426
+    CX = 358.0
+    CY = 176.0
+    SPOOL_DIAM = 136
+    SPOOL_R = float(SPOOL_DIAM) * 0.5
+
     state: Dict[str, Any] = {
         "edition_name": str(initial_edition_name or "Reely"),
         "hover_key": None,
+        "spool_angle": math.pi * 0.5,
         "spool_loaded": False,
+        "honeycomb_count": 0,
+        "connector_keys": [],
+        "button_positions": {},
         "buttons": {},
         "locked": {},
     }
 
-    hdr_row = tk.Frame(parent_page, bg=bg_card)
-    hdr_row.pack(fill="x", pady=(0, 8))
-    tk.Label(
-        hdr_row,
-        text="Reely Control Hub",
+    dash_outer = tk.Frame(parent_page, bg=bg_card)
+    dash_outer.pack(fill="both", expand=True)
+
+    content_col = tk.Frame(dash_outer, bg=bg_card)
+    content_col.pack(expand=True, anchor="center", pady=(4, 6))
+
+    # Top Centered Brand Header (Cassette/Logo Icon + Bold Title + Muted Subtitle)
+    hdr_box = tk.Frame(content_col, bg=bg_card)
+    hdr_box.pack(pady=(0, 8))
+
+    logo_ico = (
+        load_tk_icon("reely_logo", target_px=64)
+        or load_tk_icon("cassette", target_px=64)
+        or load_tk_icon("system", target_px=56)
+    )
+    if logo_ico is not None:
+        logo_lbl = tk.Label(hdr_box, image=logo_ico, bg=bg_card)
+        logo_lbl._icon_ref = logo_ico
+        logo_lbl.pack(pady=(0, 6))
+
+    hdr_title_lbl = tk.Label(
+        hdr_box,
+        text="Ready to roll. Pick a deck or workspace.",
         bg=bg_card,
         fg="#ffffff",
-        font=(font_fam, 14, "bold"),
-        anchor="w",
-    ).pack(side="left")
-    edition_var = tk.StringVar(value=state["edition_name"])
-    tk.Label(
-        hdr_row,
-        textvariable=edition_var,
-        bg="#281116",
-        fg="#fca5a5",
-        font=(font_fam, 9, "bold"),
-        padx=10,
-        pady=3,
-    ).pack(side="right")
+        font=(font_fam, 15, "bold"),
+        justify="center",
+    )
+    hdr_title_lbl.pack()
 
-    tk.Label(
-        parent_page,
-        text="Select a workspace around the cassette spool or jump straight to deck calibration.",
+    def _format_edition_prompt(ed_name: str) -> str:
+        return f"{ed_name} Analog Tape Suite -- Choose a workspace below or use the sidebar anytime."
+
+    subtitle_var = tk.StringVar(value=_format_edition_prompt(state["edition_name"]))
+    subtitle_lbl = tk.Label(
+        hdr_box,
+        textvariable=subtitle_var,
         bg=bg_card,
         fg=fg_muted,
         font=(font_fam, 9),
-        anchor="w",
-    ).pack(fill="x", pady=(0, 10))
-
-    hub_grid = tk.Frame(parent_page, bg=bg_card)
-    hub_grid.pack(fill="both", expand=True, pady=(0, 8))
-    hub_grid.columnconfigure(0, weight=1, uniform="dash_col")
-    hub_grid.columnconfigure(1, weight=0)
-    hub_grid.columnconfigure(2, weight=1, uniform="dash_col")
-    hub_grid.rowconfigure(0, weight=1)
-
-    left_col = tk.Frame(hub_grid, bg=bg_card)
-    left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-    center_col = tk.Frame(hub_grid, bg=bg_card)
-    center_col.grid(row=0, column=1, sticky="n", padx=6)
-    right_col = tk.Frame(hub_grid, bg=bg_card)
-    right_col.grid(row=0, column=2, sticky="nsew", padx=(10, 0))
-
-    spool_canvas = tk.Canvas(
-        center_col,
-        width=180,
-        height=180,
-        bg="#0b0b0e",
-        highlightbackground="#3c181e",
-        highlightthickness=1,
+        justify="center",
     )
-    spool_canvas.pack(pady=(6, 6))
+    subtitle_lbl.pack(pady=(2, 0))
 
+    # Single Centered Canvas-Backed Radial Hub
+    hub_canvas = tk.Canvas(
+        content_col,
+        width=HUB_W,
+        height=HUB_H,
+        bg=bg_card,
+        highlightthickness=0,
+        bd=0,
+    )
+    hub_canvas.pack(anchor="center")
+
+    # 1. Subtle fading dark-red hexagonal honeycomb behind the central spool
+    hex_r = 15.0
+    fade_r = 126.0
+    dx = math.sqrt(3.0) * hex_r
+    dy = 1.5 * hex_r
+    max_cols = int(math.ceil((fade_r + hex_r * 2.0) / dx)) + 1
+    max_rows = int(math.ceil((fade_r + hex_r * 2.0) / dy)) + 1
+    for row_i in range(-max_rows, max_rows + 1):
+        hy = CY + float(row_i) * dy
+        x_off = (0.5 * dx) if (row_i & 1) else 0.0
+        for col_i in range(-max_cols, max_cols + 1):
+            hx = CX + float(col_i) * dx + x_off
+            dist = math.hypot(hx - CX, hy - CY)
+            if dist > fade_r:
+                continue
+            fade = max(0.0, min(1.0, (fade_r - dist) / (fade_r * 0.50)))
+            if fade <= 0.04:
+                continue
+            pts: List[float] = []
+            for k in range(6):
+                ang = math.radians(60 * k - 30)
+                pts.extend((hx + hex_r * math.cos(ang), hy + hex_r * math.sin(ang)))
+            hub_canvas.create_polygon(
+                *pts,
+                fill="",
+                outline=_blend_hex_color("#590f0f", bg_card, fade),
+                width=1,
+                tags="honeycomb",
+            )
+            state["honeycomb_count"] += 1
+
+    # 2. Subtle ambient radial spool halo (no boxy border around the spool)
+    for halo_r, halo_t in ((SPOOL_R + 28.0, 0.35), (SPOOL_R + 14.0, 0.65), (SPOOL_R + 4.0, 0.90)):
+        hub_canvas.create_oval(
+            CX - halo_r,
+            CY - halo_r,
+            CX + halo_r,
+            CY + halo_r,
+            fill=_blend_hex_color("#291015", bg_card, halo_t),
+            outline="",
+            tags="halo",
+        )
+
+    # 3. Radial Card Placement Coordinates & Connector Geometry
+    left_xs = (44.0, 10.0, 44.0)
+    left_ys = (24.0, 145.0, 266.0)
+    right_xs = (456.0, 490.0, 456.0)
+    right_ys = (24.0, 145.0, 266.0)
+
+    node_specs: Dict[str, Dict[str, Any]] = {}
+    for dest_key, title, subtitle, icon_key, side, row_idx in DASHBOARD_DESTINATIONS:
+        if side == "left":
+            bx, by, bw, bh = left_xs[row_idx], left_ys[row_idx], 216.0, 62.0
+            ix, iy = bx + bw, by + bh * 0.5
+        elif side == "right":
+            bx, by, bw, bh = right_xs[row_idx], right_ys[row_idx], 216.0, 62.0
+            ix, iy = bx, by + bh * 0.5
+        else:
+            bx, by, bw, bh = 244.0, 352.0, 228.0, 62.0
+            ix, iy = bx + bw * 0.5, by
+
+        angle = math.atan2(iy - CY, ix - CX)
+        ux, uy = math.cos(angle), math.sin(angle)
+        sx = CX + ux * (SPOOL_R - 2.0)
+        sy = CY + uy * (SPOOL_R - 2.0)
+
+        hub_canvas.create_line(
+            sx,
+            sy,
+            ix,
+            iy,
+            fill="#6b1d22" if side == "bottom" else "#272730",
+            width=1.4 if side == "bottom" else 1.0,
+            tags=("connector", f"conn_{dest_key}"),
+        )
+        state["connector_keys"].append(dest_key)
+        state["button_positions"][dest_key] = (bx, by)
+        node_specs[dest_key] = {
+            "key": dest_key,
+            "title": title,
+            "subtitle": subtitle,
+            "icon_key": icon_key,
+            "side": side,
+            "bx": bx,
+            "by": by,
+            "bw": bw,
+            "bh": bh,
+            "ix": ix,
+            "iy": iy,
+            "sx": sx,
+            "sy": sy,
+            "angle": angle,
+        }
+
+    # 4. Central Tape Spool Asset (PIL centered + rotatable -> tk.PhotoImage -> vector fallback)
     root_dir = getattr(
         app,
         "root_dir",
@@ -849,56 +975,97 @@ def build_tk_dashboard_page(
                 spool_path = cand
                 break
 
-    spool_photo = None
+    pil_spool_base = None
+    pil_tk_mod = None
+    static_spool_photo = None
+    rotated_spool_cache: Dict[int, Any] = {}
+
     if spool_path and os.path.isfile(spool_path):
         try:
             from PIL import Image, ImageTk  # type: ignore
 
-            im = Image.open(spool_path).convert("RGBA")
+            raw_im = Image.open(spool_path).convert("RGBA")
+            scale = float(SPOOL_DIAM) / (SPOOL_OPAQUE_DIAMETER_PX + 12.0)
+            rw, rh = raw_im.size
+            sw_px = max(16, int(round(rw * scale)))
+            sh_px = max(16, int(round(rh * scale)))
             resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-            im = im.resize((142, 142), resample)
-            spool_photo = ImageTk.PhotoImage(im)
+            scaled_im = raw_im.resize((sw_px, sh_px), resample)
+            cx_scaled = int(round(SPOOL_CENTER_PX[0] * scale))
+            cy_scaled = int(round(SPOOL_CENTER_PX[1] * scale))
+            centered_im = Image.new("RGBA", (SPOOL_DIAM, SPOOL_DIAM), (0, 0, 0, 0))
+            centered_im.paste(scaled_im, (SPOOL_DIAM // 2 - cx_scaled, SPOOL_DIAM // 2 - cy_scaled), scaled_im)
+            pil_spool_base = centered_im
+            pil_tk_mod = (Image, ImageTk)
+            state["spool_loaded"] = True
         except Exception:
             try:
-                raw = tk.PhotoImage(file=spool_path)
-                w_px = max(1, int(raw.width()))
-                sub = max(1, int(round(w_px / 142.0)))
-                spool_photo = raw.subsample(sub, sub) if sub > 1 else raw
+                raw_tk = tk.PhotoImage(file=spool_path)
+                w_px = max(1, int(raw_tk.width()))
+                sub = max(1, int(round(w_px / float(SPOOL_DIAM))))
+                static_spool_photo = raw_tk.subsample(sub, sub) if sub > 1 else raw_tk
+                state["spool_loaded"] = True
             except Exception:
-                spool_photo = None
+                static_spool_photo = None
 
-    if spool_photo is not None:
-        spool_canvas._spool_photo_ref = spool_photo
-        spool_canvas.create_image(90, 90, image=spool_photo, anchor="center", tags="spool")
-        state["spool_loaded"] = True
-    else:
-        spool_canvas.create_oval(22, 22, 158, 158, outline="#b91c1c", width=3, fill="#151014")
-        spool_canvas.create_oval(58, 58, 122, 122, outline="#7f1d1d", width=2, fill="#0b0b0e")
-        for ang_deg in range(0, 360, 60):
-            rad = math.radians(ang_deg)
-            spool_canvas.create_line(
-                90 + 26 * math.cos(rad),
-                90 + 26 * math.sin(rad),
-                90 + 34 * math.cos(rad),
-                90 + 34 * math.sin(rad),
-                fill="#fca5a5",
-                width=2,
-            )
+    def _draw_spool(angle_rad: float) -> None:
+        if hasattr(hub_canvas, "delete"):
+            hub_canvas.delete("spool_part")
+        if pil_spool_base is not None and pil_tk_mod is not None:
+            ImageMod, ImageTkMod = pil_tk_mod
+            rot_cw_rad = angle_rad - SPOOL_NOTCH_NATIVE_RAD
+            rot_ccw_deg = int(round(-math.degrees(rot_cw_rad))) % 360
+            photo = rotated_spool_cache.get(rot_ccw_deg)
+            if photo is None:
+                resample = getattr(getattr(ImageMod, "Resampling", ImageMod), "BICUBIC", ImageMod.BILINEAR)
+                rot_im = pil_spool_base.rotate(rot_ccw_deg, resample=resample, expand=False)
+                photo = ImageTkMod.PhotoImage(rot_im)
+                rotated_spool_cache[rot_ccw_deg] = photo
+            hub_canvas._spool_photo_ref = photo
+            hub_canvas.create_image(CX, CY, image=photo, anchor="center", tags="spool_part")
+            return
+        if static_spool_photo is not None:
+            hub_canvas._spool_photo_ref = static_spool_photo
+            hub_canvas.create_image(CX, CY, image=static_spool_photo, anchor="center", tags="spool_part")
+            return
 
-    hover_lbl_var = tk.StringVar(value="Hover or click a hub tile")
-    tk.Label(
-        center_col,
-        textvariable=hover_lbl_var,
-        bg=bg_card,
-        fg=fg_muted,
-        font=(font_fam, 8),
-        wraplength=175,
-        justify="center",
-    ).pack()
+        # Crisp vector spool fallback when PNG loading is unavailable
+        r_outer = SPOOL_R - 4.0
+        r_mid = SPOOL_R * 0.64
+        r_hub = 22.0
+        hub_canvas.create_oval(
+            CX - r_outer, CY - r_outer, CX + r_outer, CY + r_outer,
+            fill="#28282f", outline="#44444e", width=2, tags="spool_part",
+        )
+        hub_canvas.create_oval(
+            CX - r_mid, CY - r_mid, CX + r_mid, CY + r_mid,
+            fill="#7f1d1d", outline="#b91c1c", width=1.5, tags="spool_part",
+        )
+        hub_canvas.create_oval(
+            CX - r_hub, CY - r_hub, CX + r_hub, CY + r_hub,
+            fill="#141418", outline="#52525b", width=1.5, tags="spool_part",
+        )
+        ux, uy = math.cos(angle_rad), math.sin(angle_rad)
+        hub_canvas.create_line(
+            CX + ux * 10.0, CY + uy * 10.0,
+            CX + ux * (r_outer - 8.0), CY + uy * (r_outer - 8.0),
+            fill="#ef4444", width=3, tags="spool_part",
+        )
 
-    bot_row = tk.Frame(parent_page, bg=bg_card)
-    bot_row.pack(fill="x", pady=(4, 0))
+    def _draw_hover_connector(dest_key: Optional[str]) -> None:
+        if hasattr(hub_canvas, "delete"):
+            hub_canvas.delete("hover_fx")
+        if not dest_key or dest_key not in node_specs:
+            return
+        sp = node_specs[dest_key]
+        sx, sy = float(sp["sx"]), float(sp["sy"])
+        ix, iy = float(sp["ix"]), float(sp["iy"])
+        hub_canvas.create_line(sx, sy, ix, iy, fill="#dc2626", width=2.5, tags="hover_fx")
+        hub_canvas.create_oval(sx - 3.5, sy - 3.5, sx + 3.5, sy + 3.5, fill="#ef4444", outline="", tags="hover_fx")
 
+    _draw_spool(state["spool_angle"])
+
+    # 5. Seven Compact Radially Placed Cards
     tile_widgets: Dict[str, Dict[str, Any]] = {}
 
     def _apply_tile_style(dest_key: str) -> None:
@@ -907,23 +1074,39 @@ def build_tk_dashboard_page(
             return
         locked = bool(state["locked"].get(dest_key, False))
         hovered = state["hover_key"] == dest_key
+        is_cal = info["side"] == "bottom"
         if locked:
             bg_now = "#121216"
-            bd_now = "#27272a"
+            bd_now = "#232329"
+            bd_thick = 1
             fg_t = "#71717a"
             fg_s = "#52525b"
         elif hovered:
-            bg_now = "#2b1318"
+            bg_now = "#271418"
             bd_now = "#dc2626"
+            bd_thick = 2 if is_cal else 1
             fg_t = "#ffffff"
             fg_s = "#fecaca"
-        else:
-            bg_now = bg_tile
-            bd_now = "#38181f"
+        elif is_cal:
+            bg_now = "#1d1316"
+            bd_now = accent
+            bd_thick = 2
             fg_t = fg_main
             fg_s = fg_muted
+        else:
+            bg_now = bg_tile
+            bd_now = "#2b2b34"
+            bd_thick = 1
+            fg_t = fg_main
+            fg_s = fg_muted
+
         tile = info["tile"]
-        tile.configure(bg=bg_now, highlightbackground=bd_now, cursor="arrow" if locked else "hand2")
+        tile.configure(
+            bg=bg_now,
+            highlightbackground=bd_now,
+            highlightthickness=bd_thick,
+            cursor="arrow" if locked else "hand2",
+        )
         for child in info["children"]:
             try:
                 child.configure(bg=bg_now, cursor="arrow" if locked else "hand2")
@@ -932,16 +1115,44 @@ def build_tk_dashboard_page(
         info["title_lbl"].configure(fg=fg_t)
         info["sub_lbl"].configure(fg=fg_s)
 
-    def _on_tile_enter(dest_key: str, title: str) -> None:
-        state["hover_key"] = dest_key
-        hover_lbl_var.set(title)
-        _apply_tile_style(dest_key)
+    def _is_descendant_of(widget: Any, ancestor: Any) -> bool:
+        cur = widget
+        while cur is not None:
+            if cur is ancestor:
+                return True
+            cur = getattr(cur, "master", None)
+        return False
 
-    def _on_tile_leave(dest_key: str) -> None:
+    def _set_hover(dest_key: Optional[str]) -> None:
+        prev = state["hover_key"]
+        if prev == dest_key:
+            return
+        state["hover_key"] = dest_key
+        if prev and prev in tile_widgets:
+            _apply_tile_style(prev)
+        if dest_key and dest_key in node_specs:
+            state["spool_angle"] = float(node_specs[dest_key]["angle"])
+            _draw_hover_connector(dest_key)
+            _draw_spool(state["spool_angle"])
+            _apply_tile_style(dest_key)
+        else:
+            _draw_hover_connector(None)
+            _draw_spool(state["spool_angle"])
+
+    def _on_tile_leave(event: Any, dest_key: str) -> None:
+        info = tile_widgets.get(dest_key)
+        if info is not None and hasattr(hub_canvas, "winfo_containing"):
+            xr = getattr(event, "x_root", None)
+            yr = getattr(event, "y_root", None)
+            if xr is not None and yr is not None:
+                try:
+                    under = hub_canvas.winfo_containing(int(xr), int(yr))
+                    if under is not None and _is_descendant_of(under, info["tile"]):
+                        return
+                except Exception:
+                    pass
         if state["hover_key"] == dest_key:
-            state["hover_key"] = None
-            hover_lbl_var.set("Hover or click a hub tile")
-        _apply_tile_style(dest_key)
+            _set_hover(None)
 
     def _on_tile_click(dest_key: str, title: str) -> None:
         if state["locked"].get(dest_key, False):
@@ -949,48 +1160,40 @@ def build_tk_dashboard_page(
             return
         show_page(dest_key)
 
-    for dest_key, title, subtitle, icon_key, side, row_idx in DASHBOARD_DESTINATIONS:
-        if side == "left":
-            host = left_col
-        elif side == "right":
-            host = right_col
-        else:
-            host = bot_row
-
+    for dest_key, title, subtitle, icon_key, side, _row_idx in DASHBOARD_DESTINATIONS:
+        sp = node_specs[dest_key]
+        is_cal = side == "bottom"
+        tile_bg0 = "#1d1316" if is_cal else bg_tile
         tile = tk.Frame(
-            host,
-            bg=bg_tile,
-            highlightbackground="#38181f",
-            highlightthickness=1,
+            hub_canvas,
+            bg=tile_bg0,
+            highlightbackground=accent if is_cal else "#2b2b34",
+            highlightthickness=2 if is_cal else 1,
             padx=10,
             pady=8,
             cursor="hand2",
         )
-        if side == "bottom":
-            tile.pack(fill="x", padx=90, pady=(4, 2))
-        else:
-            tile.pack(fill="x", pady=5)
 
         children: List[Any] = []
-        row_inner = tk.Frame(tile, bg=bg_tile, cursor="hand2")
-        row_inner.pack(fill="x")
+        row_inner = tk.Frame(tile, bg=tile_bg0, cursor="hand2")
+        row_inner.pack(fill="both", expand=True)
         children.append(row_inner)
 
         ico = load_tk_icon(icon_key, target_px=20)
         if ico is not None:
-            ico_lbl = tk.Label(row_inner, image=ico, bg=bg_tile, cursor="hand2")
+            ico_lbl = tk.Label(row_inner, image=ico, bg=tile_bg0, cursor="hand2")
             ico_lbl._icon_ref = ico
             ico_lbl.pack(side="left", padx=(0, 8))
             children.append(ico_lbl)
 
-        txt_box = tk.Frame(row_inner, bg=bg_tile, cursor="hand2")
+        txt_box = tk.Frame(row_inner, bg=tile_bg0, cursor="hand2")
         txt_box.pack(side="left", fill="x", expand=True)
         children.append(txt_box)
 
         title_lbl = tk.Label(
             txt_box,
             text=title,
-            bg=bg_tile,
+            bg=tile_bg0,
             fg=fg_main,
             font=(font_fam, 10, "bold"),
             anchor="w",
@@ -1000,7 +1203,7 @@ def build_tk_dashboard_page(
         sub_lbl = tk.Label(
             txt_box,
             text=subtitle,
-            bg=bg_tile,
+            bg=tile_bg0,
             fg=fg_muted,
             font=(font_fam, 8),
             anchor="w",
@@ -1017,14 +1220,24 @@ def build_tk_dashboard_page(
             "title_lbl": title_lbl,
             "sub_lbl": sub_lbl,
             "title": title,
+            "side": side,
         }
         state["buttons"][dest_key] = tile
         _apply_tile_style(dest_key)
 
         for target_w in (tile, *children):
             target_w.bind("<Button-1>", lambda _e, dk=dest_key, t=title: _on_tile_click(dk, t))
-            target_w.bind("<Enter>", lambda _e, dk=dest_key, t=title: _on_tile_enter(dk, t))
-            target_w.bind("<Leave>", lambda _e, dk=dest_key: _on_tile_leave(dk))
+            target_w.bind("<Enter>", lambda _e, dk=dest_key: _set_hover(dk))
+            target_w.bind("<Leave>", lambda e, dk=dest_key: _on_tile_leave(e, dk))
+
+        hub_canvas.create_window(
+            float(sp["bx"]),
+            float(sp["by"]),
+            window=tile,
+            anchor="nw",
+            width=int(sp["bw"]),
+            height=int(sp["bh"]),
+        )
 
     def set_button_locked(dest_key: str, locked: bool) -> None:
         if dest_key in tile_widgets:
@@ -1034,27 +1247,28 @@ def build_tk_dashboard_page(
     def set_edition_name(name: str) -> None:
         clean = str(name or "Reely")
         state["edition_name"] = clean
-        edition_var.set(clean)
+        subtitle_var.set(_format_edition_prompt(clean))
 
     def set_hovered_key(dest_key: Optional[str]) -> None:
-        prev = state["hover_key"]
-        state["hover_key"] = dest_key
-        if prev and prev in tile_widgets:
-            _apply_tile_style(prev)
-        if dest_key and dest_key in tile_widgets:
-            hover_lbl_var.set(tile_widgets[dest_key]["title"])
-            _apply_tile_style(dest_key)
-        else:
-            hover_lbl_var.set("Hover or click a hub tile")
+        _set_hover(dest_key)
 
     return {
         "buttons": state["buttons"],
+        "header_widgets": {
+            "title": hdr_title_lbl,
+            "subtitle": subtitle_lbl,
+            "subtitle_var": subtitle_var,
+        },
+        "hub_canvas": hub_canvas,
         "set_button_locked": set_button_locked,
         "set_edition_name": set_edition_name,
         "set_hovered_key": set_hovered_key,
-        "shutdown": lambda: None,
+        "shutdown": lambda: rotated_spool_cache.clear(),
         "get_state": lambda: {
             "button_keys": [d[0] for d in DASHBOARD_DESTINATIONS],
+            "button_positions": dict(state["button_positions"]),
+            "honeycomb_count": int(state["honeycomb_count"]),
+            "connector_keys": list(state["connector_keys"]),
             "spool_loaded": bool(state["spool_loaded"]),
             "edition_name": state["edition_name"],
             "hover_key": state["hover_key"],
