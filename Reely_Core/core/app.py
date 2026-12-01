@@ -1576,7 +1576,7 @@ class CassetteApp:
             wf.writeframes(noisy_arr.tobytes())
 
         decoded_tracks = modem.decode_from_wav_bytes(bio_out.getvalue())
-        test_dir = f"/tmp/cassette_test_verify_{os.getpid()}"
+        test_dir = os.path.join(tempfile.gettempdir(), f"cassette_test_verify_{os.getpid()}")
         try:
             res = TapeArchive.unpack(decoded_tracks[0], test_dir)
             print(f"\n{GREEN}{BOLD}✔ SELF-TEST PASSED 100%! DATA INTEGRITY GUARANTEED!{RESET}")

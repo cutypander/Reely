@@ -744,3 +744,318 @@ def show_gtk4_shortcut_prompt(
     if present:
         dlg.present()
     return dlg
+
+
+def build_tk_dashboard_page(
+    *,
+    app: Any,
+    parent_page: Any,
+    load_tk_icon: Callable[..., Optional[Any]],
+    get_asset_icon_path: Callable[..., Optional[str]],
+    show_page: Callable[[str], Any],
+    set_status: Callable[[str], None],
+    initial_edition_name: str = "Reely",
+    is_dest_locked: Optional[Callable[[str], bool]] = None,
+    bg_card: str = "#141418",
+    bg_tile: str = "#101014",
+    fg_main: str = "#f5f5f7",
+    fg_muted: str = "#9ca3af",
+    accent: str = "#991b1b",
+    ui_font: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the Tkinter 7-Button Tape-Spool Hub Dashboard view."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    font_fam = ui_font or (
+        "Segoe UI" if os.name == "nt" else ("Helvetica" if os.sys.platform == "darwin" else "Sans")
+    )
+
+    state: Dict[str, Any] = {
+        "edition_name": str(initial_edition_name or "Reely"),
+        "hover_key": None,
+        "spool_loaded": False,
+        "buttons": {},
+        "locked": {},
+    }
+
+    hdr_row = tk.Frame(parent_page, bg=bg_card)
+    hdr_row.pack(fill="x", pady=(0, 8))
+    tk.Label(
+        hdr_row,
+        text="Reely Control Hub",
+        bg=bg_card,
+        fg="#ffffff",
+        font=(font_fam, 14, "bold"),
+        anchor="w",
+    ).pack(side="left")
+    edition_var = tk.StringVar(value=state["edition_name"])
+    tk.Label(
+        hdr_row,
+        textvariable=edition_var,
+        bg="#281116",
+        fg="#fca5a5",
+        font=(font_fam, 9, "bold"),
+        padx=10,
+        pady=3,
+    ).pack(side="right")
+
+    tk.Label(
+        parent_page,
+        text="Select a workspace around the cassette spool or jump straight to deck calibration.",
+        bg=bg_card,
+        fg=fg_muted,
+        font=(font_fam, 9),
+        anchor="w",
+    ).pack(fill="x", pady=(0, 10))
+
+    hub_grid = tk.Frame(parent_page, bg=bg_card)
+    hub_grid.pack(fill="both", expand=True, pady=(0, 8))
+    hub_grid.columnconfigure(0, weight=1, uniform="dash_col")
+    hub_grid.columnconfigure(1, weight=0)
+    hub_grid.columnconfigure(2, weight=1, uniform="dash_col")
+
+    left_col = tk.Frame(hub_grid, bg=bg_card)
+    left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+    center_col = tk.Frame(hub_grid, bg=bg_card)
+    center_col.grid(row=0, column=1, sticky="n", padx=6)
+    right_col = tk.Frame(hub_grid, bg=bg_card)
+    right_col.grid(row=0, column=2, sticky="nsew", padx=(10, 0))
+
+    spool_canvas = tk.Canvas(
+        center_col,
+        width=180,
+        height=180,
+        bg="#0b0b0e",
+        highlightbackground="#3c181e",
+        highlightthickness=1,
+    )
+    spool_canvas.pack(pady=(6, 6))
+
+    root_dir = getattr(
+        app,
+        "root_dir",
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    )
+    spool_path = get_asset_icon_path("spool_selector", root_dir=root_dir, prefer_svg=False)
+    if not spool_path:
+        for cand in (
+            os.path.join(root_dir, "Assets_n_Data", "assets", "Cass_spool_selector.png"),
+            os.path.join(root_dir, "assets", "Cass_spool_selector.png"),
+        ):
+            if os.path.isfile(cand):
+                spool_path = cand
+                break
+
+    spool_photo = None
+    if spool_path and os.path.isfile(spool_path):
+        try:
+            from PIL import Image, ImageTk  # type: ignore
+
+            im = Image.open(spool_path).convert("RGBA")
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            im = im.resize((142, 142), resample)
+            spool_photo = ImageTk.PhotoImage(im)
+        except Exception:
+            try:
+                raw = tk.PhotoImage(file=spool_path)
+                w_px = max(1, int(raw.width()))
+                sub = max(1, int(round(w_px / 142.0)))
+                spool_photo = raw.subsample(sub, sub) if sub > 1 else raw
+            except Exception:
+                spool_photo = None
+
+    if spool_photo is not None:
+        spool_canvas._spool_photo_ref = spool_photo
+        spool_canvas.create_image(90, 90, image=spool_photo, anchor="center", tags="spool")
+        state["spool_loaded"] = True
+    else:
+        spool_canvas.create_oval(22, 22, 158, 158, outline="#b91c1c", width=3, fill="#151014")
+        spool_canvas.create_oval(58, 58, 122, 122, outline="#7f1d1d", width=2, fill="#0b0b0e")
+        for ang_deg in range(0, 360, 60):
+            rad = math.radians(ang_deg)
+            spool_canvas.create_line(
+                90 + 26 * math.cos(rad),
+                90 + 26 * math.sin(rad),
+                90 + 34 * math.cos(rad),
+                90 + 34 * math.sin(rad),
+                fill="#fca5a5",
+                width=2,
+            )
+
+    hover_lbl_var = tk.StringVar(value="Hover or click a hub tile")
+    tk.Label(
+        center_col,
+        textvariable=hover_lbl_var,
+        bg=bg_card,
+        fg=fg_muted,
+        font=(font_fam, 8),
+        wraplength=175,
+        justify="center",
+    ).pack()
+
+    bot_row = tk.Frame(parent_page, bg=bg_card)
+    bot_row.pack(fill="x", pady=(4, 0))
+
+    tile_widgets: Dict[str, Dict[str, Any]] = {}
+
+    def _apply_tile_style(dest_key: str) -> None:
+        info = tile_widgets.get(dest_key)
+        if not info:
+            return
+        locked = bool(state["locked"].get(dest_key, False))
+        hovered = state["hover_key"] == dest_key
+        if locked:
+            bg_now = "#121216"
+            bd_now = "#27272a"
+            fg_t = "#71717a"
+            fg_s = "#52525b"
+        elif hovered:
+            bg_now = "#2b1318"
+            bd_now = "#dc2626"
+            fg_t = "#ffffff"
+            fg_s = "#fecaca"
+        else:
+            bg_now = bg_tile
+            bd_now = "#38181f"
+            fg_t = fg_main
+            fg_s = fg_muted
+        tile = info["tile"]
+        tile.configure(bg=bg_now, highlightbackground=bd_now, cursor="arrow" if locked else "hand2")
+        for child in info["children"]:
+            try:
+                child.configure(bg=bg_now, cursor="arrow" if locked else "hand2")
+            except Exception:
+                pass
+        info["title_lbl"].configure(fg=fg_t)
+        info["sub_lbl"].configure(fg=fg_s)
+
+    def _on_tile_enter(dest_key: str, title: str) -> None:
+        state["hover_key"] = dest_key
+        hover_lbl_var.set(title)
+        _apply_tile_style(dest_key)
+
+    def _on_tile_leave(dest_key: str) -> None:
+        if state["hover_key"] == dest_key:
+            state["hover_key"] = None
+            hover_lbl_var.set("Hover or click a hub tile")
+        _apply_tile_style(dest_key)
+
+    def _on_tile_click(dest_key: str, title: str) -> None:
+        if state["locked"].get(dest_key, False):
+            set_status(f"'{title}' packet is currently disabled or uninstalled.")
+            return
+        show_page(dest_key)
+
+    for dest_key, title, subtitle, icon_key, side, row_idx in DASHBOARD_DESTINATIONS:
+        if side == "left":
+            host = left_col
+        elif side == "right":
+            host = right_col
+        else:
+            host = bot_row
+
+        tile = tk.Frame(
+            host,
+            bg=bg_tile,
+            highlightbackground="#38181f",
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+            cursor="hand2",
+        )
+        if side == "bottom":
+            tile.pack(fill="x", padx=90, pady=(4, 2))
+        else:
+            tile.pack(fill="x", pady=5)
+
+        children: List[Any] = []
+        row_inner = tk.Frame(tile, bg=bg_tile, cursor="hand2")
+        row_inner.pack(fill="x")
+        children.append(row_inner)
+
+        ico = load_tk_icon(icon_key, target_px=20)
+        if ico is not None:
+            ico_lbl = tk.Label(row_inner, image=ico, bg=bg_tile, cursor="hand2")
+            ico_lbl._icon_ref = ico
+            ico_lbl.pack(side="left", padx=(0, 8))
+            children.append(ico_lbl)
+
+        txt_box = tk.Frame(row_inner, bg=bg_tile, cursor="hand2")
+        txt_box.pack(side="left", fill="x", expand=True)
+        children.append(txt_box)
+
+        title_lbl = tk.Label(
+            txt_box,
+            text=title,
+            bg=bg_tile,
+            fg=fg_main,
+            font=(font_fam, 10, "bold"),
+            anchor="w",
+            cursor="hand2",
+        )
+        title_lbl.pack(fill="x")
+        sub_lbl = tk.Label(
+            txt_box,
+            text=subtitle,
+            bg=bg_tile,
+            fg=fg_muted,
+            font=(font_fam, 8),
+            anchor="w",
+            cursor="hand2",
+        )
+        sub_lbl.pack(fill="x")
+        children.extend((title_lbl, sub_lbl))
+
+        locked_init = bool(is_dest_locked(dest_key)) if is_dest_locked is not None else False
+        state["locked"][dest_key] = locked_init
+        tile_widgets[dest_key] = {
+            "tile": tile,
+            "children": children,
+            "title_lbl": title_lbl,
+            "sub_lbl": sub_lbl,
+            "title": title,
+        }
+        state["buttons"][dest_key] = tile
+        _apply_tile_style(dest_key)
+
+        for target_w in (tile, *children):
+            target_w.bind("<Button-1>", lambda _e, dk=dest_key, t=title: _on_tile_click(dk, t))
+            target_w.bind("<Enter>", lambda _e, dk=dest_key, t=title: _on_tile_enter(dk, t))
+            target_w.bind("<Leave>", lambda _e, dk=dest_key: _on_tile_leave(dk))
+
+    def set_button_locked(dest_key: str, locked: bool) -> None:
+        if dest_key in tile_widgets:
+            state["locked"][dest_key] = bool(locked)
+            _apply_tile_style(dest_key)
+
+    def set_edition_name(name: str) -> None:
+        clean = str(name or "Reely")
+        state["edition_name"] = clean
+        edition_var.set(clean)
+
+    def set_hovered_key(dest_key: Optional[str]) -> None:
+        prev = state["hover_key"]
+        state["hover_key"] = dest_key
+        if prev and prev in tile_widgets:
+            _apply_tile_style(prev)
+        if dest_key and dest_key in tile_widgets:
+            hover_lbl_var.set(tile_widgets[dest_key]["title"])
+            _apply_tile_style(dest_key)
+        else:
+            hover_lbl_var.set("Hover or click a hub tile")
+
+    return {
+        "buttons": state["buttons"],
+        "set_button_locked": set_button_locked,
+        "set_edition_name": set_edition_name,
+        "set_hovered_key": set_hovered_key,
+        "shutdown": lambda: None,
+        "get_state": lambda: {
+            "button_keys": [d[0] for d in DASHBOARD_DESTINATIONS],
+            "spool_loaded": bool(state["spool_loaded"]),
+            "edition_name": state["edition_name"],
+            "hover_key": state["hover_key"],
+            "locked": dict(state["locked"]),
+        },
+    }

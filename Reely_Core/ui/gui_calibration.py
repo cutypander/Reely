@@ -897,7 +897,17 @@ def build_tk_calibration_page(
     ttk.Checkbutton(row2, text="Bypass Calibration (Expect Flat Return)", style="Sub.TCheckbutton", variable=bypass_var).pack(side="left", padx=(0, 12))
     ttk.Label(row2, text="Expiry (days):", style="Card.TLabel").pack(side="left", padx=(0, 4))
     expiry_var = tk.IntVar(value=int(state["profile"].expiry_days))
-    tk.Spinbox(row2, from_=7, to=365, textvariable=expiry_var, width=5, bg=bg_input, fg=fg_main, relief="flat").pack(side="left", padx=(0, 10))
+    tk.Spinbox(
+        row2,
+        from_=7,
+        to=365,
+        textvariable=expiry_var,
+        width=5,
+        bg=bg_input,
+        fg=fg_main,
+        insertbackground=fg_main,
+        relief="flat",
+    ).pack(side="left", padx=(0, 10))
     ttk.Label(row2, text="Deck Label:", style="Card.TLabel").pack(side="left", padx=(0, 4))
     deck_var = tk.StringVar(value=state["profile"].deck_label)
     deck_entry_tk = ttk.Entry(row2, textvariable=deck_var, width=28)
@@ -1066,6 +1076,12 @@ def build_tk_calibration_page(
         on_profile_changed(prof)
         set_status(f"Deck Routing updated ({reg.status_badge()[1]}).")
 
+    def _safe_expiry() -> int:
+        try:
+            return max(7, min(365, int(expiry_var.get())))
+        except Exception:
+            return 90
+
     def _on_register_new() -> None:
         reg = DeckRegistry.load()
         lbl = deck_var.get().strip() or f"Deck {len(reg.decks) + 1}"
@@ -1076,7 +1092,7 @@ def build_tk_calibration_page(
             deck_id=did,
             deck_label=lbl,
             tape_type=tape_label_to_key.get(tape_var.get(), "type_i"),
-            expiry_days=max(7, min(365, int(expiry_var.get()))),
+            expiry_days=_safe_expiry(),
             bypassed=bool(bypass_var.get()),
             encoding_target_mode=enc_label_to_key.get(enc_var.get(), "hifi"),
         )
@@ -1108,10 +1124,7 @@ def build_tk_calibration_page(
         prof.tape_type = tape_label_to_key.get(tape_var.get(), "type_i")
         prof.encoding_target_mode = enc_label_to_key.get(enc_var.get(), "hifi")
         prof.bypassed = bool(bypass_var.get())
-        try:
-            prof.expiry_days = max(7, min(365, int(expiry_var.get())))
-        except Exception:
-            prof.expiry_days = 90
+        prof.expiry_days = _safe_expiry()
         if deck_var.get().strip():
             prof.deck_label = deck_var.get().strip()
             if not prof.deck_id or prof.deck_id == "uncalibrated_deck":
@@ -1138,7 +1151,7 @@ def build_tk_calibration_page(
     def _rec_analyze_task() -> None:
         tk_key = tape_label_to_key.get(tape_var.get(), "type_i")
         enc_mode = enc_label_to_key.get(enc_var.get(), "hifi")
-        exp_days = max(7, min(365, int(expiry_var.get())))
+        exp_days = _safe_expiry()
         d_label = deck_var.get().strip() or "Connected Cassette Deck"
         with tempfile.TemporaryDirectory(prefix="nbsc_cal_rx_") as td:
             rx_wav = os.path.join(td, "cal_4part_return.wav")
@@ -1159,7 +1172,7 @@ def build_tk_calibration_page(
     def _analyze_wav_task(wav_p: str) -> None:
         tk_key = tape_label_to_key.get(tape_var.get(), "type_i")
         enc_mode = enc_label_to_key.get(enc_var.get(), "hifi")
-        exp_days = max(7, min(365, int(expiry_var.get())))
+        exp_days = _safe_expiry()
         d_label = deck_var.get().strip() or os.path.basename(wav_p)
         try:
             from Reely_Core.audio.audio_hw import DeviceManager, PipeWireMixer
@@ -1179,7 +1192,7 @@ def build_tk_calibration_page(
 
     def _run_sim_task(sim_name: str) -> None:
         tk_key = tape_label_to_key.get(tape_var.get(), "type_i")
-        exp_days = max(7, min(365, int(expiry_var.get())))
+        exp_days = _safe_expiry()
         custom_lbl = deck_var.get().strip()
         lbl_arg = custom_lbl if (route_lbl_to_key.get(route_var.get()) == "new_deck" and custom_lbl) else None
         prof = DeckCalibrator.run_simulated_4part_calibration(

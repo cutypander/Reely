@@ -394,24 +394,42 @@ class VideoCrusher:
         file_list.clear()
 
     @staticmethod
-    def preview_video(video_path: str) -> None:
-        """Launches `ffplay` or `xdg-open` so the user can inspect the crushed video."""
-        if not os.path.isfile(video_path):
-            return
+    def preview_video(video_path: str) -> bool:
+        """Launches `ffplay` or the OS native file viewer (`os.startfile`, `open`, or `xdg-open`)."""
+        if not video_path or not os.path.isfile(video_path):
+            return False
         ffplay = shutil.which("ffplay")
-        xdg_open = shutil.which("xdg-open")
         print(f"{CYAN}Opening video preview for '{os.path.basename(video_path)}' (close player window when done)...{RESET}")
         try:
             if ffplay:
                 subprocess.run(
                     [ffplay, "-autoexit", "-window_title", f"Cassette Preview: {os.path.basename(video_path)}", video_path],
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
+                    stderr=subprocess.DEVNULL,
                 )
-            elif xdg_open:
+                return True
+            if sys.platform == "win32":
+                startfile = getattr(os, "startfile", None)
+                if callable(startfile):
+                    startfile(os.path.abspath(video_path))
+                    return True
+                import webbrowser
+                from pathlib import Path
+
+                webbrowser.open(Path(video_path).resolve().as_uri())
+                return True
+            if sys.platform == "darwin":
+                open_bin = shutil.which("open") or "open"
+                subprocess.Popen([open_bin, video_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            xdg_open = shutil.which("xdg-open")
+            if xdg_open:
                 subprocess.Popen([xdg_open, video_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            return False
         except Exception as e:
             print(f"{YELLOW}Could not open preview player: {e}{RESET}")
+            return False
 
     last_nbsc_wav_path: Optional[str] = None
 

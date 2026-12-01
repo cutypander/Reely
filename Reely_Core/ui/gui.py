@@ -156,6 +156,7 @@ from Reely_Core.core.shortcuts import create_shortcut, shortcut_exists
 from Reely_Core.ui.gui_calibration import build_gtk4_calibration_page, build_tk_calibration_page
 from Reely_Core.ui.gui_dashboard import (
     build_gtk4_dashboard_page,
+    build_tk_dashboard_page,
     resolve_startup_view,
     show_gtk4_shortcut_prompt,
 )
@@ -801,11 +802,21 @@ class PreflightAuditor:
         if not remaining:
             actions_taken.append("[SUCCESS] All core binaries, Python packages, and assets are healthy!")
         else:
-            actions_taken.append(f"[NOTICE] {len(remaining)} issue(s) still require system package installation:")
-            actions_taken.append("  Recommended remediation commands for Bazzite / Fedora Atomic / Linux:")
-            actions_taken.append("    * Fedora Atomic / Bazzite : rpm-ostree install ffmpeg pulseaudio-utils")
-            actions_taken.append("    * Standard Fedora / RHEL  : sudo dnf install ffmpeg pulseaudio-utils pipewire-utils")
-            actions_taken.append("    * Debian / Ubuntu         : sudo apt install ffmpeg pulseaudio-utils pipewire-bin")
+            actions_taken.append(f"[NOTICE] {len(remaining)} issue(s) still require package installation:")
+            if sys.platform == "win32":
+                actions_taken.append("  Recommended remediation commands for Windows:")
+                actions_taken.append("    * FFmpeg Binary           : winget install Gyan.FFmpeg")
+                actions_taken.append("    * Python Audio Backend    : pip install sounddevice")
+            elif sys.platform == "darwin":
+                actions_taken.append("  Recommended remediation commands for macOS:")
+                actions_taken.append("    * FFmpeg Binary           : brew install ffmpeg")
+                actions_taken.append("    * Python Audio Backend    : pip install sounddevice")
+            else:
+                actions_taken.append("  Recommended remediation commands for Bazzite / Fedora Atomic / Linux:")
+                actions_taken.append("    * Fedora Atomic / Bazzite : rpm-ostree install ffmpeg pulseaudio-utils")
+                actions_taken.append("    * Standard Fedora / RHEL  : sudo dnf install ffmpeg pulseaudio-utils pipewire-utils")
+                actions_taken.append("    * Debian / Ubuntu         : sudo apt install ffmpeg pulseaudio-utils pipewire-bin")
+                actions_taken.append("    * Python Audio Backend    : pip install sounddevice")
 
         return remaining, "\n".join(actions_taken)
 
@@ -2619,6 +2630,181 @@ class CassetteGUIBridge:
 # FRONTEND 1: STANDARD LIBRARY TKINTER (Dark-Grey Sidebar + Diagnostics)
 # =====================================================================
 
+TK_UI_FONT: str = (
+    "Segoe UI" if sys.platform == "win32" else ("Helvetica" if sys.platform == "darwin" else "Sans")
+)
+TK_MONO_FONT: str = (
+    "Consolas" if sys.platform == "win32" else ("Menlo" if sys.platform == "darwin" else "Monospace")
+)
+
+
+def compute_tk_mousewheel_units(event: Any, platform_name: Optional[str] = None) -> int:
+    """Convert a Tkinter `<MouseWheel>`, `<Button-4>`, or `<Button-5>` event to signed scroll units."""
+    btn_num = getattr(event, "num", None)
+    if btn_num == 4:
+        return -1
+    if btn_num == 5:
+        return 1
+
+    raw_delta = getattr(event, "delta", 0) or 0
+    try:
+        delta = float(raw_delta)
+    except (TypeError, ValueError):
+        return 0
+    if delta == 0.0:
+        return 0
+
+    plat = (platform_name or sys.platform).lower()
+    if plat == "darwin":
+        units = int(-1 * delta)
+    else:
+        units = int(-1 * (delta / 120.0))
+    if units == 0:
+        return -1 if delta > 0 else 1
+    return units
+
+
+def set_tk_window_zoomed(
+    root: Any,
+    zoomed: bool = True,
+    platform_name: Optional[str] = None,
+) -> bool:
+    """Maximize or restore a Tkinter root window cleanly across Windows, macOS, and Linux."""
+    plat = (platform_name or sys.platform).lower()
+    try:
+        if plat.startswith("win") or plat == "darwin":
+            root.state("zoomed" if zoomed else "normal")
+        else:
+            root.attributes("-zoomed", bool(zoomed))
+        return True
+    except Exception:
+        return False
+
+
+def _install_tk_mousewheel_bindings(
+    root: Any,
+    scrollable_canvases: Sequence[Any],
+    *,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Install cross-platform pointer-aware mousewheel scrolling across scrollable Canvases, Text, and Listboxes."""
+    canvases = [c for c in scrollable_canvases if c is not None]
+    canvas_ids = {id(c) for c in canvases}
+    hovered_holder: Dict[str, Any] = {"canvas": None}
+
+    for cv in canvases:
+        try:
+            cv.bind("<Enter>", lambda _e, c=cv: hovered_holder.__setitem__("canvas", c), add="+")
+            cv.bind(
+                "<Leave>",
+                lambda _e, c=cv: (
+                    hovered_holder.__setitem__("canvas", None)
+                    if hovered_holder.get("canvas") is c
+                    else None
+                ),
+                add="+",
+            )
+        except Exception:
+            pass
+
+    def _widget_can_scroll(w: Any, units: int) -> bool:
+        try:
+            lo, hi = w.yview()
+        except Exception:
+            return False
+        if (hi - lo) >= 0.999:
+            return False
+        if units < 0 and lo <= 0.0:
+            return False
+        if units > 0 and hi >= 1.0:
+            return False
+        return True
+
+    def _canvas_can_scroll(cv: Any) -> bool:
+        try:
+            lo, hi = cv.yview()
+            return (hi - lo) < 0.999
+        except Exception:
+            return False
+
+    def _on_mousewheel(event: Any) -> Optional[str]:
+        units = compute_tk_mousewheel_units(event, platform_name=platform_name)
+        if units == 0:
+            return None
+
+        start_w = None
+        x_root = getattr(event, "x_root", None)
+        y_root = getattr(event, "y_root", None)
+        if x_root is not None and y_root is not None:
+            try:
+                start_w = root.winfo_containing(int(x_root), int(y_root))
+            except Exception:
+                start_w = None
+        if start_w is None:
+            start_w = getattr(event, "widget", None)
+
+        cur = start_w
+        visited: set[int] = set()
+        while cur is not None and id(cur) not in visited:
+            visited.add(id(cur))
+            try:
+                w_cls = str(cur.winfo_class() or "")
+                w_name = str(cur)
+            except Exception:
+                w_cls = type(cur).__name__
+                w_name = ""
+
+            if "Combobox" in w_cls or "Popdown" in w_cls or "Combobox" in w_name or "Popdown" in w_name:
+                return None
+
+            if (
+                id(cur) not in canvas_ids
+                and w_cls in ("Text", "Listbox")
+                and hasattr(cur, "yview")
+                and hasattr(cur, "yview_scroll")
+            ):
+                if _widget_can_scroll(cur, units):
+                    try:
+                        cur.yview_scroll(units, "units")
+                        return "break"
+                    except Exception:
+                        pass
+
+            if id(cur) in canvas_ids:
+                if _canvas_can_scroll(cur):
+                    try:
+                        cur.yview_scroll(units, "units")
+                        return "break"
+                    except Exception:
+                        pass
+
+            cur = getattr(cur, "master", None)
+
+        fallback_cv = hovered_holder.get("canvas")
+        if fallback_cv is not None and _canvas_can_scroll(fallback_cv):
+            try:
+                fallback_cv.yview_scroll(units, "units")
+                return "break"
+            except Exception:
+                pass
+        return None
+
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        try:
+            root.bind_all(seq, _on_mousewheel, add="+")
+        except Exception:
+            pass
+
+    def _unbind_all() -> None:
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                root.unbind_all(seq)
+            except Exception:
+                pass
+
+    return {"handler": _on_mousewheel, "unbind_all": _unbind_all}
+
+
 def _run_tkinter_gui(
     app: Any,
     dry_run: bool = False,
@@ -2648,6 +2834,7 @@ def _run_tkinter_gui(
     root = tk.Tk()
     root.title("Reely — Analog Tape Data, NBSC+ Video & SID Suite")
     root.geometry("1040x660")
+    root.minsize(820, 560)
     root.configure(bg=BG_DARK)
 
     root._icon_cache = {}
@@ -2663,6 +2850,17 @@ def _run_tkinter_gui(
         if not png_path or not png_path.lower().endswith(".png"):
             return None
         try:
+            try:
+                from PIL import Image, ImageTk  # type: ignore
+
+                pil_im = Image.open(png_path).convert("RGBA")
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                pil_im = pil_im.resize((max(1, int(target_px)), max(1, int(target_px))), resample)
+                scaled = ImageTk.PhotoImage(pil_im)
+                root._icon_cache[cache_key] = scaled
+                return scaled
+            except Exception:
+                pass
             raw_img = tk.PhotoImage(file=png_path)
             root._icon_cache[(icon_key, "raw")] = raw_img
             w = max(1, raw_img.width())
@@ -2698,23 +2896,35 @@ def _run_tkinter_gui(
         style.theme_use("clam")
     except Exception:
         pass
-    style.configure(".", background=BG_DARK, foreground=FG_MAIN, fieldbackground=BG_CARD, font=("Sans", 10))
+    style.configure(".", background=BG_DARK, foreground=FG_MAIN, fieldbackground=BG_CARD, font=(TK_UI_FONT, 10))
     style.configure("TFrame", background=BG_DARK)
     style.configure("Card.TFrame", background=BG_CARD)
     style.configure("SubCard.TFrame", background="#101014")
     style.configure("Sidebar.TFrame", background=BG_SIDEBAR)
     style.configure("CatHdr.TFrame", background="#121216")
-    style.configure("TLabel", background=BG_DARK, foreground=FG_MAIN, font=("Sans", 10))
-    style.configure("Card.TLabel", background=BG_CARD, foreground=FG_MAIN, font=("Sans", 10))
-    style.configure("SubCard.TLabel", background="#101014", foreground="#fca5a5", font=("Sans", 9, "bold"))
-    style.configure("CatTitle.TLabel", background="#121216", foreground="#ffffff", font=("Sans", 13, "bold"))
-    style.configure("CatSub.TLabel", background="#121216", foreground=FG_MUTED, font=("Sans", 9))
-    style.configure("Header.TLabel", background=BG_CARD, foreground="#ffffff", font=("Sans", 12, "bold"))
-    style.configure("Muted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=("Sans", 9))
-    style.configure("TButton", background="#991b1b", foreground="#ffffff", padding=(10, 5), font=("Sans", 9, "bold"))
+    style.configure("TLabel", background=BG_DARK, foreground=FG_MAIN, font=(TK_UI_FONT, 10))
+    style.configure("Card.TLabel", background=BG_CARD, foreground=FG_MAIN, font=(TK_UI_FONT, 10))
+    style.configure("SubCard.TLabel", background="#101014", foreground="#fca5a5", font=(TK_UI_FONT, 9, "bold"))
+    style.configure("CatTitle.TLabel", background="#121216", foreground="#ffffff", font=(TK_UI_FONT, 13, "bold"))
+    style.configure("CatSub.TLabel", background="#121216", foreground=FG_MUTED, font=(TK_UI_FONT, 9))
+    style.configure("Header.TLabel", background=BG_CARD, foreground="#ffffff", font=(TK_UI_FONT, 12, "bold"))
+    style.configure("Muted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=(TK_UI_FONT, 9))
+    style.configure("TButton", background="#991b1b", foreground="#ffffff", padding=(10, 5), font=(TK_UI_FONT, 9, "bold"))
     style.map("TButton", background=[("active", "#b91c1c"), ("pressed", "#ea580c")])
-    style.configure("Secondary.TButton", background="#1c1c22", foreground="#e4e4e7", padding=(10, 5), font=("Sans", 9, "bold"))
+    style.configure("Secondary.TButton", background="#1c1c22", foreground="#e4e4e7", padding=(10, 5), font=(TK_UI_FONT, 9, "bold"))
     style.map("Secondary.TButton", background=[("active", "#2b161b"), ("pressed", "#991b1b")])
+    style.configure(
+        "Vertical.TScrollbar",
+        background="#2c161b",
+        troughcolor="#0e0e12",
+        bordercolor="#1a1215",
+        arrowcolor="#f87171",
+        relief="flat",
+    )
+    style.map(
+        "Vertical.TScrollbar",
+        background=[("active", "#7f1d1d"), ("pressed", "#b91c1c")],
+    )
     style.configure(
         "TCheckbutton",
         background=BG_CARD,
@@ -2832,12 +3042,17 @@ def _run_tkinter_gui(
             pipeline_drawer.pack_forget()
             pipeline_visible["shown"] = False
 
-    ttk.Label(pipeline_drawer, text="SIDE TERMINAL PIPELINE", style="Card.TLabel", font=("Sans", 9, "bold")).pack(anchor="w", pady=(0, 4))
+    ttk.Label(pipeline_drawer, text="SIDE TERMINAL PIPELINE", style="Card.TLabel", font=(TK_UI_FONT, 9, "bold")).pack(anchor="w", pady=(0, 4))
+    log_wrap = tk.Frame(pipeline_drawer, bg=BG_INPUT)
+    log_wrap.pack(fill="both", expand=True)
     log_text = tk.Text(
-        pipeline_drawer, width=38, wrap="word", bg=BG_INPUT, fg="#e4e4e7",
-        insertbackground=FG_MAIN, relief="flat", font=("Monospace", 9)
+        log_wrap, width=38, wrap="word", bg=BG_INPUT, fg="#e4e4e7",
+        insertbackground=FG_MAIN, relief="flat", font=(TK_MONO_FONT, 9)
     )
-    log_text.pack(fill="both", expand=True)
+    log_vbar = ttk.Scrollbar(log_wrap, orient="vertical", command=log_text.yview)
+    log_text.configure(yscrollcommand=log_vbar.set)
+    log_vbar.pack(side="right", fill="y")
+    log_text.pack(side="left", fill="both", expand=True)
 
     # Bottom Status Bar with Cassette Activity Indicator & Persistent DCD Snackbar above it
     status_frame = tk.Frame(root, bg="#0b0b0d")
@@ -2855,7 +3070,7 @@ def _run_tkinter_gui(
         text=" DCD ARMED ",
         bg="#b91c1c",
         fg="#ffffff",
-        font=("Sans", 8, "bold"),
+        font=(TK_UI_FONT, 8, "bold"),
         padx=6,
         pady=3,
         cursor="hand2",
@@ -2867,7 +3082,7 @@ def _run_tkinter_gui(
         textvariable=tk_dcd_snackbar_var,
         bg="#1d0b10",
         fg="#fecaca",
-        font=("Sans", 9, "bold"),
+        font=(TK_UI_FONT, 9, "bold"),
         anchor="w",
         cursor="hand2",
     )
@@ -2877,7 +3092,7 @@ def _run_tkinter_gui(
         text="Open Tape Transport > Record ->",
         bg="#1d0b10",
         fg="#ea580c",
-        font=("Sans", 8, "bold"),
+        font=(TK_UI_FONT, 8, "bold"),
         padx=10,
         pady=4,
         cursor="hand2",
@@ -2885,17 +3100,17 @@ def _run_tkinter_gui(
     tk_dcd_snack_hint.pack(side="right")
 
     cassette_ico = load_tk_icon("cassette", target_px=18)
+    _act_icon_kw: Dict[str, Any] = {"image": cassette_ico, "compound": "left"} if cassette_ico is not None else {}
     activity_lbl = tk.Label(
-        status_frame, text="", image=cassette_ico if cassette_ico else "",
-        compound="left", bg="#240d11", fg="#fca5a5", padx=8, pady=4, font=("Sans", 9, "bold")
+        status_frame, text="", bg="#240d11", fg="#fca5a5", padx=8, pady=4, font=(TK_UI_FONT, 9, "bold"), **_act_icon_kw
     )
     activity_lbl._icon_ref = cassette_ico
     tk_dcd_badge = tk.Label(
-        status_frame, text="DCD: OFF", bg="#141418", fg=FG_MUTED, padx=8, pady=4, font=("Sans", 8, "bold")
+        status_frame, text="DCD: OFF", bg="#141418", fg=FG_MUTED, padx=8, pady=4, font=(TK_UI_FONT, 8, "bold")
     )
     tk_dcd_badge.pack(side="right", padx=(0, 4))
     status_var = tk.StringVar(value="Ready.")
-    status_bar = tk.Label(status_frame, textvariable=status_var, bg="#0b0b0d", fg=FG_MUTED, anchor="w", padx=10, pady=4, font=("Sans", 9))
+    status_bar = tk.Label(status_frame, textvariable=status_var, bg="#0b0b0d", fg=FG_MUTED, anchor="w", padx=10, pady=4, font=(TK_UI_FONT, 9))
     status_bar.pack(side="left", fill="x", expand=True)
 
     def _make_tk_ribbon(parent: Any, pad_top: int = 6) -> Any:
@@ -2914,7 +3129,7 @@ def _run_tkinter_gui(
         ui_queue.put(_do)
 
     prompt_card = ttk.Frame(center_area, style="Card.TFrame", padding=10)
-    prompt_lbl = ttk.Label(prompt_card, text="", style="Card.TLabel", wraplength=540, font=("Sans", 10, "bold"))
+    prompt_lbl = ttk.Label(prompt_card, text="", style="Card.TLabel", wraplength=540, font=(TK_UI_FONT, 10, "bold"))
     prompt_lbl.pack(anchor="w", pady=(0, 6))
     prompt_controls = ttk.Frame(prompt_card, style="Card.TFrame")
     prompt_controls.pack(fill="x")
@@ -2939,7 +3154,7 @@ def _run_tkinter_gui(
                 ttk.Button(
                     prompt_controls, text="Submit", command=lambda: prompt_reply_q.put(ent.get().strip() or default)
                 ).pack(side="left", padx=4)
-            prompt_card.pack(fill="x", pady=(0, 8), before=pages_container)
+            prompt_card.pack(fill="x", pady=(0, 8), before=pages_scroll_wrap)
 
         ui_queue.put(_show)
         ans = prompt_reply_q.get()
@@ -2958,11 +3173,11 @@ def _run_tkinter_gui(
     # Top Spotify/Apple-Music Category Context Header + Global Calibration Badge + Quick Sub-Tool Pills
     cat_header_card = tk.Frame(center_area, bg="#121216", highlightbackground="#261417", highlightthickness=1, padx=12, pady=8)
     cat_header_card.pack(fill="x", pady=(0, 8))
-    cat_hdr_title_var = tk.StringVar(value="Data & Archival")
+    cat_hdr_title_var = tk.StringVar(value="Dashboard")
     cat_hdr_sub_var = tk.StringVar(value="")
     cat_top_row = tk.Frame(cat_header_card, bg="#121216")
     cat_top_row.pack(fill="x")
-    tk.Label(cat_top_row, textvariable=cat_hdr_title_var, bg="#121216", fg="#ffffff", font=("Sans", 13, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+    tk.Label(cat_top_row, textvariable=cat_hdr_title_var, bg="#121216", fg="#ffffff", font=(TK_UI_FONT, 13, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
     tk_live_holder: Dict[str, Any] = {"ui": None}
     _tk_vol_cfg = SettingsManager.load()
     _tk_init_vol = max(0, min(100, int(_tk_vol_cfg.get("live_nbsc_volume", 80))))
@@ -3017,7 +3232,7 @@ def _run_tkinter_gui(
         relief="flat",
         padx=6,
         pady=0,
-        font=("Sans", 8, "bold"),
+        font=(TK_UI_FONT, 8, "bold"),
         command=_on_tk_mute_click,
     )
     tk_vol_mute_btn.pack(side="left", padx=(0, 4))
@@ -3046,7 +3261,7 @@ def _run_tkinter_gui(
         textvariable=tk_vol_pct_var,
         bg="#191114",
         fg="#e4e4e7",
-        font=("Sans", 8, "bold"),
+        font=(TK_UI_FONT, 8, "bold"),
         width=5,
         anchor="e",
     ).pack(side="left", padx=(3, 0))
@@ -3061,19 +3276,48 @@ def _run_tkinter_gui(
         relief="flat",
         padx=10,
         pady=2,
-        font=("Sans", 8, "bold"),
+        font=(TK_UI_FONT, 8, "bold"),
         command=lambda: show_page("calibration"),
     )
     tk_cal_badge_btn.pack(side="right", padx=(6, 0))
-    tk.Label(cat_header_card, textvariable=cat_hdr_sub_var, bg="#121216", fg=FG_MUTED, font=("Sans", 9), anchor="w", pady=2).pack(fill="x")
+    tk.Label(cat_header_card, textvariable=cat_hdr_sub_var, bg="#121216", fg=FG_MUTED, font=(TK_UI_FONT, 9), anchor="w", pady=2).pack(fill="x")
     cat_pills_row = tk.Frame(cat_header_card, bg="#121216")
     cat_pills_row.pack(fill="x", pady=(4, 0))
 
-    pages_container = ttk.Frame(center_area)
-    pages_container.pack(fill="both", expand=True)
+    pages_scroll_wrap = ttk.Frame(center_area)
+    pages_scroll_wrap.pack(fill="both", expand=True)
+    pages_canvas = tk.Canvas(
+        pages_scroll_wrap,
+        bg=BG_CARD,
+        highlightthickness=0,
+        bd=0,
+        yscrollincrement=24,
+    )
+    pages_vbar = ttk.Scrollbar(pages_scroll_wrap, orient="vertical", command=pages_canvas.yview)
+    pages_canvas.configure(yscrollcommand=pages_vbar.set)
+    pages_vbar.pack(side="right", fill="y")
+    pages_canvas.pack(side="left", fill="both", expand=True)
+
+    pages_container = ttk.Frame(pages_canvas, style="Card.TFrame")
+    _pages_win_id = pages_canvas.create_window((0, 0), window=pages_container, anchor="nw")
+
+    def _sync_pages_scrolllayout(_event: Optional[Any] = None) -> None:
+        try:
+            c_w = max(1, int(pages_canvas.winfo_width()))
+            c_h = max(1, int(pages_canvas.winfo_height()))
+            req_h = max(1, int(pages_container.winfo_reqheight()))
+            target_h = max(c_h, req_h)
+            pages_canvas.itemconfigure(_pages_win_id, width=c_w, height=target_h)
+            pages_canvas.configure(scrollregion=(0, 0, c_w, target_h))
+        except Exception:
+            pass
+
+    pages_container.bind("<Configure>", _sync_pages_scrolllayout)
+    pages_canvas.bind("<Configure>", _sync_pages_scrolllayout)
 
     pages: Dict[str, ttk.Frame] = {}
     for key in (
+        "dashboard",
         "text_storage",
         "sandbox",
         "music_trans",
@@ -3101,7 +3345,9 @@ def _run_tkinter_gui(
     tk_cat_expanded: Dict[str, bool] = {}
     tk_cat_last_page: Dict[str, str] = {}
     tk_nav_buttons: Dict[str, Any] = {}
-    active_tk_page = {"name": "text_storage", "cat": "cat_data"}
+    tk_dash_holder: Dict[str, Any] = {"ui": None}
+    bridge_holder: Dict[str, Any] = {"bridge": None}
+    active_tk_page = {"name": "dashboard", "cat": ""}
 
     def _rebuild_tk_cat_pills(cat_key: str, active_page: str) -> None:
         for ch in cat_pills_row.winfo_children():
@@ -3125,10 +3371,61 @@ def _run_tkinter_gui(
                 relief="flat",
                 padx=10,
                 pady=3,
-                font=("Sans", 8, "bold" if is_cur else "normal"),
+                font=(TK_UI_FONT, 8, "bold" if is_cur else "normal"),
                 command=lambda k=p_key: show_page(k),
             )
             p_btn.pack(side="left", padx=(0, 6))
+
+    # Sidebar Brand Header (clickable -> Dashboard)
+    hdr_box = tk.Frame(sidebar, bg=BG_SIDEBAR, cursor="hand2")
+    hdr_box.pack(fill="x", padx=10, pady=(12, 4))
+    brand_ico = load_tk_icon("reely_logo", target_px=28) or load_tk_icon("system", target_px=22)
+    brand_sub_lbl = tk.Label(
+        sidebar,
+        text="ANALOG TAPE SUITE",
+        bg=BG_SIDEBAR,
+        fg="#991b1b",
+        anchor="w",
+        padx=10,
+        font=(TK_UI_FONT, 8, "bold"),
+        cursor="hand2",
+    )
+    brand_logo_lbl: Any = None
+    if brand_ico is not None:
+        brand_logo_lbl = tk.Label(hdr_box, image=brand_ico, bg=BG_SIDEBAR, cursor="hand2")
+        brand_logo_lbl._icon_ref = brand_ico
+        brand_logo_lbl.pack(side="left", padx=(0, 6))
+    brand_title_lbl = tk.Label(
+        hdr_box,
+        text="REELY",
+        bg=BG_SIDEBAR,
+        fg="#ffffff",
+        font=(TK_UI_FONT, 11, "bold"),
+        cursor="hand2",
+    )
+    brand_title_lbl.pack(side="left")
+    brand_sub_lbl.pack(fill="x", pady=(2, 6))
+    for _bw in (hdr_box, brand_title_lbl, brand_sub_lbl, brand_logo_lbl):
+        if _bw is not None:
+            _bw.bind("<Button-1>", lambda _e: show_page("dashboard"))
+
+    # Scrollable Sidebar Navigation Container
+    sidebar_canvas = tk.Canvas(sidebar, bg=BG_SIDEBAR, highlightthickness=0, bd=0, yscrollincrement=20)
+    sidebar_canvas.pack(fill="both", expand=True)
+    sidebar_inner = tk.Frame(sidebar_canvas, bg=BG_SIDEBAR)
+    _sb_win_id = sidebar_canvas.create_window((0, 0), window=sidebar_inner, anchor="nw")
+
+    def _sync_sidebar_scroll(_event: Optional[Any] = None) -> None:
+        try:
+            sw = max(1, int(sidebar_canvas.winfo_width()))
+            sh = max(1, int(sidebar_inner.winfo_reqheight()))
+            sidebar_canvas.itemconfigure(_sb_win_id, width=sw)
+            sidebar_canvas.configure(scrollregion=(0, 0, sw, sh))
+        except Exception:
+            pass
+
+    sidebar_inner.bind("<Configure>", _sync_sidebar_scroll)
+    sidebar_canvas.bind("<Configure>", _sync_sidebar_scroll)
 
     def _sync_tk_sidebar_expansion(active_cat: str) -> None:
         for c_spec in SIDEBAR_CATEGORIES:
@@ -3148,8 +3445,51 @@ def _run_tkinter_gui(
                     frame_w.pack(fill="x", padx=(16, 6), pady=(1, 4), after=btn_w)
                 else:
                     frame_w.pack_forget()
+        _sync_sidebar_scroll()
 
-    def show_page(name: str) -> None:
+    def show_page(name: str, persist_last: bool = True) -> None:
+        reg_now = getattr(app, "packet_registry", None)
+        if name != "dashboard" and name != "packets" and reg_now is not None and reg_now.is_view_locked(name):
+            set_status(f"Workspace '{name}' is locked by disabled packet '{reg_now.packet_for_view(name)}'.")
+            return
+
+        if name == "dashboard":
+            active_tk_page["name"] = "dashboard"
+            active_tk_page["cat"] = ""
+            for ck in list(tk_cat_expanded.keys()):
+                tk_cat_expanded[ck] = False
+            _sync_tk_sidebar_expansion("")
+            hdr_box.configure(bg="#1d1114")
+            brand_title_lbl.configure(bg="#1d1114")
+            if brand_logo_lbl is not None:
+                brand_logo_lbl.configure(bg="#1d1114")
+            cat_hdr_title_var.set("Dashboard")
+            cat_hdr_sub_var.set("Quick-launch tape-spool hub -- pick a workspace or calibrate your deck.")
+            cat_pills_row.pack_forget()
+            for f in pages.values():
+                f.pack_forget()
+            pages["dashboard"].pack(fill="both", expand=True)
+            for k, btn_w in tk_nav_buttons.items():
+                if k != "recovery":
+                    btn_w.configure(bg="#18181d" if k == "settings" else "#141418", fg="#f5f5f7" if k == "settings" else FG_MAIN)
+            try:
+                pages_container.update_idletasks()
+            except Exception:
+                pass
+            _sync_pages_scrolllayout()
+            try:
+                pages_canvas.yview_moveto(0.0)
+            except Exception:
+                pass
+            return
+
+        hdr_box.configure(bg=BG_SIDEBAR)
+        brand_title_lbl.configure(bg=BG_SIDEBAR)
+        if brand_logo_lbl is not None:
+            brand_logo_lbl.configure(bg=BG_SIDEBAR)
+        if not cat_pills_row.winfo_ismapped():
+            cat_pills_row.pack(fill="x", pady=(4, 0))
+
         active_tk_page["name"] = name
         cat_key = PAGE_TO_CATEGORY.get(name, "cat_data")
         active_tk_page["cat"] = cat_key
@@ -3170,6 +3510,19 @@ def _run_tkinter_gui(
                 pass
             else:
                 btn_w.configure(bg="#18181d" if k == "settings" else "#141418", fg="#f5f5f7" if k == "settings" else FG_MAIN)
+        try:
+            pages_container.update_idletasks()
+        except Exception:
+            pass
+        _sync_pages_scrolllayout()
+        try:
+            pages_canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+        br = bridge_holder.get("bridge")
+        if persist_last and not dry_run and br is not None and name in PAGE_TO_CATEGORY:
+            if br.settings.get("last_active_view") != name:
+                br.update_setting("last_active_view", name)
 
     def on_tk_category_click(cat_key: str) -> None:
         # Toggle expand or switch workspace to active tool in clicked category
@@ -3194,26 +3547,14 @@ def _run_tkinter_gui(
             lbl = ttk.Label(row, text=title_text, style="Header.TLabel")
         lbl.pack(anchor="w")
 
-    # Sidebar Brand Header
-    hdr_box = tk.Frame(sidebar, bg=BG_SIDEBAR)
-    hdr_box.pack(fill="x", padx=10, pady=(12, 4))
-    brand_ico = load_tk_icon("reely_logo", target_px=28) or load_tk_icon("system", target_px=22)
-    if brand_ico is not None:
-        logo_lbl = tk.Label(hdr_box, image=brand_ico, bg=BG_SIDEBAR)
-        logo_lbl._icon_ref = brand_ico
-        logo_lbl.pack(side="left", padx=(0, 6))
-    tk.Label(hdr_box, text="REELY", bg=BG_SIDEBAR, fg="#ffffff", font=("Sans", 11, "bold")).pack(side="left")
-    tk.Label(sidebar, text="ANALOG TAPE SUITE", bg=BG_SIDEBAR, fg="#991b1b", anchor="w", padx=10, font=("Sans", 8, "bold")).pack(fill="x", pady=(2, 6))
-
     btn_nav_recovery: Any = None
     for cat_spec in SIDEBAR_CATEGORIES:
         ck = cat_spec["key"]
         cat_ico = load_tk_icon(cat_spec["icon"], target_px=15)
+        _cat_icon_kw: Dict[str, Any] = {"image": cat_ico, "compound": "left"} if cat_ico is not None else {}
         c_btn = tk.Button(
-            sidebar,
+            sidebar_inner,
             text=f" >  {cat_spec['label']}",
-            image=cat_ico if cat_ico else "",
-            compound="left",
             bg="#131317",
             fg="#e4e4e7",
             activebackground="#7f1d1d",
@@ -3222,23 +3563,23 @@ def _run_tkinter_gui(
             anchor="w",
             padx=8,
             pady=6,
-            font=("Sans", 9, "bold"),
+            font=(TK_UI_FONT, 9, "bold"),
             command=lambda k=ck: on_tk_category_click(k),
+            **_cat_icon_kw,
         )
         c_btn._icon_ref = cat_ico
         c_btn.pack(fill="x", padx=6, pady=(2, 1))
         tk_cat_buttons[ck] = c_btn
-        tk_cat_expanded[ck] = (ck == "cat_data")
+        tk_cat_expanded[ck] = False
 
-        sub_frame = tk.Frame(sidebar, bg=BG_SIDEBAR)
+        sub_frame = tk.Frame(sidebar_inner, bg=BG_SIDEBAR)
         tk_cat_containers[ck] = sub_frame
         for lbl, target, _desc in cat_spec["items"]:
             b_ico = load_tk_icon(SECTION_ICON_KEY.get(target, "system"), target_px=14)
+            _sub_icon_kw: Dict[str, Any] = {"image": b_ico, "compound": "left"} if b_ico is not None else {}
             s_btn = tk.Button(
                 sub_frame,
-                text=("  " + lbl if b_ico else lbl),
-                image=b_ico if b_ico else "",
-                compound="left",
+                text=("  " + lbl if b_ico is not None else lbl),
                 bg="#141418",
                 fg=FG_MAIN,
                 activebackground=ACCENT,
@@ -3247,8 +3588,9 @@ def _run_tkinter_gui(
                 anchor="w",
                 padx=8,
                 pady=4,
-                font=("Sans", 9),
+                font=(TK_UI_FONT, 9),
                 command=lambda t=target: show_page(t),
+                **_sub_icon_kw,
             )
             s_btn._icon_ref = b_ico
             if target == "recovery":
@@ -3795,8 +4137,13 @@ def _run_tkinter_gui(
     # Page 7: Self-Test & Logs
     p_diag = pages["diagnostics"]
     make_tk_section_header(p_diag, "Loopback Integrity Self-Test & Activity Logs", "diagnostics")
-    diag_text = tk.Text(p_diag, height=13, wrap="word", bg=BG_INPUT, fg=FG_MAIN, relief="flat", font=("Monospace", 9))
-    diag_text.pack(fill="both", expand=True, pady=4)
+    diag_wrap = tk.Frame(p_diag, bg=BG_INPUT)
+    diag_wrap.pack(fill="both", expand=True, pady=4)
+    diag_text = tk.Text(diag_wrap, height=13, wrap="word", bg=BG_INPUT, fg=FG_MAIN, relief="flat", font=(TK_MONO_FONT, 9))
+    diag_vbar = ttk.Scrollbar(diag_wrap, orient="vertical", command=diag_text.yview)
+    diag_text.configure(yscrollcommand=diag_vbar.set)
+    diag_vbar.pack(side="right", fill="y")
+    diag_text.pack(side="left", fill="both", expand=True)
 
     # Page 8: Diagnostic & Recovery Panel
     p_recov = pages["recovery"]
@@ -3806,8 +4153,13 @@ def _run_tkinter_gui(
         text="Missing dependencies, missing binaries, or broken asset paths were detected:",
         style="Muted.TLabel",
     ).pack(anchor="w", pady=(0, 6))
-    recov_text = tk.Text(p_recov, height=11, wrap="word", bg=BG_INPUT, fg="#fca5a5", relief="flat", font=("Monospace", 9))
-    recov_text.pack(fill="both", expand=True, pady=4)
+    recov_wrap = tk.Frame(p_recov, bg=BG_INPUT)
+    recov_wrap.pack(fill="both", expand=True, pady=4)
+    recov_text = tk.Text(recov_wrap, height=11, wrap="word", bg=BG_INPUT, fg="#fca5a5", relief="flat", font=(TK_MONO_FONT, 9))
+    recov_vbar = ttk.Scrollbar(recov_wrap, orient="vertical", command=recov_text.yview)
+    recov_text.configure(yscrollcommand=recov_vbar.set)
+    recov_vbar.pack(side="right", fill="y")
+    recov_text.pack(side="left", fill="both", expand=True)
 
     _tk_folder_snapshot: Dict[str, Any] = {"sig": None}
     tk_video_enc_holder: Dict[str, Any] = {"ui": None}
@@ -3999,6 +4351,7 @@ def _run_tkinter_gui(
         update_tk_increment_status,
         update_tk_progress,
     )
+    bridge_holder["bridge"] = bridge
 
     current_issues: List[str] = []
     ext_report_holder = {"report": preflight_issue}
@@ -4014,8 +4367,16 @@ def _run_tkinter_gui(
         if current_issues:
             btn_nav_recovery.configure(state="normal", bg="#6b161b", fg="#ffffff")
             recov_text.insert("end", "\n".join(current_issues) + "\n")
-            if switch_on_issue:
-                show_page("recovery")
+            has_fatal = PreflightAuditor.has_fatal_issues(current_issues)
+            has_ext = bool(ext_report_holder["report"])
+            sim_active = bool(
+                bridge.settings.get("dev_mode", False)
+                and any(bridge.settings.get(k, False) for k in ("sim_missing_ffmpeg", "sim_missing_assets", "sim_missing_audio"))
+            )
+            if switch_on_issue and (has_fatal or has_ext or sim_active):
+                show_page("recovery", persist_last=False)
+            elif switch_on_issue:
+                set_status(f"Diagnostic warning(s): {current_issues[0]} (see System > Diagnostics)")
         else:
             btn_nav_recovery.configure(state="disabled", bg="#121215", fg="#52525b")
             recov_text.insert("end", "[OK] No environment or asset issues detected.\n")
@@ -4031,7 +4392,7 @@ def _run_tkinter_gui(
         else:
             ext_report_holder["report"] = None
             set_status("Proceeding in Run As-Is mode (non-fatal warnings bypassed).")
-            show_page("convert")
+            show_page(resolve_startup_view(bridge.settings, pages.keys()), persist_last=False)
 
     def on_resolve_reqs() -> None:
         ext_report_holder["report"] = None
@@ -4702,6 +5063,23 @@ def _run_tkinter_gui(
         _sync_tk_snackbar(False)
 
     tk_reg = getattr(app, "packet_registry", None)
+    tk_dash_ui = build_tk_dashboard_page(
+        app=app,
+        parent_page=pages["dashboard"],
+        load_tk_icon=load_tk_icon,
+        get_asset_icon_path=get_asset_icon_path,
+        show_page=show_page,
+        set_status=set_status,
+        initial_edition_name=(tk_reg.edition_name if tk_reg is not None else "Reely"),
+        is_dest_locked=(lambda k: bool(tk_reg.is_view_locked(k))) if tk_reg is not None else None,
+        bg_card=BG_CARD,
+        fg_main=FG_MAIN,
+        fg_muted=FG_MUTED,
+        accent=ACCENT,
+        ui_font=TK_UI_FONT,
+    )
+    tk_dash_holder["ui"] = tk_dash_ui
+
     if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
         from Reely_Core.ui.gui_video_encoding import build_tk_video_encoding_page
         tk_video_enc_ui = build_tk_video_encoding_page(
@@ -4750,6 +5128,11 @@ def _run_tkinter_gui(
         if reg is None:
             return {"ok": True, "packet_id": packet_id, "enabled": bool(enabled), "restart_required": not bool(enabled)}
         res = reg.set_packet_enabled(packet_id, bool(enabled), raise_on_lockout=False)
+        dash_ui = tk_dash_holder.get("ui")
+        if dash_ui is not None:
+            dash_ui["set_edition_name"](reg.edition_name)
+            for dk in dash_ui["buttons"]:
+                dash_ui["set_button_locked"](dk, reg.is_view_locked(dk))
         append_log(f"\n[PACKETS] {res.get('message', '')}\n")
         set_status(res.get("message", ""))
         return res
@@ -4872,8 +5255,11 @@ def _run_tkinter_gui(
     ttk.Button(diag_ribbon, text="Run Loopback Integrity Self-Test", command=bridge.run_self_test).pack(side="left", padx=(0, 6))
     ttk.Button(diag_ribbon, text="Refresh Folders & Logs", style="Secondary.TButton", command=refresh_lists).pack(side="left")
 
+    _tk_wheel_mgr = _install_tk_mousewheel_bindings(root, (pages_canvas, sidebar_canvas))
+
     def _on_tk_close() -> None:
         _tk_alive["ok"] = False
+        _tk_wheel_mgr["unbind_all"]()
         tk_live_ui["shutdown"]()
         ReelyRouteMonitor.instance().stop()
         bridge.force_abort_squelch()
@@ -4896,7 +5282,7 @@ def _run_tkinter_gui(
             root.after(900, _poll_tk_workspace_folders)
 
     root.protocol("WM_DELETE_WINDOW", _on_tk_close)
-    show_page("text_storage")
+    show_page(resolve_startup_view(bridge.settings, pages.keys()), persist_last=False)
     apply_settings_to_ui(trigger_diag=True)
     refresh_lists()
     poll_ui_queue()

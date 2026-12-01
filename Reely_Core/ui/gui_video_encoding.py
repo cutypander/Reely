@@ -2370,17 +2370,17 @@ def build_tk_video_encoding_page(
     row_free.pack(fill="x", pady=2)
     ttk.Label(row_free, text="Width:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     width_var = tk.IntVar(value=int(saved_prefs.get("width", 80)))
-    width_spin_tk = tk.Spinbox(row_free, from_=32, to=384, increment=8, textvariable=width_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    width_spin_tk = tk.Spinbox(row_free, from_=32, to=384, increment=8, textvariable=width_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     width_spin_tk.pack(side="left", padx=(0, 4))
 
     ttk.Label(row_free, text="Height:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     height_var = tk.IntVar(value=int(saved_prefs.get("height", 60)))
-    height_spin_tk = tk.Spinbox(row_free, from_=24, to=320, increment=4, textvariable=height_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    height_spin_tk = tk.Spinbox(row_free, from_=24, to=320, increment=4, textvariable=height_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     height_spin_tk.pack(side="left", padx=(0, 8))
 
     ttk.Label(row_free, text="Target FPS:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     fps_var = tk.DoubleVar(value=float(saved_prefs.get("target_fps", 15.0)))
-    fps_spin_tk = tk.Spinbox(row_free, from_=0.5, to=30.0, increment=1.0, textvariable=fps_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    fps_spin_tk = tk.Spinbox(row_free, from_=0.5, to=30.0, increment=1.0, textvariable=fps_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     fps_spin_tk.pack(side="left", padx=(0, 8))
 
     ttk.Label(row_free, text="Channels:", style="Card.TLabel").pack(side="left", padx=(0, 4))
@@ -2397,12 +2397,12 @@ def build_tk_video_encoding_page(
     def_lo0, def_hi0 = get_default_bandwidth_hz(init_tier_key)
     ttk.Label(row_bw, text="Low Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     bw_lo_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_low_hz", def_lo0)))))
-    bw_lo_spin_tk = tk.Spinbox(row_bw, from_=10, to=400, increment=5, textvariable=bw_lo_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    bw_lo_spin_tk = tk.Spinbox(row_bw, from_=10, to=400, increment=5, textvariable=bw_lo_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     bw_lo_spin_tk.pack(side="left", padx=(0, 6))
 
     ttk.Label(row_bw, text="High Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     bw_hi_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_high_hz", def_hi0)))))
-    bw_hi_spin_tk = tk.Spinbox(row_bw, from_=2000, to=22000, increment=250, textvariable=bw_hi_var, width=6, bg=bg_input, fg=fg_main, relief="flat")
+    bw_hi_spin_tk = tk.Spinbox(row_bw, from_=2000, to=22000, increment=250, textvariable=bw_hi_var, width=6, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     bw_hi_spin_tk.pack(side="left", padx=(0, 6))
 
     btn_match_bw_tk = ttk.Button(row_bw, text="Match Tier", style="Secondary.TButton")
@@ -2482,12 +2482,12 @@ def build_tk_video_encoding_page(
 
     ttk.Label(row_sync, text="H-Sync:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     hs_var = tk.IntVar(value=int(saved_prefs.get("hs_samples", init_tier.default_hs_samples)))
-    hs_spin = tk.Spinbox(row_sync, from_=init_tier.min_hs_samples, to=30, increment=2, textvariable=hs_var, width=4, bg=bg_input, fg=fg_main, relief="flat")
+    hs_spin = tk.Spinbox(row_sync, from_=init_tier.min_hs_samples, to=30, increment=2, textvariable=hs_var, width=4, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     hs_spin.pack(side="left", padx=(0, 6))
 
     ttk.Label(row_sync, text="Porch:", style="Card.TLabel").pack(side="left", padx=(0, 2))
     porch_var = tk.IntVar(value=int(saved_prefs.get("porch_samples", init_tier.default_porch_samples)))
-    porch_spin = tk.Spinbox(row_sync, from_=init_tier.min_porch_samples, to=15, increment=1, textvariable=porch_var, width=4, bg=bg_input, fg=fg_main, relief="flat")
+    porch_spin = tk.Spinbox(row_sync, from_=init_tier.min_porch_samples, to=15, increment=1, textvariable=porch_var, width=4, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     porch_spin.pack(side="left")
 
     row_audio = ttk.Frame(parent_page, style="Card.TFrame")
@@ -2526,15 +2526,27 @@ def build_tk_video_encoding_page(
     vbi_combo.pack(side="left", padx=(0, 8))
     ttk.Label(row_audio, text="Audio Cap (dB):", style="Card.TLabel").pack(side="left", padx=(0, 4))
     cap_db_var = tk.IntVar(value=int(round(float(saved_prefs.get("audio_cap_db", init_tier.audio_cap_db)))))
-    cap_spin = tk.Spinbox(row_audio, from_=-24, to=int(round(init_tier.audio_cap_db)), increment=1, textvariable=cap_db_var, width=4, bg=bg_input, fg=fg_main, relief="flat")
+    cap_spin = tk.Spinbox(row_audio, from_=-24, to=int(round(init_tier.audio_cap_db)), increment=1, textvariable=cap_db_var, width=4, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     cap_spin.pack(side="left", padx=(0, 8))
     ttk.Label(row_audio, text="Max Dur (s, 0=Full):", style="Card.TLabel").pack(side="left", padx=(0, 4))
     max_dur_var = tk.IntVar(value=int(saved_prefs.get("max_duration_sec", 0) or 0))
-    max_dur_spin_tk = tk.Spinbox(row_audio, from_=0, to=7200, increment=5, textvariable=max_dur_var, width=5, bg=bg_input, fg=fg_main, relief="flat")
+    max_dur_spin_tk = tk.Spinbox(row_audio, from_=0, to=7200, increment=5, textvariable=max_dur_var, width=5, bg=bg_input, fg=fg_main, insertbackground=fg_main, relief="flat")
     max_dur_spin_tk.pack(side="left")
 
+    def _safe_tk_int(var: Any, default: int) -> int:
+        try:
+            return int(var.get())
+        except Exception:
+            return int(default)
+
+    def _safe_tk_float(var: Any, default: float) -> float:
+        try:
+            return float(var.get())
+        except Exception:
+            return float(default)
+
     def _tk_max_duration_opt() -> Optional[float]:
-        val = float(max_dur_var.get())
+        val = _safe_tk_float(max_dur_var, 0.0)
         return None if val <= 0.0 else val
 
     def _tk_channels_int() -> int:
@@ -2590,26 +2602,26 @@ def build_tk_video_encoding_page(
         save_nbsc_encode_prefs(
             {
                 "preset_key": state["preset_key"],
-                "width": int(width_var.get()),
-                "height": int(height_var.get()),
-                "target_fps": float(fps_var.get()),
+                "width": _safe_tk_int(width_var, 80),
+                "height": _safe_tk_int(height_var, 60),
+                "target_fps": _safe_tk_float(fps_var, 15.0),
                 "channels": _tk_channels_int(),
                 "tape_type": state["tape_type"],
                 "audio_mode": state["audio_mode"],
                 "vbi_audio_key": state["vbi_key"],
-                "bw_low_hz": float(bw_lo_var.get()),
-                "bw_high_hz": float(bw_hi_var.get()),
+                "bw_low_hz": _safe_tk_float(bw_lo_var, def_lo0),
+                "bw_high_hz": _safe_tk_float(bw_hi_var, def_hi0),
                 "bw_custom": bool(state["bw_custom"]),
-                "hs_samples": int(hs_var.get()),
-                "porch_samples": int(porch_var.get()),
-                "audio_cap_db": float(cap_db_var.get()),
+                "hs_samples": _safe_tk_int(hs_var, 10),
+                "porch_samples": _safe_tk_int(porch_var, 6),
+                "audio_cap_db": _safe_tk_float(cap_db_var, -12.0),
                 "encoding_mode": mode_var.get(),
                 "color": bool(color_var.get()),
                 "auto_crop_black_bars": bool(autocrop_var.get()),
                 "auto_rotate_vertical": bool(autorot_var.get()),
                 "tape_sim_profile": sim_var.get(),
                 "override_empirical_limits": bool(state["override"]),
-                "max_duration_sec": int(max_dur_var.get()),
+                "max_duration_sec": _safe_tk_int(max_dur_var, 0),
                 "movie_mode": bool(movie_mode_var.get()),
                 "movie_detail_ch2": bool(movie_ch2_var.get()),
                 "movie_res_mode": str(state["movie_res_mode"]),
@@ -2658,9 +2670,12 @@ def build_tk_video_encoding_page(
             hs_spin.configure(from_=min_hs, to=30)
             porch_spin.configure(from_=min_porch, to=15)
             cap_spin.configure(from_=-24, to=max_db)
-            hs_var.set(max(min_hs, min(30, int(hs_var.get()))))
-            porch_var.set(max(min_porch, min(15, int(porch_var.get()))))
-            cap_db_var.set(max(-24, min(max_db, int(cap_db_var.get()))))
+            hs_val = max(min_hs, min(30, _safe_tk_int(hs_var, tier.default_hs_samples)))
+            porch_val = max(min_porch, min(15, _safe_tk_int(porch_var, tier.default_porch_samples)))
+            cap_val = max(-24, min(max_db, _safe_tk_int(cap_db_var, int(round(tier.audio_cap_db)))))
+            hs_var.set(hs_val)
+            porch_var.set(porch_val)
+            cap_db_var.set(cap_val)
 
             if is_mov_on:
                 vbi_lbl_tk.configure(text="Movie Audio (FDM):")
@@ -2687,14 +2702,16 @@ def build_tk_video_encoding_page(
                     vbi_combo.current(v_idx)
                 state["vbi_dd_is_movie"] = False
 
+            eff_bw_lo = _safe_tk_float(bw_lo_var, def_lo0)
+            eff_bw_hi = _safe_tk_float(bw_hi_var, def_hi0)
             if repopulate:
                 p_labels = _format_preset_labels(
                     tk_key,
                     a_mode,
                     override,
                     vbi_audio_key=state["vbi_key"],
-                    bw_low_hz=float(bw_lo_var.get()),
-                    bw_high_hz=float(bw_hi_var.get()),
+                    bw_low_hz=eff_bw_lo,
+                    bw_high_hz=eff_bw_hi,
                 )
                 preset_combo["values"] = p_labels
                 p_idx = (PRESET_ORDER.index(state["preset_key"]) + 1) if state["preset_key"] in PRESET_ORDER else 0
@@ -2707,34 +2724,37 @@ def build_tk_video_encoding_page(
             width_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
             height_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
 
+            cur_w = _safe_tk_int(width_var, 80)
+            cur_h = _safe_tk_int(height_var, 60)
             if is_mov_on:
-                if not override and int(porch_var.get()) < 5:
+                if not override and porch_val < 5:
+                    porch_val = 5
                     porch_var.set(5)
                 eff_w, eff_h, eff_scope = resolve_movie_resolution(
                     state["movie_res_mode"],
                     16,
                     9,
                     tape_type=tk_key,
-                    custom_w=int(width_var.get()),
-                    custom_h=int(height_var.get()),
+                    custom_w=cur_w,
+                    custom_h=cur_h,
                 )
             else:
-                eff_w, eff_h, eff_scope = int(width_var.get()), int(height_var.get()), False
+                eff_w, eff_h, eff_scope = cur_w, cur_h, False
 
             eval_res = evaluate_freeform_encode_config(
                 width=eff_w,
                 height=eff_h,
-                target_fps=float(fps_var.get()),
+                target_fps=_safe_tk_float(fps_var, 15.0),
                 channels=_tk_channels_int(),
                 color=bool(color_var.get()),
                 tape_type=tk_key,
                 audio_mode=a_mode,
-                hs_samples=int(hs_var.get()),
-                porch_samples=int(porch_var.get()),
+                hs_samples=hs_val,
+                porch_samples=porch_val,
                 vbi_audio_key=state["vbi_key"],
-                audio_cap_db=float(cap_db_var.get()),
-                bw_low_hz=float(bw_lo_var.get()),
-                bw_high_hz=float(bw_hi_var.get()),
+                audio_cap_db=float(cap_val),
+                bw_low_hz=eff_bw_lo,
+                bw_high_hz=eff_bw_hi,
                 encoding_mode=mode_var.get(),
                 override_limits=override,
                 movie_mode=is_mov_on,
@@ -3004,15 +3024,17 @@ def build_tk_video_encoding_page(
     btn_fix_safe.configure(command=select_safe_preset)
 
     def _tk_eff_encode_geom() -> Tuple[int, int]:
+        cur_w = _safe_tk_int(width_var, 80)
+        cur_h = _safe_tk_int(height_var, 60)
         if not bool(movie_mode_var.get()):
-            return int(width_var.get()), int(height_var.get())
+            return cur_w, cur_h
         ew, eh, _ = resolve_movie_resolution(
             state["movie_res_mode"],
             16,
             9,
             tape_type=state["tape_type"],
-            custom_w=int(width_var.get()),
-            custom_h=int(height_var.get()),
+            custom_w=cur_w,
+            custom_h=cur_h,
         )
         return int(ew), int(eh)
 
@@ -3027,20 +3049,20 @@ def build_tk_video_encoding_page(
                 encoding_mode=mode_var.get(),
                 tape_type=state["tape_type"],
                 audio_mode=state["audio_mode"],
-                hs_samples=int(hs_var.get()),
-                porch_samples=int(porch_var.get()),
+                hs_samples=_safe_tk_int(hs_var, 10),
+                porch_samples=_safe_tk_int(porch_var, 6),
                 vbi_audio_key=state["vbi_key"],
-                audio_cap_db=float(cap_db_var.get()),
+                audio_cap_db=_safe_tk_float(cap_db_var, -12.0),
                 override_empirical_limits=bool(state["override"]),
                 auto_crop_black_bars=bool(autocrop_var.get()),
                 auto_rotate_vertical=bool(autorot_var.get()),
                 max_duration_sec=_tk_max_duration_opt(),
                 custom_width=_tk_eff_encode_geom()[0],
                 custom_height=_tk_eff_encode_geom()[1],
-                target_fps=float(fps_var.get()),
+                target_fps=_safe_tk_float(fps_var, 15.0),
                 channels=_tk_channels_int(),
-                bw_low_hz=float(bw_lo_var.get()),
-                bw_high_hz=float(bw_hi_var.get()),
+                bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
+                bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
                 movie_mode=bool(movie_mode_var.get()),
                 movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
                 movie_res_mode=str(state["movie_res_mode"]),
@@ -3061,20 +3083,20 @@ def build_tk_video_encoding_page(
                 nbsc_encoding_mode=mode_var.get(),
                 nbsc_tape_type=state["tape_type"],
                 nbsc_audio_mode=state["audio_mode"],
-                nbsc_hs_samples=int(hs_var.get()),
-                nbsc_porch_samples=int(porch_var.get()),
+                nbsc_hs_samples=_safe_tk_int(hs_var, 10),
+                nbsc_porch_samples=_safe_tk_int(porch_var, 6),
                 nbsc_vbi_audio_key=state["vbi_key"],
-                nbsc_audio_cap_db=float(cap_db_var.get()),
+                nbsc_audio_cap_db=_safe_tk_float(cap_db_var, -12.0),
                 nbsc_override_limits=bool(state["override"]),
                 nbsc_auto_crop=bool(autocrop_var.get()),
                 nbsc_auto_rotate_vertical=bool(autorot_var.get()),
                 nbsc_max_duration_sec=_tk_max_duration_opt(),
                 nbsc_width=_tk_eff_encode_geom()[0],
                 nbsc_height=_tk_eff_encode_geom()[1],
-                nbsc_fps=float(fps_var.get()),
+                nbsc_fps=_safe_tk_float(fps_var, 15.0),
                 nbsc_channels=_tk_channels_int(),
-                nbsc_bw_low_hz=float(bw_lo_var.get()),
-                nbsc_bw_high_hz=float(bw_hi_var.get()),
+                nbsc_bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
+                nbsc_bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
                 nbsc_movie_mode=bool(movie_mode_var.get()),
                 nbsc_movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
                 nbsc_movie_res_mode=str(state["movie_res_mode"]),
@@ -3116,13 +3138,13 @@ def build_tk_video_encoding_page(
             "tape_type": state["tape_type"],
             "audio_mode": state["audio_mode"],
             "preset_key": state["preset_key"],
-            "width": int(width_var.get()),
-            "height": int(height_var.get()),
-            "target_fps": float(fps_var.get()),
-            "achievable_fps": float((state.get("last_physics") or {}).get("encoded_fps", fps_var.get())),
+            "width": _safe_tk_int(width_var, 80),
+            "height": _safe_tk_int(height_var, 60),
+            "target_fps": _safe_tk_float(fps_var, 15.0),
+            "achievable_fps": float((state.get("last_physics") or {}).get("encoded_fps", _safe_tk_float(fps_var, 15.0))),
             "channels": _tk_channels_int(),
-            "bw_low_hz": float(bw_lo_var.get()),
-            "bw_high_hz": float(bw_hi_var.get()),
+            "bw_low_hz": _safe_tk_float(bw_lo_var, def_lo0),
+            "bw_high_hz": _safe_tk_float(bw_hi_var, def_hi0),
             "bw_custom": bool(state["bw_custom"]),
             "vbi_key": state["vbi_key"],
             "override": state["override"],
