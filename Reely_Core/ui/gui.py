@@ -2805,6 +2805,109 @@ def _install_tk_mousewheel_bindings(
     return {"handler": _on_mousewheel, "unbind_all": _unbind_all}
 
 
+def _bind_tk_scrollable_canvas(
+    canvas: Any,
+    inner_frame: Any,
+    window_id: Any,
+    *,
+    fill_viewport_height: bool = True,
+    on_error: Optional[Callable[[Exception], None]] = None,
+) -> Callable[..., None]:
+    """Keep a Tkinter scrollable Canvas window item and scrollregion synchronized without 1px clamps or loops."""
+    _last_geom: Dict[str, Any] = {"w": None, "h": None}
+
+    def _sync(event: Optional[Any] = None, *, from_canvas: bool = False) -> None:
+        try:
+            raw_w = getattr(event, "width", None) if (from_canvas and event is not None) else None
+            raw_h = getattr(event, "height", None) if (from_canvas and event is not None) else None
+            c_w = int(raw_w) if raw_w is not None else int(canvas.winfo_width())
+            c_h = int(raw_h) if raw_h is not None else int(canvas.winfo_height())
+            req_h = max(1, int(inner_frame.winfo_reqheight()))
+
+            if c_w > 1:
+                if fill_viewport_height and c_h > 1:
+                    target_h = max(c_h, req_h)
+                    if (_last_geom["w"], _last_geom["h"]) != (c_w, target_h):
+                        canvas.itemconfigure(window_id, width=c_w, height=target_h)
+                        _last_geom["w"], _last_geom["h"] = c_w, target_h
+                elif _last_geom["w"] != c_w:
+                    canvas.itemconfigure(window_id, width=c_w)
+                    _last_geom["w"] = c_w
+
+            bbox = canvas.bbox("all") if hasattr(canvas, "bbox") else None
+            if (
+                isinstance(bbox, (tuple, list))
+                and len(bbox) == 4
+                and bbox[2] > bbox[0]
+                and bbox[3] > bbox[1]
+            ):
+                canvas.configure(scrollregion=tuple(bbox))
+            elif c_w > 1:
+                fallback_h = max(c_h, req_h) if (fill_viewport_height and c_h > 1) else req_h
+                canvas.configure(scrollregion=(0, 0, c_w, fallback_h))
+        except Exception as exc:
+            exists = True
+            try:
+                if hasattr(canvas, "winfo_exists"):
+                    exists = bool(canvas.winfo_exists())
+            except Exception:
+                exists = False
+            if exists:
+                import traceback
+
+                traceback.print_exc(file=sys.stderr)
+                if on_error is not None:
+                    on_error(exc)
+
+    inner_frame.bind("<Configure>", lambda e: _sync(e, from_canvas=False), add="+")
+    canvas.bind("<Configure>", lambda e: _sync(e, from_canvas=True), add="+")
+    return _sync
+
+
+def _safe_build_tk_page(
+    page_key: str,
+    parent_page: Any,
+    builder_fn: Callable[[], Any],
+    *,
+    fallback: Any = None,
+    bg_card: str = "#141418",
+    fg_err: str = "#fca5a5",
+    ui_font: str = TK_UI_FONT,
+    append_log: Optional[Callable[[str], None]] = None,
+) -> Any:
+    """Build a Tkinter page safely, printing tracebacks and showing an inline banner instead of a blank page on error."""
+    try:
+        return builder_fn()
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        msg = f"Failed to render '{page_key}' view: {exc}"
+        if append_log is not None:
+            try:
+                append_log(f"\n[UI ERROR] {msg}\n")
+            except Exception:
+                pass
+        try:
+            import tkinter as tk
+
+            tk.Label(
+                parent_page,
+                text=msg,
+                bg=bg_card,
+                fg=fg_err,
+                font=(ui_font, 10, "bold"),
+                wraplength=640,
+                justify="left",
+                anchor="w",
+                padx=8,
+                pady=12,
+            ).pack(fill="x", anchor="w")
+        except Exception:
+            pass
+        return fallback
+
+
 def _run_tkinter_gui(
     app: Any,
     dry_run: bool = False,
@@ -3298,22 +3401,14 @@ def _run_tkinter_gui(
     pages_vbar.pack(side="right", fill="y")
     pages_canvas.pack(side="left", fill="both", expand=True)
 
-    pages_container = ttk.Frame(pages_canvas, style="Card.TFrame")
+    pages_container = tk.Frame(pages_canvas, bg=BG_CARD)
     _pages_win_id = pages_canvas.create_window((0, 0), window=pages_container, anchor="nw")
-
-    def _sync_pages_scrolllayout(_event: Optional[Any] = None) -> None:
-        try:
-            c_w = max(1, int(pages_canvas.winfo_width()))
-            c_h = max(1, int(pages_canvas.winfo_height()))
-            req_h = max(1, int(pages_container.winfo_reqheight()))
-            target_h = max(c_h, req_h)
-            pages_canvas.itemconfigure(_pages_win_id, width=c_w, height=target_h)
-            pages_canvas.configure(scrollregion=(0, 0, c_w, target_h))
-        except Exception:
-            pass
-
-    pages_container.bind("<Configure>", _sync_pages_scrolllayout)
-    pages_canvas.bind("<Configure>", _sync_pages_scrolllayout)
+    _sync_pages_scrolllayout = _bind_tk_scrollable_canvas(
+        pages_canvas,
+        pages_container,
+        _pages_win_id,
+        fill_viewport_height=True,
+    )
 
     pages: Dict[str, ttk.Frame] = {}
     for key in (
@@ -3414,18 +3509,12 @@ def _run_tkinter_gui(
     sidebar_canvas.pack(fill="both", expand=True)
     sidebar_inner = tk.Frame(sidebar_canvas, bg=BG_SIDEBAR)
     _sb_win_id = sidebar_canvas.create_window((0, 0), window=sidebar_inner, anchor="nw")
-
-    def _sync_sidebar_scroll(_event: Optional[Any] = None) -> None:
-        try:
-            sw = max(1, int(sidebar_canvas.winfo_width()))
-            sh = max(1, int(sidebar_inner.winfo_reqheight()))
-            sidebar_canvas.itemconfigure(_sb_win_id, width=sw)
-            sidebar_canvas.configure(scrollregion=(0, 0, sw, sh))
-        except Exception:
-            pass
-
-    sidebar_inner.bind("<Configure>", _sync_sidebar_scroll)
-    sidebar_canvas.bind("<Configure>", _sync_sidebar_scroll)
+    _sync_sidebar_scroll = _bind_tk_scrollable_canvas(
+        sidebar_canvas,
+        sidebar_inner,
+        _sb_win_id,
+        fill_viewport_height=False,
+    )
 
     def _sync_tk_sidebar_expansion(active_cat: str) -> None:
         for c_spec in SIDEBAR_CATEGORIES:
@@ -3478,6 +3567,7 @@ def _run_tkinter_gui(
                 pass
             _sync_pages_scrolllayout()
             try:
+                root.after_idle(lambda: _sync_pages_scrolllayout() if _tk_alive.get("ok") else None)
                 pages_canvas.yview_moveto(0.0)
             except Exception:
                 pass
@@ -3516,6 +3606,7 @@ def _run_tkinter_gui(
             pass
         _sync_pages_scrolllayout()
         try:
+            root.after_idle(lambda: _sync_pages_scrolllayout() if _tk_alive.get("ok") else None)
             pages_canvas.yview_moveto(0.0)
         except Exception:
             pass
@@ -5063,38 +5154,53 @@ def _run_tkinter_gui(
         _sync_tk_snackbar(False)
 
     tk_reg = getattr(app, "packet_registry", None)
-    tk_dash_ui = build_tk_dashboard_page(
-        app=app,
-        parent_page=pages["dashboard"],
-        load_tk_icon=load_tk_icon,
-        get_asset_icon_path=get_asset_icon_path,
-        show_page=show_page,
-        set_status=set_status,
-        initial_edition_name=(tk_reg.edition_name if tk_reg is not None else "Reely"),
-        is_dest_locked=(lambda k: bool(tk_reg.is_view_locked(k))) if tk_reg is not None else None,
+    tk_dash_ui = _safe_build_tk_page(
+        "dashboard",
+        pages["dashboard"],
+        lambda: build_tk_dashboard_page(
+            app=app,
+            parent_page=pages["dashboard"],
+            load_tk_icon=load_tk_icon,
+            get_asset_icon_path=get_asset_icon_path,
+            show_page=show_page,
+            set_status=set_status,
+            initial_edition_name=(tk_reg.edition_name if tk_reg is not None else "Reely"),
+            is_dest_locked=(lambda k: bool(tk_reg.is_view_locked(k))) if tk_reg is not None else None,
+            bg_card=BG_CARD,
+            fg_main=FG_MAIN,
+            fg_muted=FG_MUTED,
+            accent=ACCENT,
+            ui_font=TK_UI_FONT,
+        ),
         bg_card=BG_CARD,
-        fg_main=FG_MAIN,
-        fg_muted=FG_MUTED,
-        accent=ACCENT,
-        ui_font=TK_UI_FONT,
+        append_log=append_log,
     )
     tk_dash_holder["ui"] = tk_dash_ui
 
     if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
-        from Reely_Core.ui.gui_video_encoding import build_tk_video_encoding_page
-        tk_video_enc_ui = build_tk_video_encoding_page(
-            app=app,
-            bridge=bridge,
-            parent_page=pages["video_encode"],
-            make_tk_section_header=make_tk_section_header,
-            make_tk_ribbon=_make_tk_ribbon,
-            get_profile_key=lambda: prof_var.get(),
-            set_status=set_status,
-            initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
-            bg_input=BG_INPUT,
-            fg_main=FG_MAIN,
-            fg_muted=FG_MUTED,
-            accent=ACCENT,
+        def _build_vid_enc() -> Any:
+            from Reely_Core.ui.gui_video_encoding import build_tk_video_encoding_page
+            return build_tk_video_encoding_page(
+                app=app,
+                bridge=bridge,
+                parent_page=pages["video_encode"],
+                make_tk_section_header=make_tk_section_header,
+                make_tk_ribbon=_make_tk_ribbon,
+                get_profile_key=lambda: prof_var.get(),
+                set_status=set_status,
+                initial_override=bool(bridge.settings.get("override_empirical_limits", False)),
+                bg_input=BG_INPUT,
+                fg_main=FG_MAIN,
+                fg_muted=FG_MUTED,
+                accent=ACCENT,
+            )
+
+        tk_video_enc_ui = _safe_build_tk_page(
+            "video_encode",
+            pages["video_encode"],
+            _build_vid_enc,
+            bg_card=BG_CARD,
+            append_log=append_log,
         )
         tk_video_enc_holder["ui"] = tk_video_enc_ui
     else:
@@ -5105,22 +5211,34 @@ def _run_tkinter_gui(
             style="Muted.TLabel",
         ).pack(anchor="w", padx=12, pady=12)
 
-    tk_export_ui = build_tk_export_page(
-        app=app,
-        parent_page=pages["export_file"],
-        make_tk_section_header=make_tk_section_header,
-        make_tk_ribbon=_make_tk_ribbon,
-        set_status=set_status,
+    tk_export_ui = _safe_build_tk_page(
+        "export_file",
+        pages["export_file"],
+        lambda: build_tk_export_page(
+            app=app,
+            parent_page=pages["export_file"],
+            make_tk_section_header=make_tk_section_header,
+            make_tk_ribbon=_make_tk_ribbon,
+            set_status=set_status,
+            append_log=append_log,
+            bg_input=BG_INPUT,
+            fg_main=FG_MAIN,
+            accent=ACCENT,
+        ),
+        bg_card=BG_CARD,
         append_log=append_log,
-        bg_input=BG_INPUT,
-        fg_main=FG_MAIN,
-        accent=ACCENT,
     )
     tk_export_holder["ui"] = tk_export_ui
 
-    build_tk_info_page(
-        parent_page=pages["info"],
-        make_tk_section_header=make_tk_section_header,
+    _safe_build_tk_page(
+        "info",
+        pages["info"],
+        lambda: build_tk_info_page(
+            parent_page=pages["info"],
+            make_tk_section_header=make_tk_section_header,
+        ),
+        bg_card=BG_CARD,
+        append_log=append_log,
     )
 
     def _tk_toggle_packet_enabled(packet_id: str, enabled: bool) -> Dict[str, Any]:
@@ -5137,40 +5255,65 @@ def _run_tkinter_gui(
         set_status(res.get("message", ""))
         return res
 
-    build_tk_packets_page(
-        parent_page=pages["packets"],
-        make_tk_section_header=make_tk_section_header,
-        set_status=set_status,
-        append_log=append_log,
-        get_suppress_flag=lambda: bool(bridge.settings.get("suppress_packet_install_prompt", False)),
-        set_suppress_flag=lambda val: bridge.update_setting("suppress_packet_install_prompt", bool(val)),
-        bg_input=BG_INPUT,
-        fg_main=FG_MAIN,
-        fg_muted=FG_MUTED,
-        packet_registry=tk_reg,
-        on_toggle_enabled=_tk_toggle_packet_enabled,
-        enable_auto_update_boot=(not dry_run),
-    )
-
-    if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
-        from Reely_Core.ui.gui_nbsc_live import build_tk_nbsc_live_page
-        tk_live_ui = build_tk_nbsc_live_page(
-            app=app,
-            bridge=bridge,
-            parent_page=pages["nbsc_live"],
+    _safe_build_tk_page(
+        "packets",
+        pages["packets"],
+        lambda: build_tk_packets_page(
+            parent_page=pages["packets"],
             make_tk_section_header=make_tk_section_header,
-            make_tk_ribbon=_make_tk_ribbon,
-            show_page=show_page,
-            dispatch_tk=_dispatch_tk,
             set_status=set_status,
             append_log=append_log,
-            toggle_global_dcd_cb=_toggle_tk_dcd,
-            alive_flag=_tk_alive,
-            root=root,
+            get_suppress_flag=lambda: bool(bridge.settings.get("suppress_packet_install_prompt", False)),
+            set_suppress_flag=lambda val: bridge.update_setting("suppress_packet_install_prompt", bool(val)),
             bg_input=BG_INPUT,
             fg_main=FG_MAIN,
             fg_muted=FG_MUTED,
-            accent=ACCENT,
+            packet_registry=tk_reg,
+            on_toggle_enabled=_tk_toggle_packet_enabled,
+            enable_auto_update_boot=(not dry_run),
+        ),
+        bg_card=BG_CARD,
+        append_log=append_log,
+    )
+
+    _tk_live_stub: Dict[str, Any] = {
+        "controller": SimpleNamespace(buffer_mode="auto"),
+        "on_dcd_live_event": None,
+        "set_dcd_button_armed": lambda *_a: None,
+        "set_volume_pct": lambda *_a: None,
+        "set_muted": lambda *_a: None,
+        "refresh_wavs": lambda *_a: None,
+        "shutdown": lambda *_a: None,
+    }
+    if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
+        def _build_nbsc_live() -> Any:
+            from Reely_Core.ui.gui_nbsc_live import build_tk_nbsc_live_page
+            return build_tk_nbsc_live_page(
+                app=app,
+                bridge=bridge,
+                parent_page=pages["nbsc_live"],
+                make_tk_section_header=make_tk_section_header,
+                make_tk_ribbon=_make_tk_ribbon,
+                show_page=show_page,
+                dispatch_tk=_dispatch_tk,
+                set_status=set_status,
+                append_log=append_log,
+                toggle_global_dcd_cb=_toggle_tk_dcd,
+                alive_flag=_tk_alive,
+                root=root,
+                bg_input=BG_INPUT,
+                fg_main=FG_MAIN,
+                fg_muted=FG_MUTED,
+                accent=ACCENT,
+            )
+
+        tk_live_ui = _safe_build_tk_page(
+            "nbsc_live",
+            pages["nbsc_live"],
+            _build_nbsc_live,
+            fallback=_tk_live_stub,
+            bg_card=BG_CARD,
+            append_log=append_log,
         )
     else:
         ttk.Label(
@@ -5178,15 +5321,7 @@ def _run_tkinter_gui(
             text="NBSC_Plus packet is disabled in Packet Manager. Enable it and restart to load Live CRT.",
             style="Muted.TLabel",
         ).pack(anchor="w", padx=12, pady=12)
-        tk_live_ui = {
-            "controller": SimpleNamespace(buffer_mode="auto"),
-            "on_dcd_live_event": None,
-            "set_dcd_button_armed": lambda *_a: None,
-            "set_volume_pct": lambda *_a: None,
-            "set_muted": lambda *_a: None,
-            "refresh_wavs": lambda *_a: None,
-            "shutdown": lambda *_a: None,
-        }
+        tk_live_ui = _tk_live_stub
     tk_live_holder["ui"] = tk_live_ui
 
     def _update_tk_cal_badge(prof: CalibrationProfile) -> None:
@@ -5201,19 +5336,26 @@ def _run_tkinter_gui(
         if tk_video_enc_holder["ui"] is not None:
             tk_video_enc_holder["ui"]["sync_from_calibration"](prof)
 
-    tk_cal_ui = build_tk_calibration_page(
-        app=app,
-        bridge=bridge,
-        parent_page=pages["calibration"],
-        make_tk_section_header=make_tk_section_header,
-        make_tk_ribbon=_make_tk_ribbon,
-        dispatch_tk=_dispatch_tk,
-        set_status=set_status,
+    tk_cal_ui = _safe_build_tk_page(
+        "calibration",
+        pages["calibration"],
+        lambda: build_tk_calibration_page(
+            app=app,
+            bridge=bridge,
+            parent_page=pages["calibration"],
+            make_tk_section_header=make_tk_section_header,
+            make_tk_ribbon=_make_tk_ribbon,
+            dispatch_tk=_dispatch_tk,
+            set_status=set_status,
+            append_log=append_log,
+            on_profile_changed=_update_tk_cal_badge,
+            bg_input=BG_INPUT,
+            fg_main=FG_MAIN,
+            fg_muted=FG_MUTED,
+        ),
+        fallback={"refresh_wavs": lambda *_a: None, "sync_profile": lambda *_a, **_kw: None},
+        bg_card=BG_CARD,
         append_log=append_log,
-        on_profile_changed=_update_tk_cal_badge,
-        bg_input=BG_INPUT,
-        fg_main=FG_MAIN,
-        fg_muted=FG_MUTED,
     )
     _update_tk_cal_badge(DeckRegistry.load().active_profile())
 
@@ -5284,6 +5426,10 @@ def _run_tkinter_gui(
     root.protocol("WM_DELETE_WINDOW", _on_tk_close)
     show_page(resolve_startup_view(bridge.settings, pages.keys()), persist_last=False)
     apply_settings_to_ui(trigger_diag=True)
+    try:
+        root.after_idle(lambda: (_sync_pages_scrolllayout(), _sync_sidebar_scroll()) if _tk_alive.get("ok") else None)
+    except Exception:
+        pass
     refresh_lists()
     poll_ui_queue()
     if not dry_run:

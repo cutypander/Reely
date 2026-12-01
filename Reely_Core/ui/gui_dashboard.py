@@ -2,6 +2,7 @@
 
 import math
 import os
+import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # Empirically measured spindle-pin center, opaque outer diameter, and native
@@ -768,7 +769,7 @@ def build_tk_dashboard_page(
     from tkinter import ttk
 
     font_fam = ui_font or (
-        "Segoe UI" if os.name == "nt" else ("Helvetica" if os.sys.platform == "darwin" else "Sans")
+        "Segoe UI" if os.name == "nt" else ("Helvetica" if sys.platform == "darwin" else "Sans")
     )
 
     state: Dict[str, Any] = {
@@ -814,6 +815,7 @@ def build_tk_dashboard_page(
     hub_grid.columnconfigure(0, weight=1, uniform="dash_col")
     hub_grid.columnconfigure(1, weight=0)
     hub_grid.columnconfigure(2, weight=1, uniform="dash_col")
+    hub_grid.rowconfigure(0, weight=1)
 
     left_col = tk.Frame(hub_grid, bg=bg_card)
     left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
