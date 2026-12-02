@@ -4926,7 +4926,7 @@ def _run_tkinter_gui(
                     if p in prev_sel:
                         lb.selection_set(idx)
                         restored = True
-                if not restored and new_paths and len(sel_indices) > 0:
+                if not restored and new_paths:
                     lb.selection_set(0)
 
             old_to_conv = list(state_files.get("to_convert", []))

@@ -2,13 +2,15 @@
 honest live physics readout, custom deck bandwidth controls, and persistent settings memory.
 """
 
+from __future__ import annotations
+
 import io
 import os
 import shutil
 import subprocess
 import threading
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from Reely_Core.core.packet_registry import is_packet_enabled_in_config
 from Reely_Core.audio.deck_calibration import (
