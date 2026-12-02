@@ -151,6 +151,7 @@ from Reely_Core.core.file_io import (
 )
 from Reely_Core.ui.gui_file_io import (
     open_gtk4_export_dialog,
+    open_in_file_manager,
     open_path_in_os,
     open_tk_export_dialog,
     run_packet_import_flow,
@@ -3116,27 +3117,34 @@ def build_tk_video_encoding_page(
         if refresh_global_cb is not None:
             refresh_global_cb()
 
+    def _on_tk_io_error(msg: str) -> None:
+        set_status(msg)
+        _emit_io_log(f"\n[ERROR] {msg}\n")
+
     def _on_tk_import_media() -> Tuple[List[str], List[Tuple[str, str]]]:
         def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
-            _refresh_after_io()
-            if copied:
-                first_rp = os.path.realpath(copied[0])
-                for idx_m, cand in enumerate(state.get("media", [])):
-                    if os.path.realpath(cand) == first_rp:
-                        try:
-                            src_list.selection_clear(0, "end")
-                        except Exception:
-                            pass
-                        src_list.selection_set(idx_m)
-                        break
-                names = ", ".join(os.path.basename(p) for p in copied)
-                set_status(f"Imported {len(copied)} media file(s): {names}")
-                _emit_io_log(f"\n[IMPORT] Added to Convert/: {names}\n")
-            elif errors:
-                set_status(f"Media import failed: {errors[0][1]}")
+            try:
+                _refresh_after_io()
+                if copied:
+                    first_rp = os.path.realpath(copied[0])
+                    for idx_m, cand in enumerate(state.get("media", [])):
+                        if os.path.realpath(cand) == first_rp:
+                            try:
+                                src_list.selection_clear(0, "end")
+                            except Exception:
+                                pass
+                            src_list.selection_set(idx_m)
+                            break
+                    names = ", ".join(os.path.basename(p) for p in copied)
+                    set_status(f"Imported {len(copied)} media file(s): {names}")
+                    _emit_io_log(f"\n[IMPORT] Added to Convert/: {names}\n")
+                elif errors:
+                    _on_tk_io_error(f"Media import failed: {errors[0][1]}")
+            except Exception as exc:
+                _on_tk_io_error(f"Media import refresh failed: {exc}")
 
         return run_tk_packet_import_flow(
-            parent_window,
+            parent_window or parent_page,
             title="Import Source Video or Image (NBSC+)",
             convert_root=app.to_convert_dir,
             allowed_subdirs=("Video", "Images"),
@@ -3149,31 +3157,36 @@ def build_tk_video_encoding_page(
             ],
             multiple=True,
             on_done=_done,
+            on_error=_on_tk_io_error,
         )
 
     def _on_tk_import_wav() -> Tuple[List[str], List[Tuple[str, str]]]:
         def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
-            _refresh_after_io()
-            if copied:
-                first_rp = os.path.realpath(copied[0])
-                for idx_w, cand in enumerate(state.get("wavs", [])):
-                    if os.path.realpath(cand) == first_rp:
-                        wav_combo.current(idx_w)
-                        _on_tk_wav_sel(None)
-                        break
-                names = ", ".join(os.path.basename(p) for p in copied)
-                set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
-                _emit_io_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
-            elif errors:
-                set_status(f"WAV import failed: {errors[0][1]}")
+            try:
+                _refresh_after_io()
+                if copied:
+                    first_rp = os.path.realpath(copied[0])
+                    for idx_w, cand in enumerate(state.get("wavs", [])):
+                        if os.path.realpath(cand) == first_rp:
+                            wav_combo.current(idx_w)
+                            _on_tk_wav_sel(None)
+                            break
+                    names = ", ".join(os.path.basename(p) for p in copied)
+                    set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
+                    _emit_io_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
+                elif errors:
+                    _on_tk_io_error(f"WAV import failed: {errors[0][1]}")
+            except Exception as exc:
+                _on_tk_io_error(f"WAV import refresh failed: {exc}")
 
         return run_tk_packet_import_flow(
-            parent_window,
+            parent_window or parent_page,
             title="Import NBSC+ Cassette WAV",
             dest_dir=app.received_dir,
-            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.nbsc_plus", "*.vbi", "*.split"])],
             multiple=True,
             on_done=_done,
+            on_error=_on_tk_io_error,
         )
 
     def _on_tk_export_wav() -> Optional[str]:
@@ -3187,7 +3200,7 @@ def build_tk_video_encoding_page(
             set_status("No NBSC+ WAV file found to export.")
             return None
         return open_tk_export_dialog(
-            parent_window,
+            parent_window or parent_page,
             src_path=target,
             title="Export Playable NBSC+ WAV",
             clean_nbsc_name=True,
@@ -3196,7 +3209,7 @@ def build_tk_video_encoding_page(
                 set_status(f"Exported playable WAV -> {dst}"),
                 _emit_io_log(f"\n[EXPORT] Playable WAV saved: {dst}\n"),
             ),
-            on_error=lambda err: set_status(f"WAV export failed: {err}"),
+            on_error=lambda err: _on_tk_io_error(f"WAV export failed: {err}"),
         )
 
     def _on_tk_export_mp4() -> Optional[str]:
@@ -3218,7 +3231,7 @@ def build_tk_video_encoding_page(
             set_status("No decoded or processed .mp4 file found to export.")
             return None
         return open_tk_export_dialog(
-            parent_window,
+            parent_window or parent_page,
             src_path=target,
             title="Export NBSC+ MP4 Video",
             clean_nbsc_name=False,
@@ -3227,18 +3240,18 @@ def build_tk_video_encoding_page(
                 set_status(f"Exported MP4 -> {dst}"),
                 _emit_io_log(f"\n[EXPORT] MP4 saved: {dst}\n"),
             ),
-            on_error=lambda err: set_status(f"MP4 export failed: {err}"),
+            on_error=lambda err: _on_tk_io_error(f"MP4 export failed: {err}"),
         )
 
     def _on_tk_open_output_folder() -> bool:
         out_dir = getattr(app, "export_videos_dir", "") or app.export_dir
-        ok, detail = open_path_in_os(out_dir, create_dir=True)
+        ok, detail = open_in_file_manager(out_dir, create_dir=True)
         set_status(f"Opened output folder: {detail}" if ok else f"Could not open output folder: {detail}")
         return ok
 
     def _on_tk_open_formatted_folder() -> bool:
         fmt_dir = getattr(app, "formatted_video_dir", "") or app.converted_dir
-        ok, detail = open_path_in_os(fmt_dir, create_dir=True)
+        ok, detail = open_in_file_manager(fmt_dir, create_dir=True)
         set_status(f"Opened formatted folder: {detail}" if ok else f"Could not open formatted folder: {detail}")
         return ok
 

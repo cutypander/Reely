@@ -106,6 +106,7 @@ from Reely_Core.core.file_io import (
     find_latest_file_in_dirs,
     import_files_to_workspace,
     is_nbsc_vault_filename,
+    open_in_file_manager,
     open_path_in_os,
 )
 try:
@@ -5331,11 +5332,20 @@ def _run_tkinter_gui(
         return items[0] if items else ""
 
     def _tk_open_folder(folder_path: str, label: str = "folder") -> None:
-        ok, detail = open_path_in_os(folder_path, create_dir=True)
+        ok, detail = open_in_file_manager(folder_path, create_dir=True)
         if ok:
             set_status(f"Opened {label}: {detail}")
         else:
             set_status(f"Could not open {label}: {detail}")
+
+    def _tk_report_io_error(title: str, msg: str, *, show_dialog: bool = False) -> None:
+        set_status(msg)
+        append_log(f"\n[ERROR] {msg}\n")
+        if show_dialog:
+            try:
+                messagebox.showerror(title, msg, parent=root)
+            except Exception:
+                pass
 
     def _tk_import_packet(
         title: str,
@@ -5347,13 +5357,16 @@ def _run_tkinter_gui(
         filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
     ) -> None:
         def _after(copied: List[str], errors: List[Tuple[str, str]]) -> None:
-            refresh_lists()
-            if copied:
-                names = ", ".join(os.path.basename(p) for p in copied)
-                append_log(f"\n[IMPORT] Added {len(copied)} file(s): {names}\n")
-                set_status(f"Imported {len(copied)} file(s): {names}")
-            elif errors:
-                set_status(f"Import failed: {errors[0][1]}")
+            try:
+                refresh_lists()
+                if copied:
+                    names = ", ".join(os.path.basename(p) for p in copied)
+                    append_log(f"\n[IMPORT] Added {len(copied)} file(s): {names}\n")
+                    set_status(f"Imported {len(copied)} file(s): {names}")
+                elif errors:
+                    _tk_report_io_error("Import Failed", f"Import failed: {errors[0][1]}")
+            except Exception as exc:
+                _tk_report_io_error("Import Error", f"{title} refresh failed: {exc}", show_dialog=True)
 
         run_tk_packet_import_flow(
             root,
@@ -5365,6 +5378,7 @@ def _run_tkinter_gui(
             filters=filters,
             multiple=True,
             on_done=_after,
+            on_error=lambda err: _tk_report_io_error("Import Error", err, show_dialog=True),
         )
 
     def _tk_export_packet(
@@ -5388,7 +5402,7 @@ def _run_tkinter_gui(
                 append_log(f"\n[EXPORT] Saved -> {dst}\n"),
                 set_status(f"Exported -> {dst}"),
             ),
-            on_error=lambda err: set_status(f"Export failed: {err}"),
+            on_error=lambda err: _tk_report_io_error("Export Error", f"Export failed: {err}", show_dialog=True),
         )
 
     def _find_tk_music_midi() -> str:
@@ -5499,7 +5513,7 @@ def _run_tkinter_gui(
         command=lambda: _tk_import_packet(
             "Import Cassette WAV into Mystery Sandbox",
             dest_dir=app.received_dir,
-            filters=[("Cassette WAV", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            filters=[("Cassette WAV", ["*.wav", "*.nbsc_plus", "*.vbi", "*.split"])],
         ),
     ).pack(side="left", padx=(0, 6))
     ttk.Button(
@@ -6068,6 +6082,7 @@ def _run_tkinter_gui(
             make_tk_ribbon=_make_tk_ribbon,
             set_status=set_status,
             append_log=append_log,
+            parent_window=root,
             bg_input=BG_INPUT,
             fg_main=FG_MAIN,
             accent=ACCENT,

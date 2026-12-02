@@ -13,7 +13,7 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 VAULT_MARKER = ".wav.NBSC_plus"
 _VAULT_MARKER_LOWER = VAULT_MARKER.lower()
@@ -317,17 +317,17 @@ def find_latest_file_in_dirs(
     return best_path
 
 
-def open_path_in_os(
-    path: str,
+def open_in_file_manager(
+    path: Union[str, os.PathLike[str]],
     *,
     platform_name: Optional[str] = None,
     create_dir: bool = True,
 ) -> Tuple[bool, str]:
     """Open a local folder or file in the host OS file manager cross-platform."""
-    raw = str(path or "").strip()
+    raw = (os.fspath(path) if isinstance(path, os.PathLike) else str(path or "")).strip()
     if not raw:
         return False, "No path specified."
-    target = os.path.abspath(os.path.expanduser(raw))
+    target = str(os.path.abspath(os.path.expanduser(raw)))
     if create_dir and not os.path.exists(target) and not os.path.splitext(target)[1]:
         try:
             os.makedirs(target, exist_ok=True)
@@ -338,24 +338,27 @@ def open_path_in_os(
 
     plat = (platform_name or sys.platform).lower()
     try:
-        if plat.startswith("win"):
+        if plat == "win32" or plat.startswith("win"):
             startfile = getattr(os, "startfile", None)
             if callable(startfile):
-                startfile(target)
+                startfile(str(target))
                 return True, target
             if shutil.which("explorer"):
-                subprocess.Popen(["explorer", target])
+                subprocess.Popen(["explorer", str(target)])
                 return True, target
             webbrowser.open(Path(target).as_uri())
             return True, target
         if plat == "darwin":
-            subprocess.Popen(["open", target])
+            subprocess.Popen(["open", str(target)])
             return True, target
-        xdg = shutil.which("xdg-open")
-        if xdg:
-            subprocess.Popen([xdg, target])
+        try:
+            subprocess.Popen(["xdg-open", str(target)])
             return True, target
-        webbrowser.open(Path(target).as_uri())
-        return True, target
+        except FileNotFoundError:
+            webbrowser.open(Path(target).as_uri())
+            return True, target
     except Exception as exc:
         return False, str(exc)
+
+
+open_path_in_os = open_in_file_manager

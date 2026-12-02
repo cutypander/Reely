@@ -17,8 +17,9 @@ from Reely_Core.core.file_io import (
     default_external_export_dir as _core_default_external_export_dir,
     export_file_to_destination as _core_export_file_to_destination,
     is_nbsc_vault_filename as _core_is_nbsc_vault_filename,
-    open_path_in_os,
+    open_in_file_manager,
 )
+from Reely_Core.ui.gui_file_io import open_tk_directory_dialog
 
 from Reely_Core.core.packet_registry import is_packet_enabled_in_config
 
@@ -423,13 +424,14 @@ def build_tk_export_page(
     make_tk_ribbon: Callable[..., Any],
     set_status: Callable[[str], None],
     append_log: Callable[[str], None],
+    parent_window: Any = None,
     bg_input: str = "#16161a",
     fg_main: str = "#f5f5f7",
     accent: str = "#b91c1c",
 ) -> Dict[str, Any]:
     """Build the Tkinter `Export File` page (`export_file`)."""
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import ttk
 
     state: Dict[str, Any] = {
         "files": [],
@@ -474,7 +476,12 @@ def build_tk_export_page(
 
     def _choose_dir() -> None:
         init_d = os.path.abspath(os.path.expanduser(dest_var.get().strip() or default_export_dir()))
-        picked = filedialog.askdirectory(initialdir=init_d if os.path.isdir(init_d) else os.path.expanduser("~"))
+        picked = open_tk_directory_dialog(
+            parent_window or parent_page,
+            title="Select Export Destination Folder",
+            initial_dir=init_d,
+            on_error=lambda err: (set_status(err), append_log(f"\n[ERROR] {err}\n")),
+        )
         if picked:
             dest_var.set(os.path.abspath(picked))
             _update_preview()
@@ -538,7 +545,7 @@ def build_tk_export_page(
 
     def _open_output_folder() -> bool:
         target_dir = dest_var.get().strip() or default_export_dir()
-        ok, detail = open_path_in_os(target_dir, create_dir=True)
+        ok, detail = open_in_file_manager(target_dir, create_dir=True)
         set_status(f"Opened output folder: {detail}" if ok else f"Could not open folder: {detail}")
         return ok
 

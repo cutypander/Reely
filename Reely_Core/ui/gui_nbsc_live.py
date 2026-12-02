@@ -973,29 +973,37 @@ def build_tk_nbsc_live_page(
         return paths[idx] if 0 <= idx < len(paths) else ""
 
     def _on_tk_live_import_wav() -> None:
+        def _err(msg: str) -> None:
+            set_status(msg)
+            append_log(f"\n[ERROR] {msg}\n")
+
         def _done(copied: List[str], errors: List[Tuple[str, str]]) -> None:
-            refresh_wavs()
-            if refresh_global_cb is not None:
-                refresh_global_cb()
-            if copied:
-                first_rp = os.path.realpath(copied[0])
-                for idx_w, cand in enumerate(ui_state.get("wav_paths", [])):
-                    if os.path.realpath(cand) == first_rp:
-                        wav_combo.current(idx_w)
-                        break
-                names = ", ".join(os.path.basename(p) for p in copied)
-                set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
-                append_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
-            elif errors:
-                set_status(f"WAV import failed: {errors[0][1]}")
+            try:
+                refresh_wavs()
+                if refresh_global_cb is not None:
+                    refresh_global_cb()
+                if copied:
+                    first_rp = os.path.realpath(copied[0])
+                    for idx_w, cand in enumerate(ui_state.get("wav_paths", [])):
+                        if os.path.realpath(cand) == first_rp:
+                            wav_combo.current(idx_w)
+                            break
+                    names = ", ".join(os.path.basename(p) for p in copied)
+                    set_status(f"Imported {len(copied)} NBSC+ WAV file(s): {names}")
+                    append_log(f"\n[IMPORT] Added to Convert/Loop_folder/: {names}\n")
+                elif errors:
+                    _err(f"WAV import failed: {errors[0][1]}")
+            except Exception as exc:
+                _err(f"WAV import refresh failed: {exc}")
 
         run_tk_packet_import_flow(
             root,
             title="Import NBSC+ Cassette WAV for Live Receiver",
             dest_dir=app.received_dir,
-            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.wav.*", "*.NBSC_plus*"])],
+            filters=[("Cassette WAV / NBSC+ Vault", ["*.wav", "*.nbsc_plus", "*.vbi", "*.split"])],
             multiple=True,
             on_done=_done,
+            on_error=_err,
         )
 
     def _on_tk_live_export_wav() -> None:

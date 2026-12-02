@@ -7,6 +7,7 @@ CLI, headless tests, and pure-stdlib startup checks never incur GTK initializati
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from Reely_Core.core.file_io import (
@@ -15,6 +16,7 @@ from Reely_Core.core.file_io import (
     export_file_to_destination,
     import_files_to_workspace,
     import_media_smart,
+    open_in_file_manager,
     open_path_in_os,
 )
 
@@ -311,62 +313,182 @@ def run_packet_import_flow(
     )
 
 
-def _to_tk_filetypes(filters: Optional[Sequence[Tuple[str, Sequence[str]]]]) -> List[Tuple[str, str]]:
-    """Convert GTK filter tuples `(label, patterns)` into Tkinter `filetypes` tuples."""
+_VALID_TK_EXT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _sanitize_tk_glob_pattern(raw_pat: Any) -> Optional[str]:
+    """Normalize a pattern to Windows-Tk-compatible `*.ext` or `*.*` syntax."""
+    s = str(raw_pat or "").strip()
+    if not s:
+        return None
+    if s in ("*", "*.*"):
+        return "*.*"
+    # Reject invalid multi-wildcard Windows patterns like '*.wav.*' or '*.NBSC_plus*'
+    core = s.lstrip("*")
+    if core.endswith(".*"):
+        core = core[:-2]
+    core = core.lstrip(".").rstrip("*")
+    if not core:
+        return "*.*" if "*" in s else None
+    if "." in core:
+        # Take the base token before extra wildcards/dots
+        core = core.split(".")[0]
+    if _VALID_TK_EXT_RE.match(core):
+        return f"*.{core}"
+    return None
+
+
+def format_tk_filetypes(filters: Optional[Sequence[Tuple[str, Sequence[str]]]]) -> List[Tuple[str, str]]:
+    """Convert filter tuples `(label, patterns)` into Windows-safe Tkinter `filetypes`."""
     out: List[Tuple[str, str]] = []
     has_all = False
     for label, patterns in filters or ():
-        pats = [str(p).strip() for p in (patterns or ()) if str(p).strip()]
-        if not pats:
+        norm_pats: List[str] = []
+        seen: set[str] = set()
+        for pat in (patterns or ()):
+            clean_pat = _sanitize_tk_glob_pattern(pat)
+            if clean_pat and clean_pat not in seen:
+                seen.add(clean_pat)
+                norm_pats.append(clean_pat)
+        if not norm_pats:
             continue
-        norm_pats = []
-        for pat in pats:
-            if pat == "*":
-                norm_pats.append("*.*")
-            else:
-                norm_pats.append(pat)
         joined = " ".join(norm_pats)
-        if joined in ("*", "*.*"):
+        if joined == "*.*":
             has_all = True
         out.append((str(label), joined))
     if not has_all:
-        out.append(("All Files", "*.*"))
+        out.append(("All files", "*.*"))
     return out
+
+
+_to_tk_filetypes = format_tk_filetypes
+
+
+def _ensure_tk_initialdir(
+    initial_dir: Optional[Any] = None,
+    fallback_dir: Optional[Any] = None,
+) -> str:
+    """Resolve and create an existing string directory path suitable for Tk dialogs."""
+    candidates: List[str] = []
+    for raw in (initial_dir, fallback_dir, default_external_export_dir(), os.path.expanduser("~")):
+        if raw is None:
+            continue
+        s = (os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)).strip()
+        if s:
+            candidates.append(str(os.path.abspath(os.path.expanduser(s))))
+
+    for cand in candidates:
+        try:
+            os.makedirs(cand, exist_ok=True)
+        except OSError:
+            pass
+        if os.path.isdir(cand):
+            return cand
+    return str(os.path.expanduser("~"))
+
+
+def _resolve_tk_parent(parent_window: Any = None) -> Any:
+    """Return the active toplevel Tk window so dialogs never open behind it on Windows."""
+    if parent_window is not None:
+        if hasattr(parent_window, "winfo_toplevel"):
+            try:
+                top = parent_window.winfo_toplevel()
+                if top is not None:
+                    return top
+            except Exception:
+                pass
+        return parent_window
+    try:
+        import tkinter as tk
+
+        return getattr(tk, "_default_root", None)
+    except Exception:
+        return None
+
+
+def _surface_tk_io_error(
+    title: str,
+    message: str,
+    *,
+    parent: Any = None,
+    on_error: Optional[Callable[[str], None]] = None,
+    show_dialog: bool = False,
+) -> None:
+    """Report a file I/O or dialog failure via callback and optional native error dialog."""
+    if on_error is not None:
+        try:
+            on_error(message)
+        except Exception:
+            pass
+    if show_dialog or on_error is None:
+        try:
+            from tkinter import messagebox
+
+            kw: Dict[str, Any] = {}
+            if parent is not None:
+                kw["parent"] = parent
+            messagebox.showerror(title, message, **kw)
+        except Exception:
+            pass
+
+
+def _split_tk_paths(raw_sel: Any, *, multiple: bool, active_parent: Any = None) -> List[str]:
+    """Normalize `askopenfilename` / `askopenfilenames` return values across Linux, macOS, and Windows."""
+    if isinstance(raw_sel, (tuple, list)):
+        return [str(p) for p in raw_sel if p]
+    if not isinstance(raw_sel, str) or not raw_sel.strip():
+        return []
+    if not multiple:
+        return [raw_sel.strip()]
+    if active_parent is not None and hasattr(active_parent, "tk") and hasattr(active_parent.tk, "splitlist"):
+        try:
+            return [str(p) for p in active_parent.tk.splitlist(raw_sel) if p]
+        except Exception:
+            pass
+    if "{" in raw_sel:
+        return [a or b for a, b in re.findall(r"\{([^}]*)\}|(\S+)", raw_sel) if (a or b)]
+    return [raw_sel.strip()]
 
 
 def open_tk_import_dialog(
     parent_window: Any = None,
     *,
     title: str = "Import Files",
-    initial_dir: Optional[str] = None,
+    initial_dir: Optional[Any] = None,
     multiple: bool = True,
     filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
     on_selected: Optional[Callable[[List[str]], None]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
 ) -> List[str]:
     """Open a native Tkinter open dialog and pass selected local paths to *on_selected*."""
     from tkinter import filedialog
 
+    active_parent = _resolve_tk_parent(parent_window)
+    start_dir = _ensure_tk_initialdir(initial_dir)
     kwargs: Dict[str, Any] = {
         "title": title,
-        "filetypes": _to_tk_filetypes(filters),
+        "initialdir": str(start_dir),
+        "filetypes": format_tk_filetypes(filters),
     }
-    if initial_dir and os.path.isdir(initial_dir):
-        kwargs["initialdir"] = initial_dir
-    if parent_window is not None:
-        kwargs["parent"] = parent_window
+    if active_parent is not None:
+        kwargs["parent"] = active_parent
 
-    raw_sel = filedialog.askopenfilenames(**kwargs) if multiple else filedialog.askopenfilename(**kwargs)
-    if isinstance(raw_sel, (tuple, list)):
-        raw_paths = [str(p) for p in raw_sel if p]
-    elif isinstance(raw_sel, str) and raw_sel.strip():
-        raw_paths = [raw_sel.strip()]
-    else:
-        raw_paths = []
-
-    clean = [p for p in raw_paths if p and os.path.isfile(p)]
-    if clean and on_selected is not None:
-        on_selected(clean)
-    return clean
+    try:
+        raw_sel = filedialog.askopenfilenames(**kwargs) if multiple else filedialog.askopenfilename(**kwargs)
+        raw_paths = _split_tk_paths(raw_sel, multiple=multiple, active_parent=active_parent)
+        clean = [p for p in raw_paths if p and os.path.isfile(p)]
+        if clean and on_selected is not None:
+            on_selected(clean)
+        return clean
+    except Exception as exc:
+        _surface_tk_io_error(
+            "Import Error",
+            f"{title} failed: {exc}",
+            parent=active_parent,
+            on_error=on_error,
+            show_dialog=(on_error is None),
+        )
+        return []
 
 
 def open_tk_export_dialog(
@@ -375,16 +497,21 @@ def open_tk_export_dialog(
     src_path: str,
     title: str = "Export File",
     suggested_name: Optional[str] = None,
-    initial_dir: Optional[str] = None,
+    initial_dir: Optional[Any] = None,
     clean_nbsc_name: bool = True,
     filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
     on_exported: Optional[Callable[[str], None]] = None,
     on_error: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
     """Open a native Tkinter save dialog and export *src_path* to the chosen path."""
+    active_parent = _resolve_tk_parent(parent_window)
     if not src_path or not os.path.isfile(src_path):
-        if on_error is not None:
-            on_error(f"Source file not found: {src_path}")
+        _surface_tk_io_error(
+            "Export Error",
+            f"Source file not found: {src_path}",
+            parent=active_parent,
+            on_error=on_error,
+        )
         return None
 
     from tkinter import filedialog
@@ -392,41 +519,77 @@ def open_tk_export_dialog(
     target_name = suggested_name or (
         build_clean_export_filename(src_path) if clean_nbsc_name else os.path.basename(src_path)
     )
-    start_dir = (
-        initial_dir
-        if (initial_dir and os.path.isdir(initial_dir))
-        else (
-            default_external_export_dir()
-            if os.path.isdir(default_external_export_dir())
-            else os.path.expanduser("~")
-        )
-    )
+    start_dir = _ensure_tk_initialdir(initial_dir, fallback_dir=default_external_export_dir())
     kwargs: Dict[str, Any] = {
         "title": title,
-        "initialfile": target_name,
-        "initialdir": start_dir,
-        "filetypes": _to_tk_filetypes(filters),
+        "initialfile": str(target_name),
+        "initialdir": str(start_dir),
+        "filetypes": format_tk_filetypes(filters),
     }
-    if parent_window is not None:
-        kwargs["parent"] = parent_window
+    if active_parent is not None:
+        kwargs["parent"] = active_parent
 
-    dest = str(filedialog.asksaveasfilename(**kwargs) or "").strip()
-    if not dest:
-        return None
     try:
+        dest = str(filedialog.asksaveasfilename(**kwargs) or "").strip()
+        if not dest:
+            return None
         written = export_file_to_destination(
             src_path,
             dest,
             clean_nbsc_name=False,
             overwrite=True,
         )
+        if on_exported is not None:
+            on_exported(written)
+        return written
     except Exception as exc:
-        if on_error is not None:
-            on_error(str(exc))
+        _surface_tk_io_error(
+            "Export Error",
+            f"{title} failed: {exc}",
+            parent=active_parent,
+            on_error=on_error,
+            show_dialog=(on_error is None),
+        )
         return None
-    if on_exported is not None:
-        on_exported(written)
-    return written
+
+
+def open_tk_directory_dialog(
+    parent_window: Any = None,
+    *,
+    title: str = "Select Folder",
+    initial_dir: Optional[Any] = None,
+    on_selected: Optional[Callable[[str], None]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Open a native Tkinter folder picker with parent binding and ensured initialdir."""
+    from tkinter import filedialog
+
+    active_parent = _resolve_tk_parent(parent_window)
+    start_dir = _ensure_tk_initialdir(initial_dir)
+    kwargs: Dict[str, Any] = {
+        "title": title,
+        "initialdir": str(start_dir),
+    }
+    if active_parent is not None:
+        kwargs["parent"] = active_parent
+
+    try:
+        picked = str(filedialog.askdirectory(**kwargs) or "").strip()
+        if picked:
+            abs_dir = str(os.path.abspath(picked))
+            if on_selected is not None:
+                on_selected(abs_dir)
+            return abs_dir
+        return ""
+    except Exception as exc:
+        _surface_tk_io_error(
+            "Folder Picker Error",
+            f"{title} failed: {exc}",
+            parent=active_parent,
+            on_error=on_error,
+            show_dialog=(on_error is None),
+        )
+        return ""
 
 
 def run_tk_packet_import_flow(
@@ -438,57 +601,73 @@ def run_tk_packet_import_flow(
     allowed_subdirs: Optional[Sequence[str]] = None,
     fallback_subdir: str = "",
     routed_exts: Optional[Dict[Sequence[str], str]] = None,
-    initial_dir: Optional[str] = None,
+    initial_dir: Optional[Any] = None,
     filters: Optional[Sequence[Tuple[str, Sequence[str]]]] = None,
     multiple: bool = True,
     on_done: Optional[Callable[[List[str], List[Tuple[str, str]]], None]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Open a Tkinter import dialog, copy chosen files into a workspace, and notify *on_done*."""
+    active_parent = _resolve_tk_parent(parent_window)
+    start_dir = _ensure_tk_initialdir(initial_dir, fallback_dir=dest_dir or convert_root)
     result: Dict[str, Any] = {"copied": [], "errors": []}
 
     def _after_pick(paths: List[str]) -> None:
         copied_all: List[str] = []
         errors_all: List[Tuple[str, str]] = []
-        if routed_exts:
-            buckets: Dict[str, List[str]] = {}
-            for p in paths:
-                low = p.lower()
-                tgt = dest_dir or ""
-                for exts, alt_dir in routed_exts.items():
-                    if any(low.endswith(ext.lower()) for ext in exts):
-                        tgt = alt_dir
-                        break
-                if tgt:
-                    buckets.setdefault(tgt, []).append(p)
-                else:
-                    errors_all.append((p, "No destination directory configured"))
-            for tgt_dir, b_paths in buckets.items():
-                c_part, e_part = import_files_to_workspace(b_paths, tgt_dir)
-                copied_all.extend(c_part)
-                errors_all.extend(e_part)
-        elif dest_dir:
-            copied_all, errors_all = import_files_to_workspace(paths, dest_dir)
-        elif convert_root:
-            copied_all, errors_all = import_media_smart(
-                paths,
-                convert_root,
-                allowed_subdirs=allowed_subdirs,
-                fallback_subdir=fallback_subdir,
-            )
-        else:
-            errors_all = [(p, "No destination directory configured") for p in paths]
+        try:
+            if routed_exts:
+                buckets: Dict[str, List[str]] = {}
+                for p in paths:
+                    low = p.lower()
+                    tgt = dest_dir or ""
+                    for exts, alt_dir in routed_exts.items():
+                        if any(low.endswith(ext.lower()) for ext in exts):
+                            tgt = alt_dir
+                            break
+                    if tgt:
+                        buckets.setdefault(tgt, []).append(p)
+                    else:
+                        errors_all.append((p, "No destination directory configured"))
+                for tgt_dir, b_paths in buckets.items():
+                    c_part, e_part = import_files_to_workspace(b_paths, tgt_dir)
+                    copied_all.extend(c_part)
+                    errors_all.extend(e_part)
+            elif dest_dir:
+                copied_all, errors_all = import_files_to_workspace(paths, dest_dir)
+            elif convert_root:
+                copied_all, errors_all = import_media_smart(
+                    paths,
+                    convert_root,
+                    allowed_subdirs=allowed_subdirs,
+                    fallback_subdir=fallback_subdir,
+                )
+            else:
+                errors_all = [(p, "No destination directory configured") for p in paths]
 
-        result["copied"] = copied_all
-        result["errors"] = errors_all
-        if on_done is not None:
-            on_done(copied_all, errors_all)
+            result["copied"] = copied_all
+            result["errors"] = errors_all
+            if on_done is not None:
+                on_done(copied_all, errors_all)
+        except Exception as exc:
+            msg = f"{title} failed: {exc}"
+            errors_all.append((title, str(exc)))
+            result["errors"] = errors_all
+            _surface_tk_io_error(
+                "Import Error",
+                msg,
+                parent=active_parent,
+                on_error=on_error,
+                show_dialog=True,
+            )
 
     open_tk_import_dialog(
-        parent_window,
+        active_parent,
         title=title,
-        initial_dir=initial_dir,
+        initial_dir=start_dir,
         multiple=multiple,
         filters=filters,
         on_selected=_after_pick,
+        on_error=on_error,
     )
     return list(result["copied"]), list(result["errors"])
