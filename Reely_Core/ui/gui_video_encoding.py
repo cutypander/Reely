@@ -2323,7 +2323,7 @@ def build_tk_video_encoding_page(
     make_tk_section_header(parent_page, "Video Encoding -- NBSC+ Analog Cassette Workspace", "video_encode")
 
     top_status_row = ttk.Frame(parent_page, style="Card.TFrame")
-    top_status_row.pack(fill="x", pady=(0, 4))
+    top_status_row.pack(fill="x", pady=(2, 8))
     ttk.Label(
         top_status_row,
         text="Freeform [Resolution] [FPS] [Channels] & [Low–High Hz] deck bandwidth with live physics.",
@@ -2341,36 +2341,96 @@ def build_tk_video_encoding_page(
     )
     tk_cap_badge.pack(side="right")
 
-    src_hdr_row = ttk.Frame(parent_page, style="Card.TFrame")
-    src_hdr_row.pack(fill="x", pady=(2, 1))
-    ttk.Label(src_hdr_row, text="Source Video / Image in 'Convert/':", style="Card.TLabel").pack(side="left")
-    btn_open_out = ttk.Button(src_hdr_row, text="Open Output Folder", style="Secondary.TButton")
-    btn_open_out.pack(side="right", padx=(4, 0))
-    btn_refresh_media = ttk.Button(src_hdr_row, text="Refresh Convert/", style="Secondary.TButton")
-    btn_refresh_media.pack(side="right", padx=(4, 0))
-    btn_imp_media = ttk.Button(src_hdr_row, text="Import Media...", style="Secondary.TButton")
-    btn_imp_media.pack(side="right")
+    SUB_BG = "#101014"
+    SUB_BORDER = "#26262e"
+    SUB_DIVIDER = "#22171b"
+    SUB_TITLE_FG = "#fca5a5"
+    PHYS_BG = "#14141a"
+    PHYS_BORDER = "#2b1a1f"
 
+    def _make_tk_section_box(
+        title: str,
+        *,
+        pad_top: int = 8,
+        pad_bottom: int = 4,
+    ) -> Tuple[Any, Any]:
+        box = tk.Frame(
+            parent_page,
+            bg=SUB_BG,
+            highlightbackground=SUB_BORDER,
+            highlightthickness=1,
+            padx=12,
+            pady=9,
+        )
+        box.pack(fill="x", pady=(pad_top, pad_bottom))
+        hdr_row = tk.Frame(box, bg=SUB_BG)
+        hdr_row.pack(fill="x", pady=(0, 5))
+        tk.Label(
+            hdr_row,
+            text=title,
+            bg=SUB_BG,
+            fg=SUB_TITLE_FG,
+            font=("Sans", 9, "bold"),
+            anchor="w",
+        ).pack(side="left")
+        tk.Frame(box, bg=SUB_DIVIDER, height=1).pack(fill="x", pady=(0, 8))
+        return box, hdr_row
+
+    def _tk_sub_lbl(
+        parent_w: Any,
+        *,
+        text: str = "",
+        textvariable: Any = None,
+        muted: bool = False,
+        bold: bool = False,
+        wraplength: Optional[int] = None,
+        bg_override: Optional[str] = None,
+        fg_override: Optional[str] = None,
+    ) -> Any:
+        lbl_kw: Dict[str, Any] = {
+            "bg": bg_override or SUB_BG,
+            "fg": fg_override or (fg_muted if muted else fg_main),
+            "font": ("Sans", 9, "bold") if bold else ("Sans", 9),
+            "anchor": "w",
+        }
+        if textvariable is not None:
+            lbl_kw["textvariable"] = textvariable
+        else:
+            lbl_kw["text"] = text
+        if wraplength is not None:
+            lbl_kw["wraplength"] = wraplength
+            lbl_kw["justify"] = "left"
+        return tk.Label(parent_w, **lbl_kw)
+
+    src_box, src_box_hdr = _make_tk_section_box("Source Media & Tape Profile", pad_top=4, pad_bottom=6)
+    btn_open_out = ttk.Button(src_box_hdr, text="Open Output Folder", style="Secondary.TButton")
+    btn_open_out.pack(side="right", padx=(8, 0))
+    btn_refresh_media = ttk.Button(src_box_hdr, text="Refresh Convert/", style="Secondary.TButton")
+    btn_refresh_media.pack(side="right", padx=(8, 0))
+    btn_imp_media = ttk.Button(src_box_hdr, text="Import Media...", style="Secondary.TButton")
+    btn_imp_media.pack(side="right", padx=(8, 0))
+
+    _tk_sub_lbl(src_box, text="Source Video / Image in 'Convert/':", muted=True).pack(anchor="w", pady=(0, 4))
     src_list = tk.Listbox(
-        parent_page, height=3, bg=bg_input, fg=fg_main,
+        src_box, height=4, bg=bg_input, fg=fg_main,
         selectbackground=accent, selectforeground="#ffffff", relief="flat",
     )
-    src_list.pack(fill="x", pady=3)
+    src_list.pack(fill="x", pady=(0, 8))
 
     tape_label_to_key = {TAPE_TIER_SHORT_LABELS[k]: k for k in TAPE_TIER_ORDER}
     tape_key_to_label = {k: TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER}
     vbi_keys = tuple(item[0] for item in VBI_AUDIO_OPTIONS)
 
-    row_tier = ttk.Frame(parent_page, style="Card.TFrame")
-    row_tier.pack(fill="x", pady=2)
-    ttk.Label(row_tier, text="Tape Type:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    row_tier = tk.Frame(src_box, bg=SUB_BG)
+    row_tier.pack(fill="x", pady=(2, 6))
+    _tk_sub_lbl(row_tier, text="Tape Type:").pack(side="left", padx=(0, 6))
     tape_var = tk.StringVar(value=tape_key_to_label[init_tier_key])
     tape_combo = ttk.Combobox(
         row_tier, textvariable=tape_var,
         values=[TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER],
         state="readonly", width=20,
     )
-    tape_combo.pack(side="left", padx=(0, 8))
+    tape_combo.pack(side="left", padx=(0, 14))
 
     _tk_spin_kw: Dict[str, Any] = {
         "bg": bg_input,
@@ -2389,7 +2449,7 @@ def build_tk_video_encoding_page(
         "highlightcolor": "#dc2626",
     }
 
-    ttk.Label(row_tier, text="Audio Mode:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    _tk_sub_lbl(row_tier, text="Audio Mode:").pack(side="left", padx=(0, 6))
     btn_mode_vbi = tk.Button(
         row_tier,
         text=AUDIO_MUX_LABELS["vbi_video_first"],
@@ -2401,10 +2461,10 @@ def build_tk_video_encoding_page(
         relief="flat",
         bd=0,
         highlightthickness=0,
-        padx=8,
-        pady=2,
+        padx=10,
+        pady=3,
     )
-    btn_mode_vbi.pack(side="left", padx=(0, 4))
+    btn_mode_vbi.pack(side="left", padx=(0, 6))
     btn_mode_split = tk.Button(
         row_tier,
         text=AUDIO_MUX_LABELS["channel_split_music_first"],
@@ -2416,87 +2476,116 @@ def build_tk_video_encoding_page(
         relief="flat",
         bd=0,
         highlightthickness=0,
-        padx=8,
-        pady=2,
+        padx=10,
+        pady=3,
     )
-    btn_mode_split.pack(side="left", padx=(0, 8))
+    btn_mode_split.pack(side="left", padx=(0, 12))
     btn_reset_tk = ttk.Button(row_tier, text="Reset Defaults", style="Secondary.TButton")
     btn_reset_tk.pack(side="right")
 
     tier_summary_var = tk.StringVar(value="")
-    ttk.Label(parent_page, textvariable=tier_summary_var, style="Muted.TLabel", wraplength=740).pack(anchor="w", pady=(1, 3))
+    _tk_sub_lbl(src_box, textvariable=tier_summary_var, muted=True, wraplength=760).pack(anchor="w", pady=(4, 2))
+
+    # Ribbon Box 2: Geometry, Bandwidth & Live Physics
+    geo_box, _geo_hdr = _make_tk_section_box("Geometry, Bandwidth & Live Physics", pad_top=6, pad_bottom=6)
 
     # Freeform [Width] x [Height] | [Target FPS] | [Channels]
-    row_free = ttk.Frame(parent_page, style="Card.TFrame")
-    row_free.pack(fill="x", pady=2)
-    ttk.Label(row_free, text="Width:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    row_free = tk.Frame(geo_box, bg=SUB_BG)
+    row_free.pack(fill="x", pady=(2, 8))
+    _tk_sub_lbl(row_free, text="Width:").pack(side="left", padx=(0, 4))
     width_var = tk.IntVar(value=int(saved_prefs.get("width", 80)))
     width_spin_tk = tk.Spinbox(row_free, from_=32, to=384, increment=8, textvariable=width_var, width=5, **_tk_spin_kw)
-    width_spin_tk.pack(side="left", padx=(0, 4))
+    width_spin_tk.pack(side="left", padx=(0, 12))
 
-    ttk.Label(row_free, text="Height:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    _tk_sub_lbl(row_free, text="Height:").pack(side="left", padx=(0, 4))
     height_var = tk.IntVar(value=int(saved_prefs.get("height", 60)))
     height_spin_tk = tk.Spinbox(row_free, from_=24, to=320, increment=4, textvariable=height_var, width=5, **_tk_spin_kw)
-    height_spin_tk.pack(side="left", padx=(0, 8))
+    height_spin_tk.pack(side="left", padx=(0, 14))
 
-    ttk.Label(row_free, text="Target FPS:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    _tk_sub_lbl(row_free, text="Target FPS:").pack(side="left", padx=(0, 4))
     fps_var = tk.DoubleVar(value=float(saved_prefs.get("target_fps", 15.0)))
     fps_spin_tk = tk.Spinbox(row_free, from_=0.5, to=30.0, increment=1.0, textvariable=fps_var, width=5, **_tk_spin_kw)
-    fps_spin_tk.pack(side="left", padx=(0, 8))
+    fps_spin_tk.pack(side="left", padx=(0, 14))
 
-    ttk.Label(row_free, text="Channels:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    _tk_sub_lbl(row_free, text="Channels:").pack(side="left", padx=(0, 6))
     ch_var = tk.StringVar(value="Stereo" if int(saved_prefs.get("channels", 1)) >= 2 else "Mono")
     ch_combo = ttk.Combobox(row_free, textvariable=ch_var, values=["Mono", "Stereo"], state="readonly", width=8)
-    ch_combo.pack(side="left", padx=(0, 10))
+    ch_combo.pack(side="left", padx=(0, 14))
 
     override_var = tk.BooleanVar(value=eff_init_override)
     override_chk_tk = ttk.Checkbutton(row_free, text="Override Limits", style="Sub.TCheckbutton", variable=override_var)
     override_chk_tk.pack(side="left")
 
     # Bandwidth Range [Low Hz] – [High Hz]
-    row_bw = ttk.Frame(parent_page, style="Card.TFrame")
-    row_bw.pack(fill="x", pady=2)
+    row_bw = tk.Frame(geo_box, bg=SUB_BG)
+    row_bw.pack(fill="x", pady=(2, 10))
     def_lo0, def_hi0 = get_default_bandwidth_hz(init_tier_key)
-    ttk.Label(row_bw, text="Low Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    _tk_sub_lbl(row_bw, text="Low Hz:").pack(side="left", padx=(0, 4))
     bw_lo_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_low_hz", def_lo0)))))
     bw_lo_spin_tk = tk.Spinbox(row_bw, from_=10, to=400, increment=5, textvariable=bw_lo_var, width=5, **_tk_spin_kw)
-    bw_lo_spin_tk.pack(side="left", padx=(0, 6))
+    bw_lo_spin_tk.pack(side="left", padx=(0, 12))
 
-    ttk.Label(row_bw, text="High Hz:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    _tk_sub_lbl(row_bw, text="High Hz:").pack(side="left", padx=(0, 4))
     bw_hi_var = tk.IntVar(value=int(round(float(saved_prefs.get("bw_high_hz", def_hi0)))))
     bw_hi_spin_tk = tk.Spinbox(row_bw, from_=2000, to=22000, increment=250, textvariable=bw_hi_var, width=6, **_tk_spin_kw)
-    bw_hi_spin_tk.pack(side="left", padx=(0, 6))
+    bw_hi_spin_tk.pack(side="left", padx=(0, 12))
 
     btn_match_bw_tk = ttk.Button(row_bw, text="Match Tier", style="Secondary.TButton")
-    btn_match_bw_tk.pack(side="left", padx=(0, 8))
+    btn_match_bw_tk.pack(side="left", padx=(0, 12))
 
     bw_ref_var = tk.StringVar(value=format_default_bandwidth_label(init_tier_key))
-    ttk.Label(row_bw, textvariable=bw_ref_var, style="Muted.TLabel").pack(side="left")
+    _tk_sub_lbl(row_bw, textvariable=bw_ref_var, muted=True).pack(side="left")
 
+    # Inset Live Physics readout with clear 14 px vertical breathing room before Quick-Fill Preset
+    physics_box = tk.Frame(
+        geo_box,
+        bg=PHYS_BG,
+        highlightbackground=PHYS_BORDER,
+        highlightthickness=1,
+        padx=10,
+        pady=7,
+    )
+    physics_box.pack(fill="x", pady=(4, 14))
     physics_var = tk.StringVar(value="")
-    ttk.Label(parent_page, textvariable=physics_var, style="Card.TLabel", wraplength=740).pack(anchor="w", pady=(2, 1))
+    _tk_sub_lbl(
+        physics_box,
+        textvariable=physics_var,
+        bold=True,
+        wraplength=740,
+        bg_override=PHYS_BG,
+        fg_override="#f4f4f6",
+    ).pack(anchor="w")
     advisory_var = tk.StringVar(value="")
-    ttk.Label(parent_page, textvariable=advisory_var, style="Muted.TLabel", wraplength=740).pack(anchor="w", pady=(0, 2))
+    _tk_sub_lbl(
+        physics_box,
+        textvariable=advisory_var,
+        muted=True,
+        wraplength=740,
+        bg_override=PHYS_BG,
+    ).pack(anchor="w", pady=(3, 0))
 
     # Optional Quick-Fill Preset + Video Flags
-    row_preset = ttk.Frame(parent_page, style="Card.TFrame")
-    row_preset.pack(fill="x", pady=2)
-    ttk.Label(row_preset, text="Quick-Fill Preset (Optional):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    row_preset = tk.Frame(geo_box, bg=SUB_BG)
+    row_preset.pack(fill="x", pady=(0, 2))
+    _tk_sub_lbl(row_preset, text="Quick-Fill Preset (Optional):").pack(side="left", padx=(0, 8))
     preset_var = tk.StringVar(value="")
     preset_combo = ttk.Combobox(row_preset, textvariable=preset_var, values=[], state="readonly", width=36)
-    preset_combo.pack(side="left", padx=(0, 8))
+    preset_combo.pack(side="left", padx=(0, 14))
     color_var = tk.BooleanVar(value=bool(saved_prefs.get("color", True)))
     color_chk_tk = ttk.Checkbutton(row_preset, text="NTSC Color", style="Sub.TCheckbutton", variable=color_var)
-    color_chk_tk.pack(side="left", padx=(0, 6))
+    color_chk_tk.pack(side="left", padx=(0, 10))
     autocrop_var = tk.BooleanVar(value=bool(saved_prefs.get("auto_crop_black_bars", False)))
     autocrop_chk_tk = ttk.Checkbutton(row_preset, text="Auto-Crop", style="Sub.TCheckbutton", variable=autocrop_var)
-    autocrop_chk_tk.pack(side="left", padx=(0, 6))
+    autocrop_chk_tk.pack(side="left", padx=(0, 10))
     autorot_var = tk.BooleanVar(value=bool(saved_prefs.get("auto_rotate_vertical", True)))
     autorot_chk_tk = ttk.Checkbutton(row_preset, text="Auto-Rotate 9:16", style="Sub.TCheckbutton", variable=autorot_var)
     autorot_chk_tk.pack(side="left")
 
-    row_movie = ttk.Frame(parent_page, style="Card.TFrame")
-    row_movie.pack(fill="x", pady=2)
+    # Ribbon Box 3: Additional Settings (Movie Mode, Sync & VBI/FDM Audio)
+    add_box, _add_hdr = _make_tk_section_box("Additional Settings", pad_top=6, pad_bottom=6)
+
+    row_movie = tk.Frame(add_box, bg=SUB_BG)
+    row_movie.pack(fill="x", pady=(2, 8))
     movie_mode_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_mode", False)))
     movie_mode_chk_tk = ttk.Checkbutton(
         row_movie,
@@ -2504,7 +2593,7 @@ def build_tk_video_encoding_page(
         style="Sub.TCheckbutton",
         variable=movie_mode_var,
     )
-    movie_mode_chk_tk.pack(side="left", padx=(0, 8))
+    movie_mode_chk_tk.pack(side="left", padx=(0, 12))
     movie_ch2_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_detail_ch2", False)))
     movie_ch2_chk_tk = ttk.Checkbutton(
         row_movie,
@@ -2512,7 +2601,7 @@ def build_tk_video_encoding_page(
         style="Sub.TCheckbutton",
         variable=movie_ch2_var,
     )
-    movie_ch2_chk_tk.pack(side="left", padx=(0, 8))
+    movie_ch2_chk_tk.pack(side="left", padx=(0, 12))
     movie_ch2_chk_tk.configure(state="normal" if movie_mode_var.get() else "disabled")
     movie_restore_dar_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_restore_dar", True)))
     movie_restore_dar_chk_tk = ttk.Checkbutton(
@@ -2523,9 +2612,9 @@ def build_tk_video_encoding_page(
     )
     movie_restore_dar_chk_tk.pack(side="left")
 
-    row_movie_res = ttk.Frame(parent_page, style="Card.TFrame")
-    row_movie_res.pack(fill="x", pady=2)
-    ttk.Label(row_movie_res, text="Movie Resolution:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    row_movie_res = tk.Frame(add_box, bg=SUB_BG)
+    row_movie_res.pack(fill="x", pady=(2, 8))
+    _tk_sub_lbl(row_movie_res, text="Movie Resolution:").pack(side="left", padx=(0, 8))
     movie_res_var = tk.StringVar(value=MOVIE_RES_LABELS[state["movie_res_mode"]])
     movie_res_combo = ttk.Combobox(
         row_movie_res,
@@ -2536,39 +2625,38 @@ def build_tk_video_encoding_page(
     )
     movie_res_combo.pack(side="left")
 
-    row_sync = ttk.Frame(parent_page, style="Card.TFrame")
-    row_sync.pack(fill="x", pady=2)
-    ttk.Label(row_sync, text="Tape Sim:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    row_sync = tk.Frame(add_box, bg=SUB_BG)
+    row_sync.pack(fill="x", pady=(2, 8))
+    _tk_sub_lbl(row_sync, text="Tape Sim:").pack(side="left", padx=(0, 6))
     sim_var = tk.StringVar(value=str(saved_prefs.get("tape_sim_profile", "clean")))
     sim_combo = ttk.Combobox(row_sync, textvariable=sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=18)
-    sim_combo.pack(side="left", padx=(0, 8))
-    ttk.Label(row_sync, text="Target:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    sim_combo.pack(side="left", padx=(0, 14))
+    _tk_sub_lbl(row_sync, text="Target:").pack(side="left", padx=(0, 6))
     mode_var = tk.StringVar(
         value=str(saved_prefs.get("encoding_mode", init_prof.encoding_target_mode if init_prof.encoding_target_mode in ENCODING_MODE_KEYS else init_tier.default_encoding_mode))
     )
     mode_combo = ttk.Combobox(row_sync, textvariable=mode_var, values=list(ENCODING_MODE_KEYS), state="readonly", width=11)
-    mode_combo.pack(side="left", padx=(0, 8))
+    mode_combo.pack(side="left", padx=(0, 14))
 
-    ttk.Label(row_sync, text="H-Sync:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    _tk_sub_lbl(row_sync, text="H-Sync:").pack(side="left", padx=(0, 4))
     hs_var = tk.IntVar(value=int(saved_prefs.get("hs_samples", init_tier.default_hs_samples)))
     hs_spin = tk.Spinbox(row_sync, from_=init_tier.min_hs_samples, to=30, increment=2, textvariable=hs_var, width=4, **_tk_spin_kw)
-    hs_spin.pack(side="left", padx=(0, 6))
+    hs_spin.pack(side="left", padx=(0, 12))
 
-    ttk.Label(row_sync, text="Porch:", style="Card.TLabel").pack(side="left", padx=(0, 2))
+    _tk_sub_lbl(row_sync, text="Porch:").pack(side="left", padx=(0, 4))
     porch_var = tk.IntVar(value=int(saved_prefs.get("porch_samples", init_tier.default_porch_samples)))
     porch_spin = tk.Spinbox(row_sync, from_=init_tier.min_porch_samples, to=15, increment=1, textvariable=porch_var, width=4, **_tk_spin_kw)
     porch_spin.pack(side="left")
 
-    row_audio = ttk.Frame(parent_page, style="Card.TFrame")
-    row_audio.pack(fill="x", pady=2)
+    row_audio = tk.Frame(add_box, bg=SUB_BG)
+    row_audio.pack(fill="x", pady=(2, 2))
     init_mov_tk = bool(movie_mode_var.get())
     init_mov_ch2_tk = bool(init_mov_tk and movie_ch2_var.get())
-    vbi_lbl_tk = ttk.Label(
+    vbi_lbl_tk = _tk_sub_lbl(
         row_audio,
         text="Movie Audio (FDM):" if init_mov_tk else "VBI Audio:",
-        style="Card.TLabel",
     )
-    vbi_lbl_tk.pack(side="left", padx=(0, 4))
+    vbi_lbl_tk.pack(side="left", padx=(0, 6))
     init_vbi_vals_tk = (
         [MOVIE_AUDIO_LABELS[k] for k in MOVIE_AUDIO_ORDER]
         if init_mov_tk
@@ -2592,12 +2680,12 @@ def build_tk_video_encoding_page(
         vbi_combo.current(MOVIE_AUDIO_ORDER.index(state["movie_audio_mode"]))
     else:
         vbi_combo.current(vbi_keys.index(state["vbi_key"]) if state["vbi_key"] in vbi_keys else 0)
-    vbi_combo.pack(side="left", padx=(0, 8))
-    ttk.Label(row_audio, text="Audio Cap (dB):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    vbi_combo.pack(side="left", padx=(0, 14))
+    _tk_sub_lbl(row_audio, text="Audio Cap (dB):").pack(side="left", padx=(0, 4))
     cap_db_var = tk.IntVar(value=int(round(float(saved_prefs.get("audio_cap_db", init_tier.audio_cap_db)))))
     cap_spin = tk.Spinbox(row_audio, from_=-24, to=int(round(init_tier.audio_cap_db)), increment=1, textvariable=cap_db_var, width=4, **_tk_spin_kw)
-    cap_spin.pack(side="left", padx=(0, 8))
-    ttk.Label(row_audio, text="Max Dur (s, 0=Full):", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    cap_spin.pack(side="left", padx=(0, 14))
+    _tk_sub_lbl(row_audio, text="Max Dur (s, 0=Full):").pack(side="left", padx=(0, 4))
     max_dur_var = tk.IntVar(value=int(saved_prefs.get("max_duration_sec", 0) or 0))
     max_dur_spin_tk = tk.Spinbox(row_audio, from_=0, to=7200, increment=5, textvariable=max_dur_var, width=5, **_tk_spin_kw)
     max_dur_spin_tk.pack(side="left")
@@ -2622,39 +2710,42 @@ def build_tk_video_encoding_page(
         return 2 if ch_var.get().strip().lower() == "stereo" else 1
 
     warn_var = tk.StringVar(value="")
-    warn_lbl = ttk.Label(parent_page, textvariable=warn_var, style="Muted.TLabel", wraplength=740)
-    warn_lbl.pack(anchor="w", pady=(2, 2))
+    warn_lbl = ttk.Label(parent_page, textvariable=warn_var, style="Muted.TLabel", wraplength=760)
+    warn_lbl.pack(anchor="w", pady=(6, 4))
 
     ribbon = make_tk_ribbon(parent_page)
     btn_encode = ttk.Button(ribbon, text="Encode -> NBSC+ WAV")
-    btn_encode.pack(side="left", padx=(0, 6))
+    btn_encode.pack(side="left", padx=(0, 10), pady=(4, 4))
     btn_crush_nbsc = ttk.Button(ribbon, text="10-Stage Crush -> NBSC+", style="Secondary.TButton")
-    btn_crush_nbsc.pack(side="left", padx=(0, 6))
+    btn_crush_nbsc.pack(side="left", padx=(0, 10), pady=(4, 4))
     btn_fix_safe = ttk.Button(ribbon, text="Use Safe Preset", style="Secondary.TButton")
-    btn_fix_safe.pack(side="left")
+    btn_fix_safe.pack(side="left", pady=(4, 4))
 
-    wav_row = ttk.Frame(parent_page, style="Card.TFrame")
-    wav_row.pack(fill="x", pady=3)
-    ttk.Label(wav_row, text="Decode NBSC+ WAV:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    # Ribbon Box 4: Decode & Export NBSC+ WAV
+    dec_box, _dec_hdr = _make_tk_section_box("Decode & Export NBSC+ WAV", pad_top=8, pad_bottom=4)
+
+    wav_row = tk.Frame(dec_box, bg=SUB_BG)
+    wav_row.pack(fill="x", pady=(2, 8))
+    _tk_sub_lbl(wav_row, text="Decode NBSC+ WAV:").pack(side="left", padx=(0, 8))
     wav_var = tk.StringVar(value="")
     wav_combo = ttk.Combobox(wav_row, textvariable=wav_var, values=[], state="readonly", width=44)
-    wav_combo.pack(side="left", fill="x", expand=True, padx=(0, 6))
+    wav_combo.pack(side="left", fill="x", expand=True, padx=(0, 10))
     btn_decode = ttk.Button(wav_row, text="Decode -> .mp4", style="Secondary.TButton")
     btn_decode.pack(side="left")
 
-    dec_io_row = ttk.Frame(parent_page, style="Card.TFrame")
-    dec_io_row.pack(fill="x", pady=(1, 3))
+    dec_io_row = tk.Frame(dec_box, bg=SUB_BG)
+    dec_io_row.pack(fill="x", pady=(2, 6))
     btn_imp_wav = ttk.Button(dec_io_row, text="Import WAV...", style="Secondary.TButton")
-    btn_imp_wav.pack(side="left", padx=(0, 6))
+    btn_imp_wav.pack(side="left", padx=(0, 8))
     btn_exp_wav = ttk.Button(dec_io_row, text="Export Playable .wav...", style="Secondary.TButton")
-    btn_exp_wav.pack(side="left", padx=(0, 6))
+    btn_exp_wav.pack(side="left", padx=(0, 8))
     btn_exp_mp4 = ttk.Button(dec_io_row, text="Export Decoded .mp4...", style="Secondary.TButton")
-    btn_exp_mp4.pack(side="left", padx=(0, 6))
+    btn_exp_mp4.pack(side="left", padx=(0, 8))
     btn_open_fmt = ttk.Button(dec_io_row, text="Open Formatted Folder", style="Secondary.TButton")
     btn_open_fmt.pack(side="left")
 
     wav_hint_var = tk.StringVar(value="")
-    ttk.Label(parent_page, textvariable=wav_hint_var, style="Muted.TLabel", wraplength=740).pack(anchor="w", pady=(0, 2))
+    _tk_sub_lbl(dec_box, textvariable=wav_hint_var, muted=True, wraplength=760).pack(anchor="w", pady=(4, 2))
 
     def _tk_combo_index(combo: Any, var: Any, values: Sequence[str]) -> int:
         try:
@@ -3536,6 +3627,20 @@ def build_tk_video_encoding_page(
             "export_mp4": _on_tk_export_mp4,
             "open_output_folder": _on_tk_open_output_folder,
             "open_formatted_folder": _on_tk_open_formatted_folder,
+        },
+        "sections": {
+            "source_box": src_box,
+            "geometry_box": geo_box,
+            "physics_box": physics_box,
+            "additional_settings_box": add_box,
+            "decode_box": dec_box,
+            "titles": (
+                "Source Media & Tape Profile",
+                "Geometry, Bandwidth & Live Physics",
+                "Additional Settings",
+                "Decode & Export NBSC+ WAV",
+            ),
+            "physics_to_quickfill_pady": 14,
         },
         "get_state": lambda: {
             "tape_type": state["tape_type"],
