@@ -36,6 +36,7 @@ import os
 import sys
 sys.dont_write_bytecode = True
 
+import base64
 import builtins
 import io
 import json
@@ -2809,16 +2810,92 @@ def _install_tk_mousewheel_bindings(
     return {"handler": _on_mousewheel, "unbind_all": _unbind_all}
 
 
+def _tint_dark_icon_pil(
+    pil_im: Any,
+    *,
+    luma_threshold: float = 110.0,
+) -> Tuple[Any, bool]:
+    """Lift dark-on-dark UI icons (e.g. reely_logo.png) to light silver + crimson."""
+    from PIL import Image  # type: ignore
+
+    rgba = pil_im if pil_im.mode == "RGBA" else pil_im.convert("RGBA")
+    w, h = rgba.size
+    if w <= 0 or h <= 0:
+        return rgba, False
+
+    raw = bytearray(rgba.tobytes("raw", "RGBA"))
+    vis_count = 0
+    luma_sum = 0.0
+    for i in range(0, len(raw), 4):
+        if raw[i + 3] > 20:
+            vis_count += 1
+            luma_sum += 0.299 * raw[i] + 0.587 * raw[i + 1] + 0.114 * raw[i + 2]
+
+    avg_luma = (luma_sum / vis_count) if vis_count > 0 else 255.0
+    if avg_luma >= float(luma_threshold):
+        return rgba, False
+
+    for i in range(0, len(raw), 4):
+        a = raw[i + 3]
+        if a == 0:
+            continue
+        r, g, b = raw[i], raw[i + 1], raw[i + 2]
+        if r > g + 18 and r > b + 18:
+            raw[i] = min(239, max(200, int(r * 1.9 + 60)))
+            raw[i + 1] = min(72, int(g * 1.15 + 24))
+            raw[i + 2] = min(76, int(b * 1.15 + 28))
+        else:
+            luma = 0.299 * r + 0.587 * g + 0.114 * b
+            if luma < 145.0:
+                base = int(round(198.0 + min(1.0, luma / 145.0) * 44.0))
+                raw[i] = base
+                raw[i + 1] = base
+                raw[i + 2] = min(250, base + 4)
+
+    return Image.frombytes("RGBA", (w, h), bytes(raw)), True
+
+
+def get_tk_version_tuple(root: Any) -> Tuple[int, int]:
+    """Return `(major, minor)` Tcl/Tk patchlevel version cleanly across 8.6 and 9.x."""
+    try:
+        raw = str(root.tk.call("info", "patchlevel") or "").strip()
+        parts = raw.split(".")
+        if len(parts) >= 2:
+            return int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+    return (8, 6)
+
+
+def resolve_gui_toolkit_order(
+    *,
+    platform_name: Optional[str] = None,
+    env_toolkit: Optional[str] = None,
+) -> Tuple[str, ...]:
+    """Select ordered GUI toolkit preference while never launching more than one backend."""
+    raw = str(env_toolkit if env_toolkit is not None else os.environ.get("REELY_GUI_TOOLKIT", "")).strip().lower()
+    if raw in ("tk", "tkinter"):
+        return ("tk",)
+    if raw in ("gtk", "gtk4"):
+        return ("gtk4",)
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("linux"):
+        return ("gtk4", "tk")
+    return ("tk", "gtk4")
+
+
 def _bind_tk_scrollable_canvas(
     canvas: Any,
     inner_frame: Any,
     window_id: Any,
     *,
     fill_viewport_height: bool = True,
+    vbar: Optional[Any] = None,
     on_error: Optional[Callable[[Exception], None]] = None,
 ) -> Callable[..., None]:
-    """Keep a Tkinter scrollable Canvas window item and scrollregion synchronized without 1px clamps or loops."""
+    """Keep a Tkinter scrollable Canvas window item, scrollregion, and auto-hidden scrollbar in sync."""
     _last_geom: Dict[str, Any] = {"w": None, "h": None}
+    _vbar_state: Dict[str, bool] = {"shown": True}
 
     def _sync(event: Optional[Any] = None, *, from_canvas: bool = False) -> None:
         try:
@@ -2827,6 +2904,26 @@ def _bind_tk_scrollable_canvas(
             c_w = int(raw_w) if raw_w is not None else int(canvas.winfo_width())
             c_h = int(raw_h) if raw_h is not None else int(canvas.winfo_height())
             req_h = max(1, int(inner_frame.winfo_reqheight()))
+
+            if vbar is not None and c_h > 1:
+                needs_scroll = req_h > (c_h + 2)
+                if needs_scroll and not _vbar_state["shown"]:
+                    try:
+                        vbar.pack(side="right", fill="y", before=canvas)
+                    except Exception:
+                        vbar.pack(side="right", fill="y")
+                    _vbar_state["shown"] = True
+                elif not needs_scroll and _vbar_state["shown"]:
+                    try:
+                        vbar.pack_forget()
+                    except Exception:
+                        pass
+                    if hasattr(canvas, "yview_moveto"):
+                        try:
+                            canvas.yview_moveto(0.0)
+                        except Exception:
+                            pass
+                    _vbar_state["shown"] = False
 
             if c_w > 1:
                 if fill_viewport_height and c_h > 1:
@@ -3176,6 +3273,7 @@ def _configure_tk_dark_theme(
 ) -> str:
     """Enforce the `clam` ttk theme and unified GTK4-aligned crimson/charcoal styles across platforms."""
     _ = (platform_name or sys.platform).lower()
+    _tk_ver = get_tk_version_tuple(root)
     active_theme = ""
     for candidate in ("clam", "alt"):
         try:
@@ -3419,7 +3517,16 @@ def _run_tkinter_gui(
 
     root = tk.Tk()
     root.title("Reely — Analog Tape Data, NBSC+ Video & SID Suite")
-    root.geometry("1040x660")
+    init_w, init_h = 1160, 760
+    try:
+        scr_w = int(root.winfo_screenwidth() or 0)
+        scr_h = int(root.winfo_screenheight() or 0)
+        if scr_w > 200 and scr_h > 200:
+            init_w = min(init_w, max(860, scr_w - 60))
+            init_h = min(init_h, max(620, scr_h - 80))
+    except Exception:
+        pass
+    root.geometry(f"{init_w}x{init_h}")
     root.minsize(820, 560)
     root.configure(bg=BG_DARK)
 
@@ -3437,12 +3544,27 @@ def _run_tkinter_gui(
             return None
         try:
             try:
-                from PIL import Image, ImageTk  # type: ignore
+                from PIL import Image  # type: ignore
+
+                try:
+                    from PIL import ImageTk  # type: ignore
+                except ImportError:
+                    ImageTk = None  # type: ignore[assignment]
 
                 pil_im = Image.open(png_path).convert("RGBA")
+                rw, rh = pil_im.size
+                scale = float(max(1, int(target_px))) / float(max(1, rw, rh))
+                nw = max(1, int(round(rw * scale)))
+                nh = max(1, int(round(rh * scale)))
                 resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-                pil_im = pil_im.resize((max(1, int(target_px)), max(1, int(target_px))), resample)
-                scaled = ImageTk.PhotoImage(pil_im)
+                pil_im = pil_im.resize((nw, nh), resample)
+                pil_im, _ = _tint_dark_icon_pil(pil_im)
+                if ImageTk is not None:
+                    scaled = ImageTk.PhotoImage(pil_im)
+                else:
+                    buf = io.BytesIO()
+                    pil_im.save(buf, format="PNG")
+                    scaled = tk.PhotoImage(data=base64.b64encode(buf.getvalue()).decode("ascii"), format="png")
                 root._icon_cache[cache_key] = scaled
                 return scaled
             except Exception:
@@ -3834,8 +3956,8 @@ def _run_tkinter_gui(
     )
     pages_vbar = ttk.Scrollbar(pages_scroll_wrap, orient="vertical", command=pages_canvas.yview)
     pages_canvas.configure(yscrollcommand=pages_vbar.set)
-    pages_vbar.pack(side="right", fill="y")
     pages_canvas.pack(side="left", fill="both", expand=True)
+    pages_vbar.pack(side="right", fill="y", before=pages_canvas)
 
     pages_container = tk.Frame(pages_canvas, bg=BG_CARD)
     _pages_win_id = pages_canvas.create_window((0, 0), window=pages_container, anchor="nw")
@@ -3844,6 +3966,7 @@ def _run_tkinter_gui(
         pages_container,
         _pages_win_id,
         fill_viewport_height=True,
+        vbar=pages_vbar,
     )
 
     pages: Dict[str, ttk.Frame] = {}
@@ -10746,13 +10869,15 @@ def launch_gui(
     preflight_issue: Optional[str] = None,
     available_ram_mb: Optional[float] = None,
     min_gui_ram_mb: Optional[float] = None,
+    toolkit: Optional[str] = None,
 ) -> None:
     """
     Main GUI launcher entry point.
 
     Enforces GUI packet enable state and pure-stdlib low-RAM pre-flight BEFORE
-    loading heavy DSP/toolkit modules, falling back to interactive CLI when
-    disabled, below RAM threshold, or unable to initialize tkinter / GTK 4.0.
+    loading heavy DSP/toolkit modules, selecting strictly one GUI toolkit per
+    platform (`gtk4` primary on Linux, `tkinter` primary on Windows/macOS) and
+    falling back to interactive CLI when unable to initialize any toolkit.
     """
     if app is None:
         from Reely_Core.core.app import CassetteApp
@@ -10778,24 +10903,30 @@ def launch_gui(
 
     _ensure_dsp_loaded(root_dir=getattr(app, "root_dir", BASE_DIR))
 
-    try:
-        import tkinter  # noqa: F401
-        _run_tkinter_gui(app, dry_run=dry_run, preflight_issue=preflight_issue)
-        return
-    except ImportError:
-        pass
+    errors: List[str] = []
+    for candidate in resolve_gui_toolkit_order(env_toolkit=toolkit):
+        if candidate == "gtk4":
+            try:
+                import gi
+                gi.require_version("Gtk", "4.0")
+                from gi.repository import Gtk  # noqa: F401
+                _run_gtk4_gui(app, dry_run=dry_run, preflight_issue=preflight_issue)
+                return
+            except Exception as exc:
+                errors.append(f"GTK 4.0: {exc}")
+        elif candidate == "tk":
+            try:
+                import tkinter  # noqa: F401
+                _run_tkinter_gui(app, dry_run=dry_run, preflight_issue=preflight_issue)
+                return
+            except Exception as exc:
+                errors.append(f"Tkinter: {exc}")
 
-    try:
-        import gi
-        gi.require_version("Gtk", "4.0")
-        from gi.repository import Gtk  # noqa: F401
-        _run_gtk4_gui(app, dry_run=dry_run, preflight_issue=preflight_issue)
-        return
-    except Exception as e:
-        print(f"GUI unavailable (neither tkinter nor GTK 4.0 could be initialized: {e}).")
-        print("Falling back to interactive CLI menu...")
-        if not dry_run:
-            app.run_menu()
+    err_msg = "; ".join(errors) if errors else "no GUI toolkit enabled"
+    print(f"GUI unavailable (could not initialize {err_msg}).")
+    print("Falling back to interactive CLI menu...")
+    if not dry_run:
+        app.run_menu()
 
 
 if __name__ == "__main__":
@@ -10805,4 +10936,5 @@ if __name__ == "__main__":
         idx = sys.argv.index("--preflight-issue")
         if idx + 1 < len(sys.argv):
             pf_issue = sys.argv[idx + 1]
-    launch_gui(dry_run=is_dry, preflight_issue=pf_issue)
+    req_tk: Optional[str] = "tk" if "--tk" in sys.argv else ("gtk4" if "--gtk4" in sys.argv else None)
+    launch_gui(dry_run=is_dry, preflight_issue=pf_issue, toolkit=req_tk)

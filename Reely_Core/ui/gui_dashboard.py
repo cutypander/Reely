@@ -1,5 +1,7 @@
 """Reely Landing Dashboard (7-Button Tape-Spool Hub) for GTK 4.0."""
 
+import base64
+import io
 import math
 import os
 import sys
@@ -747,6 +749,15 @@ def show_gtk4_shortcut_prompt(
     return dlg
 
 
+def _pil_to_tk_photo(pil_im: Any, tk_mod: Any, *, pil_tk_mod: Any = None) -> Any:
+    """Convert a PIL Image to a Tkinter PhotoImage, using `ImageTk` if present or pure-Tk PNG data."""
+    if pil_tk_mod is not None:
+        return pil_tk_mod.PhotoImage(pil_im)
+    buf = io.BytesIO()
+    pil_im.save(buf, format="PNG")
+    return tk_mod.PhotoImage(data=base64.b64encode(buf.getvalue()).decode("ascii"), format="png")
+
+
 def _blend_hex_color(hex_a: str, hex_b: str, t: float) -> str:
     """Linearly blend two `#RRGGBB` colors cleanly in pure stdlib."""
     def _parse(h: str, default: Tuple[int, int, int]) -> Tuple[int, int, int]:
@@ -765,6 +776,69 @@ def _blend_hex_color(hex_a: str, hex_b: str, t: float) -> str:
     g = int(round(g1 + (g0 - g1) * tt))
     b = int(round(b1 + (b0 - b1) * tt))
     return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _recolor_dark_spool_pil(
+    pil_im: Any,
+    *,
+    luma_threshold: float = 115.0,
+) -> Tuple[Any, bool]:
+    """Strip any opaque white border and lift dark-on-dark spool assets to silver + crimson."""
+    from PIL import Image  # type: ignore
+
+    rgba = pil_im if pil_im.mode == "RGBA" else pil_im.convert("RGBA")
+    w, h = rgba.size
+    if w <= 0 or h <= 0:
+        return rgba, False
+
+    raw = bytearray(rgba.tobytes("raw", "RGBA"))
+    corners = ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))
+    has_white_corners = True
+    for cx_i, cy_i in corners:
+        off = (cy_i * w + cx_i) * 4
+        if not (raw[off + 3] > 200 and raw[off] > 240 and raw[off + 1] > 240 and raw[off + 2] > 240):
+            has_white_corners = False
+            break
+
+    if has_white_corners:
+        for i in range(0, len(raw), 4):
+            if raw[i + 3] > 200 and raw[i] > 240 and raw[i + 1] > 240 and raw[i + 2] > 240:
+                raw[i] = 0
+                raw[i + 1] = 0
+                raw[i + 2] = 0
+                raw[i + 3] = 0
+
+    vis_count = 0
+    luma_sum = 0.0
+    for i in range(0, len(raw), 4):
+        a = raw[i + 3]
+        if a > 20:
+            vis_count += 1
+            luma_sum += 0.299 * raw[i] + 0.587 * raw[i + 1] + 0.114 * raw[i + 2]
+
+    avg_luma = (luma_sum / vis_count) if vis_count > 0 else 255.0
+    if avg_luma >= float(luma_threshold):
+        if has_white_corners:
+            return Image.frombytes("RGBA", (w, h), bytes(raw)), False
+        return rgba, False
+
+    for i in range(0, len(raw), 4):
+        a = raw[i + 3]
+        if a == 0:
+            continue
+        r, g, b = raw[i], raw[i + 1], raw[i + 2]
+        if r > g + 18 and r > b + 18:
+            raw[i] = min(239, max(195, int(r * 2.1 + 55)))
+            raw[i + 1] = min(72, int(g * 1.15 + 24))
+            raw[i + 2] = min(76, int(b * 1.15 + 28))
+        else:
+            luma = 0.299 * r + 0.587 * g + 0.114 * b
+            base = int(round(192.0 + min(1.0, luma / 110.0) * 46.0))
+            raw[i] = base
+            raw[i + 1] = base
+            raw[i + 2] = min(250, base + 4)
+
+    return Image.frombytes("RGBA", (w, h), bytes(raw)), True
 
 
 def build_tk_dashboard_page(
@@ -791,11 +865,11 @@ def build_tk_dashboard_page(
         "Segoe UI" if os.name == "nt" else ("Helvetica" if sys.platform == "darwin" else "Sans")
     )
 
-    HUB_W = 716
-    HUB_H = 426
-    CX = 358.0
-    CY = 176.0
-    SPOOL_DIAM = 136
+    HUB_W = 840
+    HUB_H = 460
+    CX = 420.0
+    CY = 186.0
+    SPOOL_DIAM = 148
     SPOOL_R = float(SPOOL_DIAM) * 0.5
 
     state: Dict[str, Any] = {
@@ -803,6 +877,7 @@ def build_tk_dashboard_page(
         "hover_key": None,
         "spool_angle": math.pi * 0.5,
         "spool_loaded": False,
+        "spool_recolored": False,
         "honeycomb_count": 0,
         "connector_keys": [],
         "button_positions": {},
@@ -867,7 +942,7 @@ def build_tk_dashboard_page(
 
     # 1. Subtle fading dark-red hexagonal honeycomb behind the central spool
     hex_r = 15.0
-    fade_r = 126.0
+    fade_r = 140.0
     dx = math.sqrt(3.0) * hex_r
     dy = 1.5 * hex_r
     max_cols = int(math.ceil((fade_r + hex_r * 2.0) / dx)) + 1
@@ -909,21 +984,21 @@ def build_tk_dashboard_page(
         )
 
     # 3. Radial Card Placement Coordinates & Connector Geometry
-    left_xs = (44.0, 10.0, 44.0)
-    left_ys = (24.0, 145.0, 266.0)
-    right_xs = (456.0, 490.0, 456.0)
-    right_ys = (24.0, 145.0, 266.0)
+    left_xs = (34.0, 10.0, 34.0)
+    left_ys = (24.0, 152.0, 280.0)
+    right_xs = (542.0, 566.0, 542.0)
+    right_ys = (24.0, 152.0, 280.0)
 
     node_specs: Dict[str, Dict[str, Any]] = {}
     for dest_key, title, subtitle, icon_key, side, row_idx in DASHBOARD_DESTINATIONS:
         if side == "left":
-            bx, by, bw, bh = left_xs[row_idx], left_ys[row_idx], 216.0, 62.0
+            bx, by, bw, bh = left_xs[row_idx], left_ys[row_idx], 264.0, 68.0
             ix, iy = bx + bw, by + bh * 0.5
         elif side == "right":
-            bx, by, bw, bh = right_xs[row_idx], right_ys[row_idx], 216.0, 62.0
+            bx, by, bw, bh = right_xs[row_idx], right_ys[row_idx], 264.0, 68.0
             ix, iy = bx, by + bh * 0.5
         else:
-            bx, by, bw, bh = 244.0, 352.0, 228.0, 62.0
+            bx, by, bw, bh = 282.0, 374.0, 276.0, 68.0
             ix, iy = bx + bw * 0.5, by
 
         angle = math.atan2(iy - CY, ix - CX)
@@ -982,7 +1057,12 @@ def build_tk_dashboard_page(
 
     if spool_path and os.path.isfile(spool_path):
         try:
-            from PIL import Image, ImageTk  # type: ignore
+            from PIL import Image  # type: ignore
+
+            try:
+                from PIL import ImageTk  # type: ignore
+            except ImportError:
+                ImageTk = None  # type: ignore[assignment]
 
             raw_im = Image.open(spool_path).convert("RGBA")
             scale = float(SPOOL_DIAM) / (SPOOL_OPAQUE_DIAMETER_PX + 12.0)
@@ -995,9 +1075,11 @@ def build_tk_dashboard_page(
             cy_scaled = int(round(SPOOL_CENTER_PX[1] * scale))
             centered_im = Image.new("RGBA", (SPOOL_DIAM, SPOOL_DIAM), (0, 0, 0, 0))
             centered_im.paste(scaled_im, (SPOOL_DIAM // 2 - cx_scaled, SPOOL_DIAM // 2 - cy_scaled), scaled_im)
+            centered_im, was_recolored = _recolor_dark_spool_pil(centered_im)
             pil_spool_base = centered_im
             pil_tk_mod = (Image, ImageTk)
             state["spool_loaded"] = True
+            state["spool_recolored"] = bool(was_recolored)
         except Exception:
             try:
                 raw_tk = tk.PhotoImage(file=spool_path)
@@ -1019,7 +1101,7 @@ def build_tk_dashboard_page(
             if photo is None:
                 resample = getattr(getattr(ImageMod, "Resampling", ImageMod), "BICUBIC", ImageMod.BILINEAR)
                 rot_im = pil_spool_base.rotate(rot_ccw_deg, resample=resample, expand=False)
-                photo = ImageTkMod.PhotoImage(rot_im)
+                photo = _pil_to_tk_photo(rot_im, tk, pil_tk_mod=ImageTkMod)
                 rotated_spool_cache[rot_ccw_deg] = photo
             hub_canvas._spool_photo_ref = photo
             hub_canvas.create_image(CX, CY, image=photo, anchor="center", tags="spool_part")
@@ -1029,25 +1111,35 @@ def build_tk_dashboard_page(
             hub_canvas.create_image(CX, CY, image=static_spool_photo, anchor="center", tags="spool_part")
             return
 
-        # Crisp vector spool fallback when PNG loading is unavailable
+        # Crisp high-contrast cassette tape reel fallback when PNG loading is unavailable
         r_outer = SPOOL_R - 4.0
-        r_mid = SPOOL_R * 0.64
+        r_mid = SPOOL_R * 0.62
         r_hub = 22.0
         hub_canvas.create_oval(
             CX - r_outer, CY - r_outer, CX + r_outer, CY + r_outer,
-            fill="#28282f", outline="#44444e", width=2, tags="spool_part",
+            fill="#202027", outline="#e4e4e7", width=2.5, tags="spool_part",
         )
         hub_canvas.create_oval(
             CX - r_mid, CY - r_mid, CX + r_mid, CY + r_mid,
-            fill="#7f1d1d", outline="#b91c1c", width=1.5, tags="spool_part",
+            fill="#16161c", outline="#dc2626", width=2.0, tags="spool_part",
         )
         hub_canvas.create_oval(
             CX - r_hub, CY - r_hub, CX + r_hub, CY + r_hub,
-            fill="#141418", outline="#52525b", width=1.5, tags="spool_part",
+            fill="#111116", outline="#d4d4d8", width=1.5, tags="spool_part",
         )
+        for tooth_idx in range(3):
+            t_ang = angle_rad + tooth_idx * (2.0 * math.pi / 3.0)
+            tx0 = CX + math.cos(t_ang) * 10.0
+            ty0 = CY + math.sin(t_ang) * 10.0
+            tx1 = CX + math.cos(t_ang) * (r_hub + 2.0)
+            ty1 = CY + math.sin(t_ang) * (r_hub + 2.0)
+            hub_canvas.create_line(
+                tx0, ty0, tx1, ty1,
+                fill="#e4e4e7", width=3, tags="spool_part",
+            )
         ux, uy = math.cos(angle_rad), math.sin(angle_rad)
         hub_canvas.create_line(
-            CX + ux * 10.0, CY + uy * 10.0,
+            CX + ux * (r_hub + 3.0), CY + uy * (r_hub + 3.0),
             CX + ux * (r_outer - 8.0), CY + uy * (r_outer - 8.0),
             fill="#ef4444", width=3, tags="spool_part",
         )
@@ -1190,6 +1282,7 @@ def build_tk_dashboard_page(
         txt_box.pack(side="left", fill="x", expand=True)
         children.append(txt_box)
 
+        txt_wrap = max(140, int(sp["bw"]) - 56)
         title_lbl = tk.Label(
             txt_box,
             text=title,
@@ -1197,6 +1290,8 @@ def build_tk_dashboard_page(
             fg=fg_main,
             font=(font_fam, 10, "bold"),
             anchor="w",
+            justify="left",
+            wraplength=txt_wrap,
             cursor="hand2",
         )
         title_lbl.pack(fill="x")
@@ -1207,6 +1302,8 @@ def build_tk_dashboard_page(
             fg=fg_muted,
             font=(font_fam, 8),
             anchor="w",
+            justify="left",
+            wraplength=txt_wrap,
             cursor="hand2",
         )
         sub_lbl.pack(fill="x")
@@ -1260,6 +1357,7 @@ def build_tk_dashboard_page(
             "subtitle_var": subtitle_var,
         },
         "hub_canvas": hub_canvas,
+        "tile_widgets": tile_widgets,
         "set_button_locked": set_button_locked,
         "set_edition_name": set_edition_name,
         "set_hovered_key": set_hovered_key,
@@ -1267,9 +1365,12 @@ def build_tk_dashboard_page(
         "get_state": lambda: {
             "button_keys": [d[0] for d in DASHBOARD_DESTINATIONS],
             "button_positions": dict(state["button_positions"]),
+            "hub_size": (HUB_W, HUB_H),
+            "card_sizes": {k: (int(v["bw"]), int(v["bh"])) for k, v in node_specs.items()},
             "honeycomb_count": int(state["honeycomb_count"]),
             "connector_keys": list(state["connector_keys"]),
             "spool_loaded": bool(state["spool_loaded"]),
+            "spool_recolored": bool(state["spool_recolored"]),
             "edition_name": state["edition_name"],
             "hover_key": state["hover_key"],
             "locked": dict(state["locked"]),
