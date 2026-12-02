@@ -1566,6 +1566,7 @@ def build_tk_packets_page(
     get_auto_update_flag: Optional[Callable[[], bool]] = None,
     set_auto_update_flag: Optional[Callable[[bool], Any]] = None,
     on_update_applied: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    dispatch_tk: Optional[Callable[[Callable[[], None]], None]] = None,
 ) -> Dict[str, Any]:
     """Build the Tkinter fallback Installed Packets view with polygon toggles & updates bar."""
     import tkinter as tk
@@ -2015,10 +2016,17 @@ def build_tk_packets_page(
             if sync:
                 _tk_finish_check(res, silent_offline=silent_offline)
                 return res
-            try:
-                parent_page.after(0, lambda r=res, s=silent_offline: _tk_finish_check(r, silent_offline=s))
-            except Exception:
-                pass
+            cb = lambda r=res, s=silent_offline: _tk_finish_check(r, silent_offline=s)
+            if dispatch_tk is not None:
+                try:
+                    dispatch_tk(cb)
+                except Exception:
+                    pass
+            else:
+                try:
+                    parent_page.after(0, cb)
+                except Exception:
+                    pass
             return res
 
         if sync:
@@ -2044,10 +2052,17 @@ def build_tk_packets_page(
             if sync:
                 _tk_finish_apply(res)
                 return res
-            try:
-                parent_page.after(0, lambda r=res: _tk_finish_apply(r))
-            except Exception:
-                pass
+            cb = lambda r=res: _tk_finish_apply(r)
+            if dispatch_tk is not None:
+                try:
+                    dispatch_tk(cb)
+                except Exception:
+                    pass
+            else:
+                try:
+                    parent_page.after(0, cb)
+                except Exception:
+                    pass
             return res
 
         if sync:

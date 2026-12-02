@@ -2388,9 +2388,35 @@ def build_tk_video_encoding_page(
     }
 
     ttk.Label(row_tier, text="Audio Mode:", style="Card.TLabel").pack(side="left", padx=(0, 4))
-    btn_mode_vbi = tk.Button(row_tier, text=AUDIO_MUX_LABELS["vbi_video_first"], bg=accent, fg="#ffffff", relief="flat", bd=0, highlightthickness=0, padx=8, pady=2)
+    btn_mode_vbi = tk.Button(
+        row_tier,
+        text=AUDIO_MUX_LABELS["vbi_video_first"],
+        bg=accent,
+        fg="#ffffff",
+        activebackground="#dc2626",
+        activeforeground="#ffffff",
+        cursor="hand2",
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        padx=8,
+        pady=2,
+    )
     btn_mode_vbi.pack(side="left", padx=(0, 4))
-    btn_mode_split = tk.Button(row_tier, text=AUDIO_MUX_LABELS["channel_split_music_first"], bg="#1c1c22", fg=fg_muted, relief="flat", bd=0, highlightthickness=0, padx=8, pady=2)
+    btn_mode_split = tk.Button(
+        row_tier,
+        text=AUDIO_MUX_LABELS["channel_split_music_first"],
+        bg="#1c1c22",
+        fg=fg_muted,
+        activebackground="#dc2626",
+        activeforeground="#ffffff",
+        cursor="hand2",
+        relief="flat",
+        bd=0,
+        highlightthickness=0,
+        padx=8,
+        pady=2,
+    )
     btn_mode_split.pack(side="left", padx=(0, 8))
     btn_reset_tk = ttk.Button(row_tier, text="Reset Defaults", style="Secondary.TButton")
     btn_reset_tk.pack(side="right")
@@ -3197,7 +3223,9 @@ def build_tk_video_encoding_page(
                 (".wav",),
             ) or ""
         if not target or not os.path.isfile(target):
-            set_status("No NBSC+ WAV file found to export.")
+            msg = "No NBSC+ WAV file found to export."
+            warn_var.set(msg)
+            set_status(msg)
             return None
         return open_tk_export_dialog(
             parent_window or parent_page,
@@ -3228,7 +3256,9 @@ def build_tk_video_encoding_page(
         if not target:
             target = find_latest_file_in_dirs(search_dirs, (".mp4",))
         if not target or not os.path.isfile(target):
-            set_status("No decoded or processed .mp4 file found to export.")
+            msg = "No decoded or processed .mp4 file found to export."
+            warn_var.set(msg)
+            set_status(msg)
             return None
         return open_tk_export_dialog(
             parent_window or parent_page,
@@ -3326,78 +3356,92 @@ def build_tk_video_encoding_page(
         )
         return int(ew), int(eh)
 
-    btn_encode.configure(
-        command=lambda: (
-            _persist_tk_prefs(),
-            bridge.encode_video_nbsc(
-                _selected_src_media(),
-                preset=state["preset_key"] or "r10_standard",
-                color=bool(color_var.get()),
-                tape_sim_profile=sim_var.get(),
-                encoding_mode=mode_var.get(),
-                tape_type=state["tape_type"],
-                audio_mode=state["audio_mode"],
-                hs_samples=_safe_tk_int(hs_var, 10),
-                porch_samples=_safe_tk_int(porch_var, 6),
-                vbi_audio_key=state["vbi_key"],
-                audio_cap_db=_safe_tk_float(cap_db_var, -12.0),
-                override_empirical_limits=bool(state["override"]),
-                auto_crop_black_bars=bool(autocrop_var.get()),
-                auto_rotate_vertical=bool(autorot_var.get()),
-                max_duration_sec=_tk_max_duration_opt(),
-                custom_width=_tk_eff_encode_geom()[0],
-                custom_height=_tk_eff_encode_geom()[1],
-                target_fps=_safe_tk_float(fps_var, 15.0),
-                channels=_tk_channels_int(),
-                bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
-                bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
-                movie_mode=bool(movie_mode_var.get()),
-                movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
-                movie_res_mode=str(state["movie_res_mode"]),
-                movie_audio_mode=str(state["movie_audio_mode"]),
-            ),
+    def _on_tk_encode_clicked() -> None:
+        src_p = _selected_src_media()
+        if not src_p or not os.path.isfile(src_p):
+            msg = "No source video or image selected in 'Convert/'. Click 'Import Media...' to add one."
+            warn_var.set(msg)
+            set_status(msg)
+        _persist_tk_prefs()
+        bridge.encode_video_nbsc(
+            src_p,
+            preset=state["preset_key"] or "r10_standard",
+            color=bool(color_var.get()),
+            tape_sim_profile=sim_var.get(),
+            encoding_mode=mode_var.get(),
+            tape_type=state["tape_type"],
+            audio_mode=state["audio_mode"],
+            hs_samples=_safe_tk_int(hs_var, 10),
+            porch_samples=_safe_tk_int(porch_var, 6),
+            vbi_audio_key=state["vbi_key"],
+            audio_cap_db=_safe_tk_float(cap_db_var, -12.0),
+            override_empirical_limits=bool(state["override"]),
+            auto_crop_black_bars=bool(autocrop_var.get()),
+            auto_rotate_vertical=bool(autorot_var.get()),
+            max_duration_sec=_tk_max_duration_opt(),
+            custom_width=_tk_eff_encode_geom()[0],
+            custom_height=_tk_eff_encode_geom()[1],
+            target_fps=_safe_tk_float(fps_var, 15.0),
+            channels=_tk_channels_int(),
+            bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
+            bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
+            movie_mode=bool(movie_mode_var.get()),
+            movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
+            movie_res_mode=str(state["movie_res_mode"]),
+            movie_audio_mode=str(state["movie_audio_mode"]),
         )
-    )
-    btn_crush_nbsc.configure(
-        command=lambda: (
-            _persist_tk_prefs(),
-            bridge.crush_video(
-                _selected_src_video(),
-                get_profile_key(),
-                force_monochrome=False,
-                auto_nbsc=True,
-                nbsc_preset=state["preset_key"] or "r10_standard",
-                nbsc_color=bool(color_var.get()),
-                nbsc_encoding_mode=mode_var.get(),
-                nbsc_tape_type=state["tape_type"],
-                nbsc_audio_mode=state["audio_mode"],
-                nbsc_hs_samples=_safe_tk_int(hs_var, 10),
-                nbsc_porch_samples=_safe_tk_int(porch_var, 6),
-                nbsc_vbi_audio_key=state["vbi_key"],
-                nbsc_audio_cap_db=_safe_tk_float(cap_db_var, -12.0),
-                nbsc_override_limits=bool(state["override"]),
-                nbsc_auto_crop=bool(autocrop_var.get()),
-                nbsc_auto_rotate_vertical=bool(autorot_var.get()),
-                nbsc_max_duration_sec=_tk_max_duration_opt(),
-                nbsc_width=_tk_eff_encode_geom()[0],
-                nbsc_height=_tk_eff_encode_geom()[1],
-                nbsc_fps=_safe_tk_float(fps_var, 15.0),
-                nbsc_channels=_tk_channels_int(),
-                nbsc_bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
-                nbsc_bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
-                nbsc_movie_mode=bool(movie_mode_var.get()),
-                nbsc_movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
-                nbsc_movie_res_mode=str(state["movie_res_mode"]),
-                nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
-            ),
+
+    def _on_tk_crush_clicked() -> None:
+        vid_p = _selected_src_video()
+        if not vid_p or not os.path.isfile(vid_p):
+            msg = "No source video selected in 'Convert/Video/'. Click 'Import Media...' to add one."
+            warn_var.set(msg)
+            set_status(msg)
+        _persist_tk_prefs()
+        bridge.crush_video(
+            vid_p,
+            get_profile_key(),
+            force_monochrome=False,
+            auto_nbsc=True,
+            nbsc_preset=state["preset_key"] or "r10_standard",
+            nbsc_color=bool(color_var.get()),
+            nbsc_encoding_mode=mode_var.get(),
+            nbsc_tape_type=state["tape_type"],
+            nbsc_audio_mode=state["audio_mode"],
+            nbsc_hs_samples=_safe_tk_int(hs_var, 10),
+            nbsc_porch_samples=_safe_tk_int(porch_var, 6),
+            nbsc_vbi_audio_key=state["vbi_key"],
+            nbsc_audio_cap_db=_safe_tk_float(cap_db_var, -12.0),
+            nbsc_override_limits=bool(state["override"]),
+            nbsc_auto_crop=bool(autocrop_var.get()),
+            nbsc_auto_rotate_vertical=bool(autorot_var.get()),
+            nbsc_max_duration_sec=_tk_max_duration_opt(),
+            nbsc_width=_tk_eff_encode_geom()[0],
+            nbsc_height=_tk_eff_encode_geom()[1],
+            nbsc_fps=_safe_tk_float(fps_var, 15.0),
+            nbsc_channels=_tk_channels_int(),
+            nbsc_bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
+            nbsc_bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
+            nbsc_movie_mode=bool(movie_mode_var.get()),
+            nbsc_movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
+            nbsc_movie_res_mode=str(state["movie_res_mode"]),
+            nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
         )
-    )
-    btn_decode.configure(
-        command=lambda: bridge.decode_nbsc_wav(
-            _selected_wav(),
+
+    def _on_tk_decode_clicked() -> None:
+        wav_p = _selected_wav()
+        if not wav_p or not os.path.isfile(wav_p):
+            msg = "No NBSC+ WAV file found to decode. Click 'Import WAV...' or encode a video first."
+            warn_var.set(msg)
+            set_status(msg)
+        bridge.decode_nbsc_wav(
+            wav_p,
             movie_restore_dar=bool(movie_restore_dar_var.get()),
         )
-    )
+
+    btn_encode.configure(command=_on_tk_encode_clicked)
+    btn_crush_nbsc.configure(command=_on_tk_crush_clicked)
+    btn_decode.configure(command=_on_tk_decode_clicked)
 
     state["booting"] = True
     try:
@@ -3481,6 +3525,7 @@ def build_tk_video_encoding_page(
             "height_var": height_var,
             "fps_var": fps_var,
             "porch_var": porch_var,
+            "warn_var": warn_var,
         },
         "io_actions": {
             "import_media": _on_tk_import_media,

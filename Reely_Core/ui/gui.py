@@ -2897,8 +2897,12 @@ def _bind_tk_scrollable_canvas(
     """Keep a Tkinter scrollable Canvas window item, scrollregion, and auto-hidden scrollbar in sync."""
     _last_geom: Dict[str, Any] = {"w": None, "h": None}
     _vbar_state: Dict[str, bool] = {"shown": True}
+    _syncing: Dict[str, bool] = {"active": False}
 
     def _sync(event: Optional[Any] = None, *, from_canvas: bool = False) -> None:
+        if _syncing["active"]:
+            return
+        _syncing["active"] = True
         try:
             raw_w = getattr(event, "width", None) if (from_canvas and event is not None) else None
             raw_h = getattr(event, "height", None) if (from_canvas and event is not None) else None
@@ -2907,14 +2911,13 @@ def _bind_tk_scrollable_canvas(
             req_h = max(1, int(inner_frame.winfo_reqheight()))
 
             if vbar is not None and c_h > 1:
-                needs_scroll = req_h > (c_h + 2)
-                if needs_scroll and not _vbar_state["shown"]:
+                if not _vbar_state["shown"] and req_h > (c_h + 6):
                     try:
                         vbar.pack(side="right", fill="y", before=canvas)
                     except Exception:
                         vbar.pack(side="right", fill="y")
                     _vbar_state["shown"] = True
-                elif not needs_scroll and _vbar_state["shown"]:
+                elif _vbar_state["shown"] and req_h < (c_h - 6):
                     try:
                         vbar.pack_forget()
                     except Exception:
@@ -2960,6 +2963,8 @@ def _bind_tk_scrollable_canvas(
                 traceback.print_exc(file=sys.stderr)
                 if on_error is not None:
                     on_error(exc)
+        finally:
+            _syncing["active"] = False
 
     inner_frame.bind("<Configure>", lambda e: _sync(e, from_canvas=False), add="+")
     canvas.bind("<Configure>", lambda e: _sync(e, from_canvas=True), add="+")
@@ -3363,14 +3368,18 @@ def _configure_tk_dark_theme(
         focuscolor="#dc2626",
         borderwidth=1,
         relief="flat",
+        shiftrelief=1,
         padding=(10, 5),
         font=(ui_font, 9, "bold"),
     )
     style.map(
         "TButton",
-        background=[("active", "#dc2626"), ("pressed", "#991b1b"), ("disabled", "#27272a")],
-        bordercolor=[("focus", "#ef4444"), ("active", "#dc2626"), ("disabled", "#33333a")],
-        foreground=[("disabled", "#71717a")],
+        background=[("disabled", "#27272a"), ("pressed", "#991b1b"), ("active", "#dc2626")],
+        lightcolor=[("disabled", "#27272a"), ("pressed", "#7f1d1d"), ("active", "#dc2626")],
+        darkcolor=[("disabled", "#27272a"), ("pressed", "#7f1d1d"), ("active", "#991b1b")],
+        bordercolor=[("disabled", "#33333a"), ("pressed", "#fca5a5"), ("active", "#dc2626"), ("focus", "#ef4444")],
+        foreground=[("disabled", "#71717a"), ("pressed", "#ffffff"), ("active", "#ffffff")],
+        relief=[("pressed", "sunken"), ("!pressed", "flat")],
     )
     style.configure(
         "Secondary.TButton",
@@ -3382,14 +3391,18 @@ def _configure_tk_dark_theme(
         focuscolor="#dc2626",
         borderwidth=1,
         relief="flat",
+        shiftrelief=1,
         padding=(10, 5),
         font=(ui_font, 9, "bold"),
     )
     style.map(
         "Secondary.TButton",
-        background=[("active", "#2a1215"), ("pressed", "#991b1b"), ("disabled", "#141418")],
-        bordercolor=[("focus", "#dc2626"), ("active", "#dc2626"), ("disabled", "#27272a")],
-        foreground=[("active", "#ffffff"), ("disabled", "#52525b")],
+        background=[("disabled", "#141418"), ("pressed", "#991b1b"), ("active", "#2a1215")],
+        lightcolor=[("disabled", "#141418"), ("pressed", "#7f1d1d"), ("active", "#2a1215")],
+        darkcolor=[("disabled", "#141418"), ("pressed", "#7f1d1d"), ("active", "#2a1215")],
+        bordercolor=[("disabled", "#27272a"), ("pressed", "#ef4444"), ("active", "#dc2626"), ("focus", "#dc2626")],
+        foreground=[("disabled", "#52525b"), ("pressed", "#ffffff"), ("active", "#ffffff")],
+        relief=[("pressed", "sunken"), ("!pressed", "flat")],
     )
 
     style.configure(
@@ -3408,8 +3421,10 @@ def _configure_tk_dark_theme(
     )
     style.map(
         "Vertical.TScrollbar",
-        background=[("active", "#dc2626"), ("pressed", "#b91c1c")],
-        arrowcolor=[("active", "#fca5a5")],
+        background=[("disabled", "#1c1c22"), ("pressed", "#b91c1c"), ("active", "#dc2626")],
+        lightcolor=[("disabled", "#1c1c22"), ("pressed", "#991b1b"), ("active", "#dc2626")],
+        darkcolor=[("disabled", "#1c1c22"), ("pressed", "#991b1b"), ("active", "#dc2626")],
+        arrowcolor=[("disabled", "#52525b"), ("pressed", "#ffffff"), ("active", "#fca5a5")],
     )
 
     for scale_style, t_bg in (("TScale", bg_card), ("Vol.Horizontal.TScale", "#2a1215")):
@@ -3427,7 +3442,9 @@ def _configure_tk_dark_theme(
         )
         style.map(
             scale_style,
-            background=[("active", "#ef4444"), ("pressed", "#b91c1c")],
+            background=[("disabled", "#27272a"), ("pressed", "#b91c1c"), ("active", "#ef4444")],
+            lightcolor=[("disabled", "#27272a"), ("pressed", "#b91c1c"), ("active", "#ef4444")],
+            darkcolor=[("disabled", "#27272a"), ("pressed", "#991b1b"), ("active", "#dc2626")],
         )
         _ = t_bg
 
@@ -3446,9 +3463,9 @@ def _configure_tk_dark_theme(
         )
         style.map(
             chk_style,
-            indicatorcolor=[("disabled", "#141418"), ("selected", "#dc2626"), ("active", "#2a1215")],
-            indicatorbackground=[("disabled", "#141418"), ("selected", "#dc2626"), ("active", "#2a1215")],
-            background=[("active", "#2a1215")],
+            indicatorcolor=[("disabled", "#141418"), ("selected", "#dc2626"), ("pressed", "#991b1b"), ("active", "#2a1215")],
+            indicatorbackground=[("disabled", "#141418"), ("selected", "#dc2626"), ("pressed", "#991b1b"), ("active", "#2a1215")],
+            background=[("pressed", "#2a1215"), ("active", "#2a1215")],
             foreground=[("disabled", "#52525b"), ("selected", "#ffffff")],
         )
 
@@ -3470,11 +3487,13 @@ def _configure_tk_dark_theme(
         )
         style.map(
             inp_style,
-            bordercolor=[("focus", "#dc2626"), ("active", "#991b1b")],
-            background=[("active", "#3a1b20"), ("pressed", "#991b1b"), ("disabled", "#141418")],
+            bordercolor=[("disabled", "#27272a"), ("focus", "#dc2626"), ("pressed", "#dc2626"), ("active", "#991b1b")],
+            background=[("disabled", "#141418"), ("pressed", "#991b1b"), ("active", "#3a1b20")],
+            lightcolor=[("disabled", "#141418"), ("pressed", "#7f1d1d"), ("active", bg_card)],
+            darkcolor=[("disabled", "#141418"), ("pressed", "#7f1d1d"), ("active", bg_card)],
             fieldbackground=[("disabled", "#141418"), ("readonly", bg_input)],
             foreground=[("disabled", "#71717a")],
-            arrowcolor=[("disabled", "#52525b"), ("active", "#fca5a5")],
+            arrowcolor=[("disabled", "#52525b"), ("pressed", "#ffffff"), ("active", "#fca5a5")],
         )
 
     style.configure("TSeparator", background="#33333a")
@@ -3658,11 +3677,21 @@ def _run_tkinter_gui(
             col = compute_aurora_strip_hex(norm_x)
             aurora_canvas.create_rectangle(x, 0, min(w, x + step + 1), h, fill=col, outline="", tags="aurora_strip")
         aurora_canvas.lower("aurora_strip")
+        try:
+            tk.Misc.lower(aurora_canvas)
+            center_area.lift()
+        except Exception:
+            pass
 
     center_outer.bind("<Configure>", _render_tk_aurora)
 
     center_area = tk.Frame(center_outer, bg=BG_DARK)
     center_area.pack(fill="both", expand=True, padx=14, pady=12)
+    try:
+        tk.Misc.lower(aurora_canvas)
+        center_area.lift()
+    except Exception:
+        pass
 
     pipeline_drawer = ttk.Frame(main_row, style="Card.TFrame", width=330, padding=8)
     pipeline_visible = {"shown": False}
@@ -3938,6 +3967,11 @@ def _run_tkinter_gui(
         right_pad = max(12, int(math.ceil(deco.get("corner_width", 0.0))) + 10) if deco.get("is_windows") else 12
         cat_header_canvas.coords(cat_right_win_id, max(180, w - right_pad), 24)
         cat_header_canvas.itemconfigure(cat_hdr_sub_item, width=max(180, w - 360))
+        try:
+            cat_right_controls.lift()
+            cat_pills_row.lift()
+        except Exception:
+            pass
 
     def _set_tk_pills_visible(show_pills: bool) -> None:
         cat_header_canvas.itemconfigure(cat_pills_win_id, state="normal" if show_pills else "hidden")
@@ -5852,11 +5886,8 @@ def _run_tkinter_gui(
                     fn()
             except Exception:
                 pass
-        try:
-            root.after(0, _guarded)
-        except Exception:
-            if _tk_alive["ok"]:
-                ui_queue.put(_guarded)
+        if _tk_alive["ok"]:
+            ui_queue.put(_guarded)
 
     def _sync_tk_snackbar(visible: bool, locked: bool = False, text: str = "", live_nbsc: bool = False) -> None:
         if not visible:
@@ -6166,6 +6197,7 @@ def _run_tkinter_gui(
             on_rescan=_tk_rescan_packet_keys,
             on_toggle_enabled=_tk_toggle_packet_enabled,
             enable_auto_update_boot=(not dry_run),
+            dispatch_tk=_dispatch_tk,
         ),
         bg_card=BG_CARD,
         append_log=append_log,
@@ -6372,6 +6404,11 @@ def _run_tkinter_gui(
                     return
                 from tkinter import messagebox as _tk_mb
 
+                try:
+                    root.lift()
+                    root.update_idletasks()
+                except Exception:
+                    pass
                 ans = bool(_tk_mb.askyesno("Desktop Shortcut", "Would you like a Reely shortcut?", parent=root))
                 if ans:
                     res = create_shortcut(getattr(app, "root_dir", BASE_DIR))

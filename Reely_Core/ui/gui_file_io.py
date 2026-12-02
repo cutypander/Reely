@@ -474,7 +474,14 @@ def open_tk_import_dialog(
         kwargs["parent"] = active_parent
 
     try:
-        raw_sel = filedialog.askopenfilenames(**kwargs) if multiple else filedialog.askopenfilename(**kwargs)
+        fn = filedialog.askopenfilenames if multiple else filedialog.askopenfilename
+        try:
+            raw_sel = fn(**kwargs)
+        except Exception:
+            fallback_kw: Dict[str, Any] = {"title": title}
+            if active_parent is not None:
+                fallback_kw["parent"] = active_parent
+            raw_sel = fn(**fallback_kw)
         raw_paths = _split_tk_paths(raw_sel, multiple=multiple, active_parent=active_parent)
         clean = [p for p in raw_paths if p and os.path.isfile(p)]
         if clean and on_selected is not None:
@@ -486,7 +493,7 @@ def open_tk_import_dialog(
             f"{title} failed: {exc}",
             parent=active_parent,
             on_error=on_error,
-            show_dialog=(on_error is None),
+            show_dialog=(on_error is None or hasattr(active_parent, "winfo_exists")),
         )
         return []
 
@@ -530,7 +537,13 @@ def open_tk_export_dialog(
         kwargs["parent"] = active_parent
 
     try:
-        dest = str(filedialog.asksaveasfilename(**kwargs) or "").strip()
+        try:
+            dest = str(filedialog.asksaveasfilename(**kwargs) or "").strip()
+        except Exception:
+            fallback_kw: Dict[str, Any] = {"title": title, "initialfile": str(target_name)}
+            if active_parent is not None:
+                fallback_kw["parent"] = active_parent
+            dest = str(filedialog.asksaveasfilename(**fallback_kw) or "").strip()
         if not dest:
             return None
         written = export_file_to_destination(
@@ -548,7 +561,7 @@ def open_tk_export_dialog(
             f"{title} failed: {exc}",
             parent=active_parent,
             on_error=on_error,
-            show_dialog=(on_error is None),
+            show_dialog=(on_error is None or hasattr(active_parent, "winfo_exists")),
         )
         return None
 

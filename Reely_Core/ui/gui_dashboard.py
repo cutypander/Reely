@@ -1323,7 +1323,7 @@ def build_tk_dashboard_page(
         _apply_tile_style(dest_key)
 
         for target_w in (tile, *children):
-            target_w.bind("<Button-1>", lambda _e, dk=dest_key, t=title: _on_tile_click(dk, t))
+            target_w.bind("<Button-1>", lambda _e, dk=dest_key, t=title: (_on_tile_click(dk, t), "break")[1])
             target_w.bind("<Enter>", lambda _e, dk=dest_key: _set_hover(dk))
             target_w.bind("<Leave>", lambda e, dk=dest_key: _on_tile_leave(e, dk))
 
@@ -1335,6 +1335,35 @@ def build_tk_dashboard_page(
             width=int(sp["bw"]),
             height=int(sp["bh"]),
         )
+        try:
+            tile.lift()
+        except Exception:
+            pass
+
+    def _on_hub_canvas_click(event: Any) -> None:
+        ex = getattr(event, "x", None)
+        ey = getattr(event, "y", None)
+        if ex is None or ey is None:
+            return
+        try:
+            fx = float(ex)
+            fy = float(ey)
+        except Exception:
+            return
+        for dest_key, sp in node_specs.items():
+            bx = float(sp["bx"])
+            by = float(sp["by"])
+            bw = float(sp["bw"])
+            bh = float(sp["bh"])
+            if bx <= fx <= (bx + bw) and by <= fy <= (by + bh):
+                _on_tile_click(dest_key, str(sp["title"]))
+                return
+
+    if hasattr(hub_canvas, "bind"):
+        try:
+            hub_canvas.bind("<Button-1>", _on_hub_canvas_click, add="+")
+        except Exception:
+            pass
 
     def set_button_locked(dest_key: str, locked: bool) -> None:
         if dest_key in tile_widgets:
