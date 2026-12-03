@@ -112,6 +112,8 @@ class AudioLookaheadProcessor:
 
         self.min_cutoff_seen: float = float(self.cfg.max_cutoff_hz)
         self.min_gain_seen: float = 1.0
+        self.last_cutoff_hz: float = float(self.cfg.max_cutoff_hz)
+        self.last_audio_class: str = "speech"
         self.frames_logged: int = 0
 
     def _clamp_fc(self, fc_hz: float) -> float:
@@ -321,6 +323,8 @@ class AudioLookaheadProcessor:
 
         self.min_gain_seen = min(self.min_gain_seen, next_gain)
         self.min_cutoff_seen = min(self.min_cutoff_seen, next_fc)
+        self.last_cutoff_hz = float(next_fc)
+        self.last_audio_class = str(stats.get("class", "speech"))
 
         if self.hook_logger is not None and self._samples_emitted >= self._next_hook_sample:
             self.hook_logger.emit(

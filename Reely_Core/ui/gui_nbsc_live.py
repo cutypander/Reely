@@ -579,6 +579,14 @@ def build_gtk4_nbsc_live_page(
     auto_open_chk = Gtk.CheckButton(label="Auto-Open on Verified Pilot")
     auto_open_chk.set_active(ctrl.auto_open_enabled)
     ctrl_row.append(auto_open_chk)
+
+    crt_v2_chk = Gtk.CheckButton(label="CRT 480x360")
+    crt_v2_chk.set_active(ctrl.v2_crt_enabled)
+    crt_v2_chk.set_tooltip_text(
+        "Upscale NBSC+ Movie Mode v2 live playback to 480x360 CRT phosphor/aperture (uncheck for raw 160x120)."
+    )
+    crt_v2_chk.connect("toggled", lambda chk: ctrl.set_v2_crt_enabled(bool(chk.get_active())))
+    ctrl_row.append(crt_v2_chk)
     v_live.append(ctrl_row)
 
     btn_arm_dcd = make_gtk_action_button("Arm / Toggle Live DCD", "microphone_alt", "action-btn")

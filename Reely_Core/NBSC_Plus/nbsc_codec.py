@@ -1922,6 +1922,7 @@ class NBSCVideoCodec:
         movie_audio_mode: str = MOVIE_AUDIO_DEFAULT,
         movie_mode_v2: bool = False,
         movie_v2_weave: int = 0,
+        collect_timeline: bool = False,
     ) -> Dict[str, Any]:
         """
         Encode any video or still image into an NBSC v2 hybrid binary-FEC +
@@ -1932,8 +1933,10 @@ class NBSCVideoCodec:
         """
         if bool(movie_mode_v2):
             from Reely_Core.NBSC_Plus.nbsc_movie_v2 import encode_movie_v2_wav
+            from Reely_Core.NBSC_Plus.tape_profiles import get_tape_profile
 
             eff_tier = str(tape_type or ("worn_portable" if encoding_mode == "worn_deck" else "type_i")).strip()
+            prof_v2 = get_tape_profile(eff_tier)
             res_v2 = encode_movie_v2_wav(
                 video_path,
                 output_wav_path,
@@ -1941,12 +1944,16 @@ class NBSCVideoCodec:
                 weave_pattern=int(movie_v2_weave),
                 worn_deck=(encoding_mode == "worn_deck" or eff_tier.lower() == "worn_portable"),
                 max_duration_sec=max_duration_sec,
+                collect_timeline=bool(collect_timeline),
             )
             hdr_v2 = res_v2.get("stream_header", {})
             w_v2 = int(hdr_v2.get("width", 160))
             h_v2 = int(hdr_v2.get("height", 120))
             fps_v2 = float(res_v2.get("fps", 4.974))
-            return {
+            written_v2 = int(res_v2.get("written_samples", 0))
+            dur_v2 = round(float(written_v2) / float(cls.SAMPLE_RATE), 3)
+            out_v2: Dict[str, Any] = {
+                "wav_path": output_wav_path,
                 "output_wav_path": output_wav_path,
                 "preset": "movie_mode_v2",
                 "preset_label": f"Movie Mode v2 ({res_v2.get('profile_name', eff_tier)})",
@@ -1955,8 +1962,18 @@ class NBSCVideoCodec:
                 "output_width": w_v2,
                 "dar_height": h_v2,
                 "fps": fps_v2,
+                "requested_fps": fps_v2,
+                "fps_clamped": False,
+                "interlace": int(hdr_v2.get("interlace", 2)),
                 "channels": 1,
                 "color": bool(color),
+                "bw_low_hz": 35.0,
+                "bw_high_hz": float(prof_v2.channel_spec.lp_hz),
+                "hs_samples": int(hdr_v2.get("hs_samples", 10)),
+                "porch_samples": int(hdr_v2.get("porch_samples", 5)),
+                "r10_inband_pct": 100.0,
+                "auto_cropped": False,
+                "rotated_vertical": False,
                 "movie_mode": True,
                 "movie_mode_v2": True,
                 "is_movie_fdm": True,
@@ -1968,9 +1985,19 @@ class NBSCVideoCodec:
                 "profile_id": int(res_v2.get("profile_id", 0)),
                 "weave_pattern": int(res_v2.get("weave_pattern", 0)),
                 "frames_encoded": int(res_v2.get("frames_encoded", 0)),
-                "written_samples": int(res_v2.get("written_samples", 0)),
+                "written_samples": written_v2,
+                "duration_sec": dur_v2,
                 "stream_header": hdr_v2,
             }
+            if bool(collect_timeline):
+                out_v2["encoder_timeline"] = res_v2.get("encoder_timeline", [])
+                out_v2["fixed_overhead_samples"] = (
+                    int(prof_v2.codec_cfg.vs_samples)
+                    + int(prof_v2.codec_cfg.hdr_samples)
+                    + int(prof_v2.codec_cfg.hs)
+                )
+                out_v2["nom_line_samples"] = int(prof_v2.codec_cfg.nom_line)
+            return out_v2
         np, sp_signal, sp_ndimage = cls._ensure_deps()
         p_key = preset if preset in cls.PRESETS else "r10_standard"
         cfg = dict(cls.PRESETS[p_key])

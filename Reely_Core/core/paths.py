@@ -14,6 +14,8 @@ DATABANK_DIR = os.path.join(ASSETS_DATA_DIR, "databank")
 DEFAULTS_DATA_DIR = os.path.join(ASSETS_DATA_DIR, "defaults")
 
 USER_DATA_DIR = os.path.join(REELY_CORE_DIR, "User_data")
+DATA_ARCHIVAL_DIR = os.path.join(REELY_CORE_DIR, "Data_Archival")
+ENCODING_GRAPHS_DIR = os.path.join(DATA_ARCHIVAL_DIR, "Encoding Graphs")
 DECKS_DATA_DIR = os.path.join(USER_DATA_DIR, "Decks and affiliate")
 SETTINGS_DATA_DIR = os.path.join(USER_DATA_DIR, "Settings and affiliate")
 RETRO_EMU_DIR = os.path.join(REELY_CORE_DIR, "Retro_Emu")
@@ -68,6 +70,16 @@ def settings_dir_for(root_dir: str = PROJECT_ROOT) -> str:
 def decks_dir_for(root_dir: str = PROJECT_ROOT) -> str:
     """Return the `Reely_Core/User_data/Decks and affiliate` directory for `root_dir`."""
     return os.path.join(root_dir, "Reely_Core", "User_data", "Decks and affiliate")
+
+
+def data_archival_dir_for(root_dir: str = PROJECT_ROOT) -> str:
+    """Return the `Reely_Core/Data_Archival` directory for `root_dir`."""
+    return os.path.join(root_dir, "Reely_Core", "Data_Archival")
+
+
+def encoding_graphs_dir_for(root_dir: str = PROJECT_ROOT) -> str:
+    """Return the `Reely_Core/Data_Archival/Encoding Graphs` directory for `root_dir`."""
+    return os.path.join(data_archival_dir_for(root_dir), "Encoding Graphs")
 
 
 def gui_settings_path_for(root_dir: str = PROJECT_ROOT) -> str:

@@ -96,6 +96,42 @@ except ImportError:
     def format_honest_preset_label(preset: Any, **_kw: Any) -> str:
         return getattr(preset, "short_label", str(preset))
 
+def _format_movie_v2_physics_summary(tape_type: str) -> Dict[str, Any]:
+    """Return honest physical stream metrics for Movie Mode v2 on a given tape tier."""
+    try:
+        from Reely_Core.NBSC_Plus.tape_profiles import get_tape_profile
+
+        prof = get_tape_profile(str(tape_type or "type_i"))
+        cc = prof.codec_cfg
+        cs = prof.channel_spec
+        fps = float(prof.native_fps)
+        summary = (
+            f"Movie Mode v2 ({prof.name}): {cc.disp_w}x{cc.height} -> 480x360 CRT @ {fps:.3f} FPS | "
+            f"Mono FDM (Audio <= {cc.audio_lp_hz:.0f} Hz, Pilot {cc.pilot_hz:.0f} Hz, Ch LP {cs.lp_hz:.0f} Hz)"
+        )
+        return {
+            "width": int(cc.disp_w),
+            "height": int(cc.height),
+            "output_width": int(cc.disp_w),
+            "dar_height": int(cc.height),
+            "encoded_fps": fps,
+            "bw_sustained_fps": fps,
+            "channels": 1,
+            "summary": summary,
+        }
+    except Exception:
+        return {
+            "width": 160,
+            "height": 120,
+            "output_width": 160,
+            "dar_height": 120,
+            "encoded_fps": 4.974,
+            "bw_sustained_fps": 4.974,
+            "channels": 1,
+            "summary": "Movie Mode v2: 160x120 -> 480x360 CRT @ 4.974 FPS | Mono FDM Lookahead Audio",
+        }
+
+
 try:
     if not is_packet_enabled_in_config("NBSC_Plus"):
         raise ImportError("NBSC_Plus disabled in packet_config.json")
@@ -511,6 +547,7 @@ def build_gtk4_video_encoding_page(
         init_movie_res = "auto"
 
     init_movie_mode = bool(saved_prefs.get("movie_mode", False))
+    init_movie_v2 = bool(saved_prefs.get("movie_mode_v2", False)) and not init_movie_mode
     init_movie_ch2 = bool(init_movie_mode and saved_prefs.get("movie_detail_ch2", False))
     init_audio_mode = str(saved_prefs.get("audio_mode", "vbi_video_first"))
     init_vbi_key = str(saved_prefs.get("vbi_audio_key", init_tier.default_vbi_key))
@@ -799,7 +836,7 @@ def build_gtk4_video_encoding_page(
 
     # Progressive disclosure drawer for advanced sync, video flags, VBI audio & tape sim
     adv_expander = Gtk.Expander(label="Advanced Encoding, Sync & Tape Simulation Parameters")
-    adv_expander.set_expanded(init_movie_mode)
+    adv_expander.set_expanded(init_movie_mode or init_movie_v2)
     adv_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     adv_box.set_margin_top(6)
 
@@ -823,11 +860,18 @@ def build_gtk4_video_encoding_page(
 
     movie_flags_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
     movie_mode_chk = Gtk.CheckButton(label="Movie Mode (Lookahead + ROI Checkerboard)")
-    movie_mode_chk.set_active(bool(saved_prefs.get("movie_mode", False)))
+    movie_mode_chk.set_active(init_movie_mode)
     movie_mode_chk.set_tooltip_text(
         "Asymmetric Movie Mode: enables Auto-Crop, porch >= 5, automatic vertical blend on decode, and 2x horizontal ROI checkerboarding."
     )
     movie_flags_row.append(movie_mode_chk)
+
+    movie_mode_v2_chk = Gtk.CheckButton(label="Movie Mode v2")
+    movie_mode_v2_chk.set_active(init_movie_v2)
+    movie_mode_v2_chk.set_tooltip_text(
+        "Movie Mode v2 (160x120 -> 480x360 CRT @ 4.97/7.68/9.13 fps): lookahead FDM audio, 1500/2300 Hz V-Sync, Hamming+CRC pre-frame headers & DOC."
+    )
+    movie_flags_row.append(movie_mode_v2_chk)
 
     movie_ch2_chk = Gtk.CheckButton(label="Ch2 Extra Detail (Silent / Hi-Res)")
     movie_ch2_chk.set_active(bool(saved_prefs.get("movie_detail_ch2", False)))
@@ -1152,6 +1196,7 @@ def build_gtk4_video_encoding_page(
                 "override_empirical_limits": bool(state["override"]),
                 "max_duration_sec": int(round(max_dur_spin.get_value())),
                 "movie_mode": bool(movie_mode_chk.get_active()),
+                "movie_mode_v2": bool(movie_mode_v2_chk.get_active()),
                 "movie_detail_ch2": bool(movie_ch2_chk.get_active()),
                 "movie_res_mode": str(state["movie_res_mode"]),
                 "movie_restore_dar": bool(movie_restore_dar_chk.get_active()),
@@ -1569,38 +1614,53 @@ def build_gtk4_video_encoding_page(
                 movie_audio_mode=state["movie_audio_mode"],
             )
             phys = eval_res["physics"]
-            advisory = eval_res["advisory_warnings"]
-            state["last_allowed"] = bool(eval_res["allowed"])
-            state["last_physics"] = phys
-            state["last_advisory"] = list(advisory)
-
-            physics_lbl.set_text(f"LIVE PHYSICS: {phys['summary']}")
-            if advisory:
-                advisory_lbl.set_text(" | ".join(advisory))
-                advisory_lbl.set_visible(True)
-            else:
+            advisory = list(eval_res["advisory_warnings"])
+            is_mov_v2 = bool(movie_mode_v2_chk.get_active())
+            if is_mov_v2:
+                mv2_phys = _format_movie_v2_physics_summary(tk_key)
+                phys = dict(phys)
+                phys.update(mv2_phys)
+                state["last_allowed"] = True
+                state["last_physics"] = phys
+                state["last_advisory"] = advisory
+                physics_lbl.set_text(f"LIVE PHYSICS: {phys['summary']}")
                 advisory_lbl.set_text("")
                 advisory_lbl.set_visible(False)
-
-            if not eval_res["allowed"]:
-                warn_lbl.set_text(
-                    "Empirical Limit Exceeded: " + " ".join(eval_res["violations"])
-                    + " Adjust freeform settings, click 'Use Safe Preset', or enable 'Override Limits'."
-                )
-                btn_fix_safe.set_visible(True)
-                warn_box.set_visible(True)
-                btn_nbsc_encode.set_sensitive(False)
-                btn_crush_nbsc.set_sensitive(False)
-            elif eval_res["warnings"]:
-                warn_lbl.set_text(" | ".join(eval_res["warnings"]))
-                btn_fix_safe.set_visible(True)
-                warn_box.set_visible(True)
-                btn_nbsc_encode.set_sensitive(True)
-                btn_crush_nbsc.set_sensitive(True)
-            else:
                 warn_box.set_visible(False)
                 btn_nbsc_encode.set_sensitive(True)
                 btn_crush_nbsc.set_sensitive(True)
+            else:
+                state["last_allowed"] = bool(eval_res["allowed"])
+                state["last_physics"] = phys
+                state["last_advisory"] = advisory
+
+                physics_lbl.set_text(f"LIVE PHYSICS: {phys['summary']}")
+                if advisory:
+                    advisory_lbl.set_text(" | ".join(advisory))
+                    advisory_lbl.set_visible(True)
+                else:
+                    advisory_lbl.set_text("")
+                    advisory_lbl.set_visible(False)
+
+                if not eval_res["allowed"]:
+                    warn_lbl.set_text(
+                        "Empirical Limit Exceeded: " + " ".join(eval_res["violations"])
+                        + " Adjust freeform settings, click 'Use Safe Preset', or enable 'Override Limits'."
+                    )
+                    btn_fix_safe.set_visible(True)
+                    warn_box.set_visible(True)
+                    btn_nbsc_encode.set_sensitive(False)
+                    btn_crush_nbsc.set_sensitive(False)
+                elif eval_res["warnings"]:
+                    warn_lbl.set_text(" | ".join(eval_res["warnings"]))
+                    btn_fix_safe.set_visible(True)
+                    warn_box.set_visible(True)
+                    btn_nbsc_encode.set_sensitive(True)
+                    btn_crush_nbsc.set_sensitive(True)
+                else:
+                    warn_box.set_visible(False)
+                    btn_nbsc_encode.set_sensitive(True)
+                    btn_crush_nbsc.set_sensitive(True)
         finally:
             state["syncing"] = False
         if save_prefs:
@@ -1736,6 +1796,7 @@ def build_gtk4_video_encoding_page(
             autorot_chk.set_active(bool(defs["auto_rotate_vertical"]))
             override_chk.set_active(bool(state["override"]))
             movie_mode_chk.set_active(bool(defs["movie_mode"]))
+            movie_mode_v2_chk.set_active(bool(defs.get("movie_mode_v2", False)))
             movie_ch2_chk.set_active(bool(defs["movie_detail_ch2"]))
             movie_restore_dar_chk.set_active(bool(defs.get("movie_restore_dar", True)))
             movie_res_dd.set_selected(MOVIE_RES_ORDER.index(state["movie_res_mode"]))
@@ -1849,12 +1910,26 @@ def build_gtk4_video_encoding_page(
         is_on = bool(movie_mode_chk.get_active())
         was_on = bool(state.get("prev_movie_mode", False))
         state["prev_movie_mode"] = is_on
-        if is_on and not was_on:
+        if is_on:
             state["syncing"] = True
             try:
-                autocrop_chk.set_active(True)
-                if not state["override"] and int(round(porch_spin.get_value())) < 5:
-                    porch_spin.set_value(5.0)
+                movie_mode_v2_chk.set_active(False)
+                if not was_on:
+                    autocrop_chk.set_active(True)
+                    if not state["override"] and int(round(porch_spin.get_value())) < 5:
+                        porch_spin.set_value(5.0)
+            finally:
+                state["syncing"] = False
+        _update_policy_ui(repopulate_models=True)
+
+    def _on_movie_mode_v2_toggled(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        if bool(movie_mode_v2_chk.get_active()):
+            state["syncing"] = True
+            try:
+                movie_mode_chk.set_active(False)
+                state["prev_movie_mode"] = False
             finally:
                 state["syncing"] = False
         _update_policy_ui(repopulate_models=True)
@@ -1916,6 +1991,7 @@ def build_gtk4_video_encoding_page(
     autorot_chk.connect("toggled", _on_spin_changed)
     override_chk.connect("toggled", _on_override_chk_toggled)
     movie_mode_chk.connect("toggled", _on_movie_mode_toggled)
+    movie_mode_v2_chk.connect("toggled", _on_movie_mode_v2_toggled)
     movie_ch2_chk.connect("toggled", _on_spin_changed)
     movie_restore_dar_chk.connect("toggled", _on_spin_changed)
     sig_ids["movie_res"] = movie_res_dd.connect("notify::selected", _on_movie_res_dd)
@@ -1965,7 +2041,8 @@ def build_gtk4_video_encoding_page(
 
     def _on_click_encode(*_a: Any) -> None:
         _persist_current_prefs()
-        is_mov = bool(movie_mode_chk.get_active())
+        is_mov_v2 = bool(movie_mode_v2_chk.get_active())
+        is_mov = bool(movie_mode_chk.get_active()) and (not is_mov_v2)
         eff_w, eff_h = (
             _resolve_movie_eval_geom(state["tape_type"])[:2]
             if is_mov
@@ -1997,11 +2074,13 @@ def build_gtk4_video_encoding_page(
             movie_detail_ch2=bool(is_mov and movie_ch2_chk.get_active()),
             movie_res_mode=str(state["movie_res_mode"]),
             movie_audio_mode=str(state["movie_audio_mode"]),
+            movie_mode_v2=is_mov_v2,
         )
 
     def _on_click_crush_nbsc(*_a: Any) -> None:
         _persist_current_prefs()
-        is_mov = bool(movie_mode_chk.get_active())
+        is_mov_v2 = bool(movie_mode_v2_chk.get_active())
+        is_mov = bool(movie_mode_chk.get_active()) and (not is_mov_v2)
         eff_w, eff_h = (
             _resolve_movie_eval_geom(state["tape_type"])[:2]
             if is_mov
@@ -2035,6 +2114,7 @@ def build_gtk4_video_encoding_page(
             nbsc_movie_detail_ch2=bool(is_mov and movie_ch2_chk.get_active()),
             nbsc_movie_res_mode=str(state["movie_res_mode"]),
             nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
+            nbsc_movie_mode_v2=is_mov_v2,
         )
 
     btn_nbsc_encode.connect("clicked", _on_click_encode)
@@ -2214,6 +2294,7 @@ def build_gtk4_video_encoding_page(
             "auto_rotate_vertical": bool(autorot_chk.get_active()),
             "max_duration_sec": _max_duration_opt(),
             "movie_mode": bool(movie_mode_chk.get_active()),
+            "movie_mode_v2": bool(movie_mode_v2_chk.get_active()),
             "movie_detail_ch2": bool(movie_ch2_chk.get_active()),
             "movie_res_mode": str(state["movie_res_mode"]),
             "movie_restore_dar": bool(movie_restore_dar_chk.get_active()),
@@ -2243,6 +2324,7 @@ def build_gtk4_video_encoding_page(
         },
         "widgets": {
             "movie_mode_chk": movie_mode_chk,
+            "movie_mode_v2_chk": movie_mode_v2_chk,
             "movie_ch2_chk": movie_ch2_chk,
             "vbi_dd": vbi_dd,
             "vbi_lbl": vbi_lbl_gtk,
@@ -2971,23 +3053,33 @@ def build_tk_video_encoding_page(
                 movie_audio_mode=state["movie_audio_mode"],
             )
             phys = eval_res["physics"]
-            state["last_physics"] = phys
             state["last_advisory"] = list(eval_res["advisory_warnings"])
-            physics_var.set(f"LIVE PHYSICS: {phys['summary']}")
-            advisory_var.set(" | ".join(eval_res["advisory_warnings"]))
-
-            if not eval_res["allowed"]:
-                warn_var.set("Empirical Limit Exceeded: " + " ".join(eval_res["violations"]))
-                btn_encode.configure(state="disabled")
-                btn_crush_nbsc.configure(state="disabled")
-            elif eval_res["warnings"]:
-                warn_var.set(" | ".join(eval_res["warnings"]))
-                btn_encode.configure(state="normal")
-                btn_crush_nbsc.configure(state="normal")
-            else:
+            if bool(movie_mode_v2_var.get()):
+                phys = dict(phys)
+                phys.update(_format_movie_v2_physics_summary(tk_key))
+                state["last_physics"] = phys
+                physics_var.set(f"LIVE PHYSICS: {phys['summary']}")
+                advisory_var.set("")
                 warn_var.set("")
                 btn_encode.configure(state="normal")
                 btn_crush_nbsc.configure(state="normal")
+            else:
+                state["last_physics"] = phys
+                physics_var.set(f"LIVE PHYSICS: {phys['summary']}")
+                advisory_var.set(" | ".join(eval_res["advisory_warnings"]))
+
+                if not eval_res["allowed"]:
+                    warn_var.set("Empirical Limit Exceeded: " + " ".join(eval_res["violations"]))
+                    btn_encode.configure(state="disabled")
+                    btn_crush_nbsc.configure(state="disabled")
+                elif eval_res["warnings"]:
+                    warn_var.set(" | ".join(eval_res["warnings"]))
+                    btn_encode.configure(state="normal")
+                    btn_crush_nbsc.configure(state="normal")
+                else:
+                    warn_var.set("")
+                    btn_encode.configure(state="normal")
+                    btn_crush_nbsc.configure(state="normal")
         finally:
             state["syncing"] = False
         if save_prefs:
@@ -3502,8 +3594,8 @@ def build_tk_video_encoding_page(
             channels=_tk_channels_int(),
             bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
             bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
-            movie_mode=bool(movie_mode_var.get()),
-            movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
+            movie_mode=bool(movie_mode_var.get()) and (not bool(movie_mode_v2_var.get())),
+            movie_detail_ch2=bool(movie_mode_var.get() and (not bool(movie_mode_v2_var.get())) and movie_ch2_var.get()),
             movie_res_mode=str(state["movie_res_mode"]),
             movie_audio_mode=str(state["movie_audio_mode"]),
             movie_mode_v2=bool(movie_mode_v2_var.get()),
@@ -3540,10 +3632,11 @@ def build_tk_video_encoding_page(
             nbsc_channels=_tk_channels_int(),
             nbsc_bw_low_hz=_safe_tk_float(bw_lo_var, def_lo0),
             nbsc_bw_high_hz=_safe_tk_float(bw_hi_var, def_hi0),
-            nbsc_movie_mode=bool(movie_mode_var.get()),
-            nbsc_movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
+            nbsc_movie_mode=bool(movie_mode_var.get()) and (not bool(movie_mode_v2_var.get())),
+            nbsc_movie_detail_ch2=bool(movie_mode_var.get() and (not bool(movie_mode_v2_var.get())) and movie_ch2_var.get()),
             nbsc_movie_res_mode=str(state["movie_res_mode"]),
             nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
+            nbsc_movie_mode_v2=bool(movie_mode_v2_var.get()),
         )
 
     def _on_tk_decode_clicked() -> None:
@@ -3693,5 +3786,6 @@ def build_tk_video_encoding_page(
             "movie_audio_mode": str(state["movie_audio_mode"]),
             "tape_sim_profile": sim_var.get(),
             "encoding_mode": mode_var.get(),
+            "physics_text": physics_var.get(),
         },
     }

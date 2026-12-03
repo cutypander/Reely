@@ -44,7 +44,6 @@ from .nbsc_codec import (
 )
 from .nbsc_protocol import (
     AUDIO_CODE_MOVIE_FDM,
-    FIELD_SYNC_HZ,
     MOVIE_AUDIO_V2,
     MOVIE_V2_WEAVE_PROGRESSIVE,
     PILOT_HZ,
@@ -72,6 +71,7 @@ from .tape_profiles import (
 from .telemetry import DecoderFrameState, EncoderFrameTruth, TelemetryEngine
 
 PREFRAME_MAGIC: int = 0xA5
+MOVIE_V2_FIELD_SYNC_HZ: Tuple[float, float] = (1500.0, 2300.0)
 
 
 def build_interleave_perm(n_lines: int = 60, stride: int = 19) -> List[int]:
@@ -102,6 +102,32 @@ def _prbs_mask(n_bits: int, seed: int = 0x5A3C) -> List[int]:
     return out
 
 
+def pack_preframe_header_bytes(
+    frame_mode: int,
+    cb_phase: int,
+    scene_cut: bool,
+    scrub_slot: int,
+    bitmap_48: Sequence[int],
+    *,
+    weave_flag: int = 0,
+) -> Tuple[bytes, bytes]:
+    """Pack the 10-byte pre-frame header packet + 6-byte tile bitmap cleanly."""
+    ctrl = (
+        ((int(frame_mode) & 0x03) << 6)
+        | ((int(cb_phase) & 0x01) << 5)
+        | ((1 if scene_cut else 0) << 4)
+        | ((int(weave_flag) & 0x01) << 3)
+        | (int(scrub_slot) & 0x07)
+    )
+    bm_bytes = bytearray(6)
+    for i in range(48):
+        if i < len(bitmap_48) and int(bitmap_48[i]):
+            bm_bytes[i // 8] |= 1 << (7 - (i % 8))
+    body = bytes([PREFRAME_MAGIC, ctrl & 0xFF]) + bytes(bm_bytes)
+    crc = crc16_ccitt(body)
+    return body + struct.pack(">H", crc), bytes(bm_bytes)
+
+
 def encode_sketchy_header_wave(
     frame_mode: int,
     cb_phase: int,
@@ -116,20 +142,14 @@ def encode_sketchy_header_wave(
     """Encode 10-byte (80-bit) PRBS-whitened hardened pre-frame header waveform."""
     if np_mod is None:
         np_mod, _, _ = _load_nbsc_dsp_backends()
-    ctrl = (
-        ((int(frame_mode) & 0x03) << 6)
-        | ((int(cb_phase) & 0x01) << 5)
-        | ((1 if scene_cut else 0) << 4)
-        | ((int(weave_flag) & 0x01) << 3)
-        | (int(scrub_slot) & 0x07)
+    pkt, _bm = pack_preframe_header_bytes(
+        frame_mode,
+        cb_phase,
+        scene_cut,
+        scrub_slot,
+        bitmap_48,
+        weave_flag=weave_flag,
     )
-    bm_bytes = bytearray(6)
-    for i in range(48):
-        if i < len(bitmap_48) and int(bitmap_48[i]):
-            bm_bytes[i // 8] |= 1 << (7 - (i % 8))
-    body = bytes([PREFRAME_MAGIC, ctrl & 0xFF]) + bytes(bm_bytes)
-    crc = crc16_ccitt(body)
-    pkt = body + struct.pack(">H", crc)
 
     bits: List[int] = []
     for by in pkt:
@@ -275,20 +295,72 @@ def build_movie_v2_leader_wave(
 
 
 class SketchyActivityAnalyzer:
-    """Bounded 3-frame lookahead analyzer generating 8x6 activity bitmaps & TX luma/chroma."""
+    """Bounded FPS-normalized lookahead analyzer generating 8x6 YCbCr bitmaps & TX luma/chroma."""
 
     def __init__(self, cfg: SketchyPackingConfig, *, weave_pattern: Optional[int] = None) -> None:
         self._np, _, _ = _load_nbsc_dsp_backends()
         self.cfg = cfg
         self.weave_pattern = int(cfg.weave_mode if weave_pattern is None else weave_pattern) & 0x03
-        self._buf: Deque[Tuple[int, Any, Any, Any]] = deque(maxlen=3)
+        self.lookahead_frames: int = max(3, min(8, int(round(0.95 * float(cfg.fps)))))
+        self._buf: Deque[Tuple[int, Any, Any, Any]] = deque()
         self._prev_y: Optional[Any] = None
+        self._prev_cb: Optional[Any] = None
+        self._prev_cr: Optional[Any] = None
+        self._ref_y: Optional[Any] = None
+        self._ref_cb: Optional[Any] = None
+        self._ref_cr: Optional[Any] = None
 
         rows = int(cfg.grid_rows)
         cols = int(cfg.grid_cols)
+        n_tiles = rows * cols
+        self._calm_streak: List[int] = [0] * n_tiles
+        self._tile_frozen: List[bool] = [False] * n_tiles
+        self._post_cut_cooldown: int = 0
+        self._tile_boxes_cache: Dict[Tuple[int, int], List[Tuple[int, int, int, int, int, int]]] = {}
+
         H = int(cfg.height)
         self._r_map = self._np.minimum(rows - 1, (self._np.arange(H, dtype=self._np.int64) * rows) // H)
         self._c_map = self._np.minimum(cols - 1, (self._np.arange(cfg.tx_w, dtype=self._np.int64) * cols) // cfg.tx_w)
+
+    def _get_tile_boxes(self, H: int, W_hr: int) -> List[Tuple[int, int, int, int, int, int]]:
+        key = (int(H), int(W_hr))
+        boxes = self._tile_boxes_cache.get(key)
+        if boxes is None:
+            rows, cols = int(self.cfg.grid_rows), int(self.cfg.grid_cols)
+            boxes = []
+            for ty in range(rows):
+                y0 = (ty * H) // rows
+                y1 = max(y0 + 1, ((ty + 1) * H) // rows)
+                for tx in range(cols):
+                    x0 = (tx * W_hr) // cols
+                    x1 = max(x0 + 1, ((tx + 1) * W_hr) // cols)
+                    boxes.append((ty, tx, y0, y1, x0, x1))
+            self._tile_boxes_cache[key] = boxes
+        return boxes
+
+    def _ycbcr_diff(
+        self,
+        y1: Any,
+        cb1: Any,
+        cr1: Any,
+        y2: Any,
+        cb2: Any,
+        cr2: Any,
+    ) -> Any:
+        np = self._np
+        dy = np.abs(y1 - y2)
+        dcb = 1.6 * np.abs(cb1 - cb2)
+        dcr = 1.6 * np.abs(cr1 - cr2)
+        return np.maximum(dy, np.maximum(dcb, dcr))
+
+    def ring_buffer_nbytes(self) -> int:
+        """Return total byte footprint of the lookahead ring buffer."""
+        total = 0
+        for _idx, y_b, cb_b, cr_b in self._buf:
+            total += int(getattr(y_b, "nbytes", 0))
+            total += int(getattr(cb_b, "nbytes", 0))
+            total += int(getattr(cr_b, "nbytes", 0))
+        return total
 
     def _analyze_cur(
         self,
@@ -296,55 +368,157 @@ class SketchyActivityAnalyzer:
         Y_cur: Any,
         Cb_cur: Any,
         Cr_cur: Any,
-        Y_nxt: Optional[Any],
+        lookahead: Sequence[Tuple[int, Any, Any, Any]],
     ) -> Dict[str, Any]:
         np = self._np
         c = self.cfg
-        H, W_hr = Y_cur.shape
-        rows, cols = c.grid_rows, c.grid_cols
+        Y_f32 = np.asarray(Y_cur, dtype=np.float32)
+        Cb_f32 = np.asarray(Cb_cur, dtype=np.float32)
+        Cr_f32 = np.asarray(Cr_cur, dtype=np.float32)
+        H, W_hr = Y_f32.shape
+        rows, cols = int(c.grid_rows), int(c.grid_cols)
+        n_tiles = rows * cols
+        boxes = self._get_tile_boxes(H, W_hr)
         cb_phase = (f_idx // c.interlace) & 1
 
         scene_cut = False
-        if self._prev_y is None:
+        if self._prev_y is None or self._prev_cb is None or self._prev_cr is None:
             scene_cut = True
-            mot_fwd = np.ones_like(Y_cur)
+            mot_fwd = np.ones((H, W_hr), dtype=np.float32)
+            mot_ref = mot_fwd
+            frame_mad = 1.0
         else:
-            mot_fwd = np.abs(Y_cur - self._prev_y)
-            if float(np.mean(mot_fwd)) >= c.scene_cut_mad_thr:
+            mot_fwd = self._ycbcr_diff(Y_f32, Cb_f32, Cr_f32, self._prev_y, self._prev_cb, self._prev_cr)
+            if self._ref_y is not None and self._ref_cb is not None and self._ref_cr is not None:
+                mot_ref = self._ycbcr_diff(Y_f32, Cb_f32, Cr_f32, self._ref_y, self._ref_cb, self._ref_cr)
+            else:
+                mot_ref = mot_fwd
+            frame_mad = float(np.mean(mot_fwd))
+            cut_tile_mean_thr = 0.048
+            cut_tile_p90_thr = 0.12
+            cut_tile_frac_thr = 0.60
+            cut_frac_min_mad = 0.055
+            fwd_cut_tiles = 0
+            for _ty, _tx, y0, y1, x0, x1 in boxes:
+                fp = mot_fwd[y0:y1, x0:x1]
+                if (float(np.mean(fp)) > cut_tile_mean_thr) or (
+                    float(np.percentile(fp, 90.0)) > cut_tile_p90_thr
+                ):
+                    fwd_cut_tiles += 1
+            if self._post_cut_cooldown > 0:
+                if frame_mad >= c.scene_cut_mad_thr:
+                    scene_cut = True
+            elif (frame_mad >= c.scene_cut_mad_thr) or (
+                (frame_mad >= cut_frac_min_mad) and ((float(fwd_cut_tiles) / float(n_tiles)) >= cut_tile_frac_thr)
+            ):
                 scene_cut = True
-        mot_nxt = np.abs(Y_nxt - Y_cur) if (Y_nxt is not None and not scene_cut) else mot_fwd
-        mot = np.maximum(mot_fwd, mot_nxt)
+
+        if scene_cut:
+            self._post_cut_cooldown = 4
+            self._calm_streak = [0] * n_tiles
+            self._tile_frozen = [False] * n_tiles
+
+        in_cooldown = self._post_cut_cooldown > 0
+
+        if lookahead:
+            _n_idx, y_n0, cb_n0, cr_n0 = lookahead[0]
+            mot_nxt = self._ycbcr_diff(
+                np.asarray(y_n0, dtype=np.float32),
+                np.asarray(cb_n0, dtype=np.float32),
+                np.asarray(cr_n0, dtype=np.float32),
+                Y_f32,
+                Cb_f32,
+                Cr_f32,
+            )
+            mot_la = mot_nxt.copy()
+            for _l_idx, y_f, cb_f, cr_f in lookahead[1:]:
+                np.maximum(
+                    mot_la,
+                    self._ycbcr_diff(
+                        np.asarray(y_f, dtype=np.float32),
+                        np.asarray(cb_f, dtype=np.float32),
+                        np.asarray(cr_f, dtype=np.float32),
+                        Y_f32,
+                        Cb_f32,
+                        Cr_f32,
+                    ),
+                    out=mot_la,
+                )
+        else:
+            mot_nxt = mot_fwd
+            mot_la = np.zeros((H, W_hr), dtype=np.float32)
+
+        p90_tile_mad = 0.0
+        edge_density = float(np.mean(np.abs(np.diff(Y_f32, axis=1)))) if W_hr > 1 else 0.0
 
         scrub_band = f_idx % c.scrub_bands
-        bitmap: List[int] = [1] * (rows * cols)
+        bitmap: List[int] = [1] * n_tiles
         frozen_tiles: List[int] = []
         motion_tiles: List[int] = []
 
         if scene_cut:
             frame_mode = 0
+            p90_tile_mad = 1.0
+            motion_tiles = list(range(n_tiles))
+            self._post_cut_cooldown = max(0, self._post_cut_cooldown - 1)
         else:
-            for ty in range(rows):
-                y0 = (ty * H) // rows
-                y1 = max(y0 + 1, ((ty + 1) * H) // rows)
-                for tx in range(cols):
-                    t_id = ty * cols + tx
-                    if ty == scrub_band:
-                        bitmap[t_id] = 1
-                        continue
-                    x0 = (tx * W_hr) // cols
-                    x1 = max(x0 + 1, ((tx + 1) * W_hr) // cols)
-                    patch = mot[y0:y1, x0:x1]
-                    m_val = float(np.mean(patch))
-                    p90_val = float(np.percentile(patch, 90.0))
-                    is_moving = (m_val > c.static_tile_mean_thr) or (p90_val > c.static_tile_p90_thr)
-                    bitmap[t_id] = 1 if is_moving else 0
-                    if is_moving:
-                        motion_tiles.append(t_id)
-                    else:
+            mot_cur = np.maximum(mot_fwd, mot_nxt)
+            tile_mads: List[float] = []
+            for ty, tx, y0, y1, x0, x1 in boxes:
+                t_id = ty * cols + tx
+                p_cur = mot_cur[y0:y1, x0:x1]
+                p_ref = mot_ref[y0:y1, x0:x1]
+                m_cur = float(np.mean(p_cur))
+                m_ref = float(np.mean(p_ref))
+                tile_mads.append(max(m_cur, m_ref))
+
+                p90_cur = float(np.percentile(p_cur, 90.0))
+                p90_ref = float(np.percentile(p_ref, 90.0))
+                is_cur_moving = (m_cur > c.static_tile_mean_thr) or (p90_cur > c.static_tile_p90_thr)
+                is_ref_drifted = (m_ref > c.static_tile_mean_thr) or (p90_ref > c.static_tile_p90_thr)
+
+                if lookahead:
+                    p_la = mot_la[y0:y1, x0:x1]
+                    m_la = float(np.mean(p_la))
+                    p90_la = float(np.percentile(p_la, 90.0))
+                    is_la_moving = (m_la > c.static_tile_mean_thr) or (p90_la > c.static_tile_p90_thr)
+                else:
+                    is_la_moving = False
+
+                if is_cur_moving or is_ref_drifted:
+                    self._calm_streak[t_id] = 0
+                    self._tile_frozen[t_id] = False
+                else:
+                    self._calm_streak[t_id] += 1
+                    if (
+                        (not self._tile_frozen[t_id])
+                        and (not in_cooldown)
+                        and (self._calm_streak[t_id] >= 3)
+                        and (not is_la_moving)
+                    ):
+                        self._tile_frozen[t_id] = True
+
+                if in_cooldown:
+                    bitmap[t_id] = 1
+                    motion_tiles.append(t_id)
+                elif ty == scrub_band:
+                    bitmap[t_id] = 1
+                else:
+                    if self._tile_frozen[t_id]:
+                        bitmap[t_id] = 0
                         frozen_tiles.append(t_id)
-            if len(frozen_tiles) == 0:
+                    else:
+                        bitmap[t_id] = 1
+                        motion_tiles.append(t_id)
+
+            if tile_mads:
+                p90_tile_mad = float(np.percentile(np.asarray(tile_mads, dtype=np.float64), 90.0))
+            if in_cooldown:
                 frame_mode = 0
-            elif len(motion_tiles) == 0 and f_idx >= 3:
+                self._post_cut_cooldown = max(0, self._post_cut_cooldown - 1)
+            elif len(frozen_tiles) == 0:
+                frame_mode = 0
+            elif len(motion_tiles) == 0:
                 frame_mode = 3
             else:
                 frame_mode = 2
@@ -355,17 +529,22 @@ class SketchyActivityAnalyzer:
         frozen_cols: List[int] = [
             cc for cc in range(cols) if all(bitmap[rr * cols + cc] == 0 for rr in range(rows))
         ]
-        frozen_all_non_scrub = bool(not scene_cut and len(frozen_tiles) == (rows * cols - cols))
+        frozen_all_non_scrub = bool(
+            (not scene_cut) and (not in_cooldown) and (len(frozen_tiles) == (n_tiles - cols))
+        )
 
-        # Per-frame weave toggle in ctrl bit 3: 0 when Progressive mode or all-base scene cut
+        # Per-frame weave toggle in ctrl bit 3: 0 when Progressive mode, cut/cooldown, or all-base frame_mode == 0
         weave_flag = (
             0
-            if (self.weave_pattern == MOVIE_V2_WEAVE_PROGRESSIVE or scene_cut or frame_mode == 0)
+            if (self.weave_pattern == MOVIE_V2_WEAVE_PROGRESSIVE or scene_cut or in_cooldown or frame_mode == 0)
             else 1
         )
-        Y_base = 0.5 * (Y_cur[:, 0::2] + Y_cur[:, 1::2])
+        Y_f64 = Y_f32.astype(np.float64)
+        Cb_f64 = Cb_f32.astype(np.float64)
+        Cr_f64 = Cr_f32.astype(np.float64)
+        Y_base = 0.5 * (Y_f64[:, 0::2] + Y_f64[:, 1::2])
         if weave_flag == 1:
-            Y_sub = Y_cur[:, cb_phase::2]
+            Y_sub = Y_f64[:, cb_phase::2]
             grid_arr = np.asarray(bitmap, dtype=np.float64).reshape((rows, cols))
             mv_mask = grid_arr[self._r_map[:, None], self._c_map[None, :]] > 0.5
             Y_tx = np.where(mv_mask, Y_base, Y_sub)
@@ -374,8 +553,8 @@ class SketchyActivityAnalyzer:
 
         n_c_full = 2 * c.cw_half
         blk_w = W_hr // n_c_full
-        Cb_16 = Cb_cur.reshape(H, n_c_full, blk_w).mean(axis=2)
-        Cr_16 = Cr_cur.reshape(H, n_c_full, blk_w).mean(axis=2)
+        Cb_16 = Cb_f64.reshape(H, n_c_full, blk_w).mean(axis=2)
+        Cr_16 = Cr_f64.reshape(H, n_c_full, blk_w).mean(axis=2)
 
         truth = EncoderFrameTruth(
             frame_idx=int(f_idx),
@@ -389,16 +568,33 @@ class SketchyActivityAnalyzer:
             frozen_rows=tuple(frozen_rows),
             frozen_cols=tuple(frozen_cols),
         )
-        self._prev_y = Y_cur.copy()
+        self._prev_y = Y_f32.copy()
+        self._prev_cb = Cb_f32.copy()
+        self._prev_cr = Cr_f32.copy()
+        if self._ref_y is None or self._ref_cb is None or self._ref_cr is None or scene_cut or in_cooldown:
+            self._ref_y = Y_f32.copy()
+            self._ref_cb = Cb_f32.copy()
+            self._ref_cr = Cr_f32.copy()
+        else:
+            for ty, tx, y0, y1, x0, x1 in boxes:
+                t_id = ty * cols + tx
+                if bitmap[t_id] == 1:
+                    self._ref_y[y0:y1, x0:x1] = Y_f32[y0:y1, x0:x1]
+                    self._ref_cb[y0:y1, x0:x1] = Cb_f32[y0:y1, x0:x1]
+                    self._ref_cr[y0:y1, x0:x1] = Cr_f32[y0:y1, x0:x1]
         return {
             "frame_idx": int(f_idx),
             "frame_mode": int(frame_mode),
             "cb_phase": int(cb_phase),
             "scene_cut": bool(scene_cut),
+            "in_post_cut_cooldown": bool(in_cooldown),
             "weave_flag": int(weave_flag),
             "scrub_slot": int(scrub_band),
             "bitmap": bitmap,
             "frozen_all_non_scrub": frozen_all_non_scrub,
+            "frame_mad": float(frame_mad),
+            "p90_tile_mad": float(p90_tile_mad),
+            "edge_density": float(edge_density),
             "Y_tx": Y_tx,
             "Cb_16": Cb_16,
             "Cr_16": Cr_16,
@@ -406,24 +602,23 @@ class SketchyActivityAnalyzer:
         }
 
     def push_frame(self, f_idx: int, Y_cur: Any, Cb_cur: Any, Cr_cur: Any) -> Optional[Dict[str, Any]]:
-        self._buf.append((int(f_idx), Y_cur, Cb_cur, Cr_cur))
-        if len(self._buf) < 2:
+        np = self._np
+        self._buf.append((
+            int(f_idx),
+            np.asarray(Y_cur, dtype=np.float16),
+            np.asarray(Cb_cur, dtype=np.float16),
+            np.asarray(Cr_cur, dtype=np.float16),
+        ))
+        if len(self._buf) <= self.lookahead_frames:
             return None
-        if len(self._buf) == 3:
-            self._buf.popleft()
-        idx_c, y_c, cb_c, cr_c = self._buf[0]
-        y_n = self._buf[1][1]
-        return self._analyze_cur(idx_c, y_c, cb_c, cr_c, y_n)
+        idx_c, y_c, cb_c, cr_c = self._buf.popleft()
+        return self._analyze_cur(idx_c, y_c, cb_c, cr_c, list(self._buf))
 
     def flush(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
-        if len(self._buf) >= 2:
-            idx_c, y_c, cb_c, cr_c = self._buf[-1]
-            out.append(self._analyze_cur(idx_c, y_c, cb_c, cr_c, None))
-        elif len(self._buf) == 1:
-            idx_c, y_c, cb_c, cr_c = self._buf[0]
-            out.append(self._analyze_cur(idx_c, y_c, cb_c, cr_c, None))
-        self._buf.clear()
+        while self._buf:
+            idx_c, y_c, cb_c, cr_c = self._buf.popleft()
+            out.append(self._analyze_cur(idx_c, y_c, cb_c, cr_c, list(self._buf)))
         return out
 
 
@@ -537,6 +732,7 @@ def encode_movie_v2_stream(
     scene: str = "",
     run_tag: str = "",
     collect_truths: bool = False,
+    collect_timeline: bool = False,
     progress_cb: Optional[Callable[[int], None]] = None,
 ) -> Dict[str, Any]:
     """Stream-encode RGB frames and audio iterators into a Movie Mode v2 FDM WAV in O(1) RAM."""
@@ -609,7 +805,7 @@ def encode_movie_v2_stream(
     if c.vs_samples > 16:
         win_vs[:8] = np_m.linspace(0.2, 1.0, 8)
         win_vs[-8:] = np_m.linspace(1.0, 0.2, 8)
-    vs_waves = [0.78 * np_m.sin(2.0 * math.pi * f_hz * t_vs) * win_vs for f_hz in FIELD_SYNC_HZ]
+    vs_waves = [0.78 * np_m.sin(2.0 * math.pi * f_hz * t_vs) * win_vs for f_hz in MOVIE_V2_FIELD_SYNC_HZ]
 
     sync_p = np_m.concatenate([np_m.full(c.hs // 2, -0.92), np_m.full(c.hs - (c.hs // 2), +0.92)])
     br_pos = np_m.full(c.porch, -0.55, dtype=np_m.float64)
@@ -631,6 +827,8 @@ def encode_movie_v2_stream(
     written_samples = 0
     frames_encoded = 0
     encoder_truths: List[EncoderFrameTruth] = []
+    encoder_timeline: List[Dict[str, Any]] = []
+    prev_src_idx: Optional[int] = None
 
     with wave.open(out_wav_path, "wb") as wf:
         wf.setnchannels(1)
@@ -688,7 +886,7 @@ def encode_movie_v2_stream(
                     written_samples += len(fl_all)
 
         def _emit_item(it: Dict[str, Any]) -> None:
-            nonlocal frames_encoded
+            nonlocal frames_encoded, prev_src_idx
             if collect_truths:
                 encoder_truths.append(it["truth"])
             field_arr = _encode_field_waveform(
@@ -709,6 +907,51 @@ def encode_movie_v2_stream(
             )
             vid_q.push_blocks(vid_ols.push(field_arr))
             _drain_fdm(force=False)
+            if collect_timeline:
+                f_len = len(field_arr)
+                s0 = fdm_start + frames_encoded * f_len
+                s1 = s0 + f_len
+                t0_ms = float(s0) * 1000.0 / float(c.sr)
+                t1_ms = float(s1) * 1000.0 / float(c.sr)
+                dt_ms = float(f_len) * 1000.0 / float(c.sr)
+                src_i = int(it["frame_idx"])
+                src_d = (src_i - prev_src_idx) if prev_src_idx is not None else 0
+                prev_src_idx = src_i
+                pkt_b, bm_b = pack_preframe_header_bytes(
+                    it["frame_mode"],
+                    it["cb_phase"],
+                    it["scene_cut"],
+                    it["scrub_slot"],
+                    it["bitmap"],
+                    weave_flag=int(it.get("weave_flag", 0)),
+                )
+                tr = it["truth"]
+                encoder_timeline.append({
+                    "field_idx": int(frames_encoded),
+                    "t_start_ms": round(t0_ms, 3),
+                    "t_end_ms": round(t1_ms, 3),
+                    "dt_ms": round(dt_ms, 3),
+                    "inst_fps": round(1000.0 / max(1e-3, dt_ms), 4),
+                    "src_frame_idx": src_i,
+                    "src_frame_delta": int(src_d),
+                    "header_hex": pkt_b.hex(),
+                    "weave_pattern": int(wp),
+                    "weave_flag": int(it.get("weave_flag", 0)),
+                    "frame_mode": int(it["frame_mode"]),
+                    "cb_phase": int(it["cb_phase"]),
+                    "scene_cut": bool(it["scene_cut"]),
+                    "scrub_slot": int(it["scrub_slot"]),
+                    "tx_lines_count": int(c.lines_per_field),
+                    "bitmap_48_hex": bm_b.hex(),
+                    "frozen_tiles": len(tr.frozen_tiles),
+                    "frozen_rows": len(tr.frozen_rows),
+                    "frozen_cols": len(tr.frozen_cols),
+                    "frame_mad": round(float(it.get("frame_mad", 0.0)), 5),
+                    "p90_tile_mad": round(float(it.get("p90_tile_mad", 0.0)), 5),
+                    "edge_density": round(float(it.get("edge_density", 0.0)), 5),
+                    "audio_class": str(la_proc.last_audio_class),
+                    "audio_cutoff_hz": round(float(la_proc.last_cutoff_hz), 1),
+                })
             frames_encoded += 1
             if progress_cb is not None:
                 progress_cb(frames_encoded)
@@ -746,6 +989,7 @@ def encode_movie_v2_stream(
         "min_audio_gain": float(la_proc.min_gain_seen),
         "stream_header": hdr.to_dict(),
         "encoder_truths": encoder_truths if collect_truths else [],
+        "encoder_timeline": encoder_timeline if collect_timeline else [],
     }
 
 
@@ -839,6 +1083,7 @@ def encode_movie_v2_wav(
     run_tag: str = "",
     max_duration_sec: Optional[float] = None,
     collect_truths: bool = False,
+    collect_timeline: bool = False,
     progress_cb: Optional[Callable[[int], None]] = None,
 ) -> Dict[str, Any]:
     """Stream-encode any FFmpeg-readable clip into an NBSC+ Movie Mode v2 FDM WAV."""
@@ -873,6 +1118,7 @@ def encode_movie_v2_wav(
         scene=scene,
         run_tag=run_tag,
         collect_truths=collect_truths,
+        collect_timeline=collect_timeline,
         progress_cb=progress_cb,
     )
 
@@ -1209,7 +1455,7 @@ class NBSCMovieV2StreamDecoder:
         sl = slice(s0 - w0, s1 - w0)
         res: Dict[int, Tuple[Any, Any]] = {}
         for fi in field_indices:
-            f_hz = FIELD_SYNC_HZ[int(fi) % len(FIELD_SYNC_HZ)]
+            f_hz = MOVIE_V2_FIELD_SYNC_HZ[int(fi) % len(MOVIE_V2_FIELD_SYNC_HZ)]
             mix = seg * np.exp(-1j * 2.0 * math.pi * (float(f_hz) * self.speed_init) * t_win)
             env = np.abs(np.convolve(mix, self._kern_vs, mode="same"))
             score = env / rms_seg
@@ -1315,6 +1561,8 @@ class NBSCMovieV2StreamDecoder:
             "profile_id": int(self.profile.profile_id),
             "weave_pattern": int(self.weave_pattern),
             "weave_flag": int(self._last_weave_flag),
+            "frame_mode": 0,
+            "scene_cut": False,
             "header_crc_ok": bool(hdr_ok),
             "loss_of_lock": True,
             "dropped_rows": field_rows,
@@ -1439,6 +1687,9 @@ class NBSCMovieV2StreamDecoder:
         if scene_cut:
             self._row_cb_mask.fill(0)
             self._cached_valid_row.fill(False)
+            self._chroma_valid[:, :] = False
+            self._Cb_16.fill(0.5)
+            self._Cr_16.fill(0.5)
 
         tile_h = c.height // c.grid_rows
         tile_warm_48 = np.zeros((c.grid_rows, c.grid_cols), dtype=bool)
@@ -1675,10 +1926,8 @@ class NBSCMovieV2StreamDecoder:
         mv_row_hr = mv_grid[self._r_grid_map[:, None], self._c_grid_map[None, :]] > 0.5
         if scene_cut:
             self._cb_age[:] = 99
-            self._chroma_valid[:, :] = False
-        else:
-            for dr_r in dropped_rows:
-                self._chroma_valid[dr_r, :] = False
+        for dr_r in dropped_rows:
+            self._chroma_valid[dr_r, :] = False
 
         self._cb_age += 1
         for r in range(c.height):
@@ -1903,6 +2152,8 @@ class NBSCMovieV2StreamDecoder:
             "profile_id": int(self.profile.profile_id),
             "weave_pattern": int(self.weave_pattern),
             "weave_flag": int(weave_flag),
+            "frame_mode": int(frame_mode),
+            "scene_cut": bool(scene_cut),
             "header_crc_ok": bool(hdr_ok),
             "loss_of_lock": False,
             "dropped_rows": tuple(sorted(dropped_rows)),

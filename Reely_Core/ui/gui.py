@@ -576,6 +576,7 @@ class SettingsManager:
         "live_nbsc_volume": 80,
         "live_nbsc_muted": False,
         "override_empirical_limits": False,
+        "nbsc_v2_save_encoding_graphs": False,
         "suppress_packet_install_prompt": False,
         "shortcut_prompted": False,
         "sim_missing_ffmpeg": False,
@@ -1323,6 +1324,7 @@ class CassetteGUIBridge:
         nbsc_movie_detail_ch2: bool = False,
         nbsc_movie_res_mode: str = "auto",
         nbsc_movie_audio_mode: str = "fdm_4k_guarded",
+        nbsc_movie_mode_v2: bool = False,
     ) -> None:
         """
         Delegates 10-stage incremental video downscaling (-50px / -5 FPS per turn)
@@ -1375,6 +1377,7 @@ class CassetteGUIBridge:
                 nbsc_movie_detail_ch2=bool(nbsc_movie_detail_ch2),
                 nbsc_movie_res_mode=str(nbsc_movie_res_mode or "auto"),
                 nbsc_movie_audio_mode=str(nbsc_movie_audio_mode or "fdm_4k_guarded"),
+                nbsc_movie_mode_v2=bool(nbsc_movie_mode_v2),
             )
 
             nbsc_wav = VideoCrusher.last_nbsc_wav_path
@@ -1474,16 +1477,18 @@ class CassetteGUIBridge:
             init_fps = float(target_fps) if target_fps is not None else float(preset_obj.fps)
             init_ch = int(channels) if channels is not None else int(preset_obj.channels)
             is_movie = bool(movie_mode)
-            eff_movie_ch2 = bool(is_movie and movie_detail_ch2)
-            eff_audio_mode = "vbi_video_first" if is_movie else audio_mode
-            eff_ch = (2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1))
+            is_movie_v2 = bool(movie_mode_v2)
+            is_movie_any = bool(is_movie or is_movie_v2)
+            eff_movie_ch2 = bool(is_movie and (not is_movie_v2) and movie_detail_ch2)
+            eff_audio_mode = "vbi_video_first" if is_movie_any else audio_mode
+            eff_ch = 1 if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
             init_stem = format_honest_nbsc_stem(
                 stem,
-                width=(init_w * 2) if is_movie else init_w,
+                width=(init_w * 2) if (is_movie and not is_movie_v2) else init_w,
                 height=init_h,
                 fps=init_fps,
                 channels=eff_ch,
-                movie_mode=is_movie,
+                movie_mode=is_movie_any,
             )
             out_name = build_nbsc_vault_filename(
                 init_stem,
@@ -1501,11 +1506,12 @@ class CassetteGUIBridge:
             )
             print(
                 f"\n[*] Encoding '{os.path.basename(video_path)}' -> NBSC+ Vault "
-                f"(target={(init_w * 2) if is_movie else init_w}x{init_h}@{init_fps:g}fps ch={eff_ch}, bw={bw_desc}, tier={tape_type or 'default'}, "
-                f"audio={eff_audio_mode}, movie={is_movie}, ch2_detail={eff_movie_ch2}, color={color}, crop={auto_crop_black_bars}, rot90={auto_rotate_vertical}, "
+                f"(target={(init_w * 2) if (is_movie and not is_movie_v2) else init_w}x{init_h}@{init_fps:g}fps ch={eff_ch}, bw={bw_desc}, tier={tape_type or 'default'}, "
+                f"audio={eff_audio_mode}, movie={is_movie}, movie_v2={is_movie_v2}, ch2_detail={eff_movie_ch2}, color={color}, crop={auto_crop_black_bars}, rot90={auto_rotate_vertical}, "
                 f"mode={encoding_mode}, sim={tape_sim_profile}, override={use_override})..."
             )
             comp = DeckRegistry.load().get_compensation()
+            save_graphs = bool(is_movie_v2 and self.settings.get("nbsc_v2_save_encoding_graphs", False))
             meta = NBSCVideoCodec.encode_video_to_nbsc_wav(
                 video_path=video_path,
                 output_wav_path=out_wav,
@@ -1517,7 +1523,7 @@ class CassetteGUIBridge:
                 audio_mode=eff_audio_mode,
                 hs_samples_override=hs_samples,
                 porch_samples_override=porch_samples,
-                vbi_audio_key="none" if is_movie else vbi_audio_key,
+                vbi_audio_key="none" if is_movie_any else vbi_audio_key,
                 audio_cap_db=audio_cap_db,
                 override_empirical_limits=use_override,
                 auto_crop_black_bars=bool(auto_crop_black_bars),
@@ -1534,11 +1540,12 @@ class CassetteGUIBridge:
                 movie_detail_ch2=eff_movie_ch2,
                 movie_res_mode=str(movie_res_mode or "auto"),
                 movie_audio_mode=str(movie_audio_mode or "fdm_4k_guarded"),
-                movie_mode_v2=bool(movie_mode_v2),
+                movie_mode_v2=is_movie_v2,
+                collect_timeline=save_graphs,
             )
             real_w = int(meta.get("width", init_w))
-            real_out_w = int(meta.get("output_width", (real_w * 2) if is_movie else real_w))
-            real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie else meta.get("height", init_h))
+            real_out_w = int(meta.get("output_width", (real_w * 2) if (is_movie and not is_movie_v2) else real_w))
+            real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie_any else meta.get("height", init_h))
             real_fps = float(meta.get("fps", init_fps))
             real_ch = int(meta.get("channels", eff_ch))
             adj_stem = format_honest_nbsc_stem(
@@ -1547,7 +1554,7 @@ class CassetteGUIBridge:
                 height=real_h,
                 fps=real_fps,
                 channels=real_ch,
-                movie_mode=is_movie,
+                movie_mode=is_movie_any,
             )
             adj_name = build_nbsc_vault_filename(
                 adj_stem,
@@ -1586,7 +1593,25 @@ class CassetteGUIBridge:
                 f"Sync hs={meta.get('hs_samples')} porch={meta.get('porch_samples')} | "
                 f"InBand={meta.get('r10_inband_pct', 99.0):.1f}% | Frames: {meta['frames_encoded']} ({meta['duration_sec']:.1f}s)"
             )
-            self.app.logger.log("NBSC_ENCODE_GUI", "SUCCESS", {
+            saved_graph_name = ""
+            if save_graphs and meta.get("encoder_timeline"):
+                try:
+                    from Reely_Core.NBSC_Plus.nbsc_encoding_graphs import save_managed_encoding_graph
+
+                    g_res = save_managed_encoding_graph(
+                        meta["encoder_timeline"],
+                        clip_name=stem,
+                        profile_name=str(meta.get("profile_name") or tape_type or "TYPE_I_FERRIC"),
+                        fixed_overhead_samples=meta.get("fixed_overhead_samples"),
+                        nom_line_samples=meta.get("nom_line_samples"),
+                    )
+                    saved_graph_name = os.path.basename(g_res["png_path"])
+                    trim_n = int(g_res.get("trim", {}).get("trimmed_runs", 0))
+                    trim_note = f" | Auto-trimmed {trim_n} oldest runs" if trim_n > 0 else ""
+                    print(f"[+] Encoding Graph archived: {g_res['png_path']}{trim_note}")
+                except Exception as g_exc:
+                    print(f"[Warning] Failed to export Encoding Graph: {g_exc}")
+            log_fields = {
                 "Source Media": os.path.basename(video_path),
                 "NBSC Vault File": os.path.basename(out_wav),
                 "Dimensions": f"{meta['width']}x{meta['height']} @ {meta['fps']}fps",
@@ -1598,8 +1623,12 @@ class CassetteGUIBridge:
                 "Vertical Rotated": bool(meta.get("rotated_vertical", False)),
                 "Tape Sim": tape_sim_profile,
                 "Override Limits": use_override,
-                "Duration": f"{meta['duration_sec']:.1f}s",
-            })
+                "Movie Mode v2": is_movie_v2,
+                "Duration": f"{float(meta.get('duration_sec', 0.0)):.1f}s",
+            }
+            if saved_graph_name:
+                log_fields["Encoding Graph"] = saved_graph_name
+            self.app.logger.log("NBSC_ENCODE_GUI", "SUCCESS", log_fields)
             self.refresh_cb()
             self.status_cb(
                 f"NBSC+ encoded ({meta['width']}x{meta['height']} @ {meta['fps']:g} fps): {os.path.basename(out_wav)}"
@@ -1633,10 +1662,24 @@ class CassetteGUIBridge:
                 compensation=comp,
                 movie_restore_dar=bool(movie_restore_dar),
             )
+            if (
+                meta.get("movie_mode_v2")
+                and int(meta.get("width", 0)) == 480
+                and int(meta.get("height", 0)) == 360
+                and os.path.isfile(out_mp4)
+            ):
+                crt_mp4 = os.path.join(out_dir, f"{stem}_crt480x360_decoded_nbsc.mp4")
+                if crt_mp4 != out_mp4:
+                    try:
+                        os.replace(out_mp4, crt_mp4)
+                        out_mp4 = crt_mp4
+                    except OSError:
+                        pass
             rot_note = " (Auto-Rotated 90° Upright)" if meta.get("auto_rotated_upright") else ""
+            mv2_note = " | Movie Mode v2 (CRT 480x360)" if meta.get("movie_mode_v2") else ""
             print(
                 f"[+] NBSC v{meta.get('version', 2)} MP4 Restored: {out_mp4}\n"
-                f"    Resolution: {meta['width']}x{meta['height']} @ {meta.get('fps', 2)} FPS{rot_note} | "
+                f"    Resolution: {meta['width']}x{meta['height']} @ {meta.get('fps', 2)} FPS{rot_note}{mv2_note} | "
                 f"Frames: {meta['frames_decoded']} | Color: {meta['color']} | "
                 f"DOC Concealed: {meta.get('dropouts_concealed', 0)} | VITC: {meta.get('vitc_recovered', False)} | {cal_str}"
             )
@@ -5175,6 +5218,7 @@ def _run_tkinter_gui(
         ("simplify_images", "Convert Images for Simplicity by Default (.bmp/.png/.tiff/.webp -> compact .jpg)"),
         ("default_voice_intro", "Default Spoken Voice Cue (Enable spoken track announcements by default)"),
         ("override_empirical_limits", "Override Empirical Tape Limits (Experimental) -- Unlock all restricted resolutions, FPS & sync/audio caps in Video Encoding"),
+        ("nbsc_v2_save_encoding_graphs", "Save Movie Mode v2 Encoding Graphs (Export timeline PNG + JSONL to Data_Archival/Encoding Graphs; auto-trims at 40 runs)"),
         ("show_pipeline", "Show Side Terminal Pipeline Drawer"),
         ("dev_mode", "Developer Options (Expose fault simulation switches for diagnostic testing)"),
     ]
@@ -9583,6 +9627,7 @@ def _run_gtk4_gui(
             ("simplify_images", "Convert Images for Simplicity by Default -- Convert .bmp/.png/.tiff/.webp to compact .jpg"),
             ("default_voice_intro", "Default Spoken Voice Cue -- Enable spoken track announcements before data tones by default"),
             ("override_empirical_limits", "Override Empirical Tape Limits (Experimental) -- Unlock all restricted resolutions, FPS & sync/audio caps in Video Encoding"),
+            ("nbsc_v2_save_encoding_graphs", "Save Movie Mode v2 Encoding Graphs (Export timeline PNG + JSONL to Data_Archival/Encoding Graphs; auto-trims at 40 runs)"),
             ("show_pipeline", "Show Side Terminal Pipeline -- Dock the live terminal output panel on the right side"),
             ("dev_mode", "Developer Options -- Expose fault simulation switches to test Diagnostic & Recovery Mode"),
         ]

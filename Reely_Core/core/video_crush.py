@@ -467,6 +467,7 @@ class VideoCrusher:
         nbsc_movie_detail_ch2: bool = False,
         nbsc_movie_res_mode: str = "auto",
         nbsc_movie_audio_mode: str = "fdm_4k_guarded",
+        nbsc_movie_mode_v2: bool = False,
     ) -> Optional[str]:
         """
         Executes the 10-Stage Incremental Video Downscaling workflow:
@@ -492,16 +493,18 @@ class VideoCrusher:
             init_fps = float(nbsc_fps) if nbsc_fps is not None else float(p_obj.fps)
             init_ch = int(nbsc_channels) if nbsc_channels is not None else int(p_obj.channels)
             is_movie = bool(nbsc_movie_mode)
-            eff_movie_ch2 = bool(is_movie and nbsc_movie_detail_ch2)
-            eff_audio_mode = "vbi_video_first" if is_movie else nbsc_audio_mode
-            eff_ch = (2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1))
+            is_movie_v2 = bool(nbsc_movie_mode_v2)
+            is_movie_any = bool(is_movie or is_movie_v2)
+            eff_movie_ch2 = bool(is_movie and (not is_movie_v2) and nbsc_movie_detail_ch2)
+            eff_audio_mode = "vbi_video_first" if is_movie_any else nbsc_audio_mode
+            eff_ch = 1 if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
             honest_base = format_honest_nbsc_stem(
                 stem_n,
-                width=(init_w * 2) if is_movie else init_w,
+                width=(init_w * 2) if (is_movie and not is_movie_v2) else init_w,
                 height=init_h,
                 fps=init_fps,
                 channels=eff_ch,
-                movie_mode=is_movie,
+                movie_mode=is_movie_any,
             )
             vault_name = build_nbsc_vault_filename(
                 honest_base,
@@ -535,6 +538,7 @@ class VideoCrusher:
                 "movie_detail_ch2": eff_movie_ch2,
                 "movie_res_mode": str(nbsc_movie_res_mode or "auto"),
                 "movie_audio_mode": str(nbsc_movie_audio_mode or "fdm_4k_guarded"),
+                "movie_mode_v2": is_movie_v2,
             }
             if nbsc_tape_type is not None:
                 enc_kw.update(
@@ -543,7 +547,7 @@ class VideoCrusher:
                         "audio_mode": eff_audio_mode,
                         "hs_samples_override": nbsc_hs_samples,
                         "porch_samples_override": nbsc_porch_samples,
-                        "vbi_audio_key": "none" if is_movie else nbsc_vbi_audio_key,
+                        "vbi_audio_key": "none" if is_movie_any else nbsc_vbi_audio_key,
                         "audio_cap_db": nbsc_audio_cap_db,
                         "override_empirical_limits": bool(nbsc_override_limits),
                     }
@@ -554,8 +558,8 @@ class VideoCrusher:
                 **enc_kw,
             )
             real_w = int(meta.get("width", init_w))
-            real_out_w = int(meta.get("output_width", (real_w * 2) if is_movie else real_w))
-            real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie else meta.get("height", init_h))
+            real_out_w = int(meta.get("output_width", (real_w * 2) if (is_movie and not is_movie_v2) else real_w))
+            real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie_any else meta.get("height", init_h))
             real_fps = float(meta.get("fps", init_fps))
             real_ch = int(meta.get("channels", eff_ch))
             final_base = format_honest_nbsc_stem(
@@ -564,7 +568,7 @@ class VideoCrusher:
                 height=real_h,
                 fps=real_fps,
                 channels=real_ch,
-                movie_mode=is_movie,
+                movie_mode=is_movie_any,
             )
             final_vault = build_nbsc_vault_filename(
                 final_base,

@@ -15,7 +15,7 @@ Pure stdlib at import time (loads NumPy/SciPy/PIL lazily on demand).
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -54,6 +54,16 @@ class TapeSimConfig:
     dropout_times_sec: Optional[Tuple[float, ...]] = None
     splice_gaps_sec: Tuple[Tuple[float, float], ...] = ()
     seed: int = 1337
+    # Optional Digital Twin extensions derived from real-world v3 calibration profiles
+    freq_response_db: Optional[Tuple[Tuple[float, float], ...]] = None
+    colored_noise_db: Optional[Tuple[Tuple[float, float], ...]] = None
+    hum_spurs: Tuple[Tuple[float, float], ...] = ()
+    saturation_asym_dc: float = 0.0
+    alc_knee_level: Optional[float] = None
+    alc_attack_ms: float = 25.0
+    alc_release_ms: float = 220.0
+    speed_drift_pct_per_min: float = 0.0
+    azimuth_wander_db: float = 0.0
 
     @classmethod
     def from_profile(
@@ -80,6 +90,55 @@ class TapeSimConfig:
             dropout_times_sec=dropout_times_sec,
             splice_gaps_sec=tuple((float(a), float(b)) for a, b in splice_gaps_sec),
             seed=int(seed),
+        )
+
+    @classmethod
+    def from_calibration_profile(
+        cls,
+        profile_or_path: Any,
+        *,
+        dropouts_enabled: bool = False,
+        dropout_duration_ms: float = 15.0,
+        dropout_times_sec: Optional[Tuple[float, ...]] = None,
+        splice_gaps_sec: Sequence[Tuple[float, float]] = (),
+        seed: int = 1337,
+    ) -> "TapeSimConfig":
+        """Construct a Digital Twin `TapeSimConfig` from a v3 `SwappableDeckProfile` or JSON path."""
+        from Reely_Core.audio.deck_calibration_v3 import SwappableDeckProfile
+
+        if isinstance(profile_or_path, (str, os.PathLike)):
+            prof_v3 = SwappableDeckProfile.load_json(str(profile_or_path))
+        elif isinstance(profile_or_path, SwappableDeckProfile):
+            prof_v3 = profile_or_path
+        elif isinstance(profile_or_path, dict):
+            prof_v3 = SwappableDeckProfile.from_dict(profile_or_path)
+        else:
+            raise TypeError(f"Unsupported calibration profile object: {type(profile_or_path)!r}")
+
+        tw = prof_v3.emulator_twin
+        alc_lvl: Optional[float] = None
+        if tw.alc_knee_dbfs is not None and float(tw.alc_knee_dbfs) < -0.5:
+            alc_lvl = max(0.05, min(0.95, 10.0 ** (float(tw.alc_knee_dbfs) / 20.0)))
+
+        return cls(
+            lp_hz=max(2500.0, min(21500.0, float(tw.usable_ceiling_hz))),
+            snr_db=max(12.0, min(80.0, float(tw.snr_db))),
+            saturation_drive=max(0.0, float(tw.saturation_drive)),
+            speed_err=float(tw.speed_ratio) - 1.0,
+            wow_depth=max(0.0, float(tw.wow_depth)),
+            flutter_depth=max(0.0, float(tw.flutter_depth)),
+            dropouts_enabled=bool(dropouts_enabled),
+            dropout_duration_ms=float(dropout_duration_ms),
+            dropout_times_sec=dropout_times_sec,
+            splice_gaps_sec=tuple((float(a), float(b)) for a, b in splice_gaps_sec),
+            seed=int(seed),
+            freq_response_db=tuple((float(f), float(db)) for f, db in tw.freq_response_db),
+            colored_noise_db=tuple((float(f), float(db)) for f, db in tw.colored_noise_db),
+            hum_spurs=tuple((float(f), float(db)) for f, db in tw.hum_spurs),
+            saturation_asym_dc=float(tw.saturation_asym_dc),
+            alc_knee_level=alc_lvl,
+            speed_drift_pct_per_min=float(tw.belt_drag_pct_per_min),
+            azimuth_wander_db=float(tw.azimuth_wander_db),
         )
 
 
@@ -124,17 +183,20 @@ class _StreamingWowFlutterResampler:
 
         sr = float(self.cfg.sr)
         base_r = 1.0 + float(self.cfg.speed_err)
+        drift_per_s = (float(self.cfg.speed_drift_pct_per_min) / 100.0) / 60.0
         wow_d = float(self.cfg.wow_depth)
         wow_w = 2.0 * math.pi * float(self.cfg.wow_hz) / sr
         flt_d = float(self.cfg.flutter_depth)
         flt_w = 2.0 * math.pi * float(self.cfg.flutter_hz) / sr
-        max_step = max(0.5, base_r + abs(wow_d) + abs(flt_d) + 0.02)
+        max_step = max(0.5, base_r + abs(drift_per_s) * 120.0 + abs(wow_d) + abs(flt_d) + 0.02)
 
         chunks: List[Any] = []
         while self._read_pos < safe_limit:
             est_n = max(1, min(16384, int((safe_limit - self._read_pos) / max_step)))
             idx = np.arange(self._out_idx, self._out_idx + est_n, dtype=np.float64)
             rates = base_r + wow_d * np.sin(wow_w * idx) + flt_d * np.sin(flt_w * idx)
+            if abs(drift_per_s) > 1e-9:
+                rates = np.maximum(0.40, rates + drift_per_s * (idx / sr))
             cum = np.cumsum(rates)
             pos = self._read_pos + np.concatenate([np.zeros(1, dtype=np.float64), cum[:-1]])
             if pos[-1] >= safe_limit:
@@ -277,9 +339,24 @@ def simulate_tape_wav(
             raise ValueError(f"Expected 48 kHz 16-bit mono WAV, got ch={n_ch} sw={samp_w} sr={sr}")
 
         sos_bp = sp_signal.butter(4, [float(c.hp_hz), float(c.lp_hz)], btype="bandpass", fs=float(sr), output="sos")
-        bp_filter = _OverlapSaveBlockFilter(
-            np, lambda s: sp_signal.sosfiltfilt(sos_bp, s), core_size=16384, halo_size=4096
-        )
+        has_eq_curve = bool(c.freq_response_db and len(c.freq_response_db) >= 2)
+        if has_eq_curve:
+            eq_pts = sorted((float(f), float(db)) for f, db in c.freq_response_db)
+            eq_f_log = np.log10(np.maximum(20.0, np.asarray([p[0] for p in eq_pts], dtype=np.float64)))
+            eq_db_vals = np.clip(np.asarray([p[1] for p in eq_pts], dtype=np.float64), -24.0, 12.0)
+
+            def _apply_bp_and_eq(seg_arr: Any) -> Any:
+                y_bp = sp_signal.sosfiltfilt(sos_bp, seg_arr)
+                freqs = np.fft.rfftfreq(len(y_bp), d=1.0 / float(sr))
+                db_i = np.interp(np.log10(np.maximum(20.0, freqs)), eq_f_log, eq_db_vals, left=0.0, right=eq_db_vals[-1])
+                gain = np.power(10.0, db_i / 20.0)
+                return np.fft.irfft(np.fft.rfft(y_bp) * gain, n=len(y_bp))
+
+            bp_filter = _OverlapSaveBlockFilter(np, _apply_bp_and_eq, core_size=16384, halo_size=4096)
+        else:
+            bp_filter = _OverlapSaveBlockFilter(
+                np, lambda s: sp_signal.sosfiltfilt(sos_bp, s), core_size=16384, halo_size=4096
+            )
         resampler = _StreamingWowFlutterResampler(np, c)
 
         rng = np.random.default_rng(int(c.seed))
@@ -287,6 +364,11 @@ def simulate_tape_wav(
         noise_rms_target = float(c.ref_rms) * (10.0 ** (-float(c.snr_db) / 20.0))
         pink_alpha = 0.35
         pink_var_scale = math.sqrt((1.0 - pink_alpha * pink_alpha) / ((1.0 - pink_alpha) ** 2))
+        has_colored_noise = bool(c.colored_noise_db and len(c.colored_noise_db) >= 2)
+        if has_colored_noise:
+            cn_pts = sorted((float(f), float(db)) for f, db in c.colored_noise_db)
+            cn_f_log = np.log10(np.maximum(20.0, np.asarray([p[0] for p in cn_pts], dtype=np.float64)))
+            cn_db_vals = np.clip(np.asarray([p[1] for p in cn_pts], dtype=np.float64), -24.0, 24.0)
 
         drop_wins, splice_wins = _resolve_fault_windows(n_frames, c)
         taper_s = max(1, int(round(float(c.dropout_taper_ms) * float(sr) / 1000.0)))
@@ -308,7 +390,21 @@ def simulate_tape_wav(
                 )
 
         sat_drive = float(c.saturation_drive)
-        sat_norm = 1.0 / max(1e-6, math.tanh(sat_drive))
+        sat_asym_dc = float(c.saturation_asym_dc)
+        if abs(sat_asym_dc) > 1e-6:
+            # Normalize slope around origin with DC bias offset for even-harmonic magnetization asymmetry
+            sat_dc_off = math.tanh(max(0.05, sat_drive) * sat_asym_dc)
+            sat_norm = 0.5 / max(1e-6, math.tanh(max(0.05, sat_drive) * (1.0 + sat_asym_dc)) - sat_dc_off)
+        else:
+            sat_dc_off = 0.0
+            sat_norm = 1.0 / max(1e-6, math.tanh(sat_drive))
+
+        alc_knee = float(c.alc_knee_level) if (c.alc_knee_level is not None and float(c.alc_knee_level) > 0.02) else 0.0
+        alc_env = 0.0
+        alc_att_a = math.exp(-1.0 / max(1.0, (float(c.alc_attack_ms) * 0.001) * float(sr))) if alc_knee > 0.0 else 0.0
+        alc_rel_a = math.exp(-1.0 / max(1.0, (float(c.alc_release_ms) * 0.001) * float(sr))) if alc_knee > 0.0 else 0.0
+        az_wander_db = max(0.0, float(c.azimuth_wander_db))
+
         bp_cursor = 0
         out_samples = 0
 
@@ -316,13 +412,39 @@ def simulate_tape_wav(
             nonlocal bp_cursor, pink_prev, out_samples
             if len(blk_bp) == 0:
                 return
+            if az_wander_db > 0.1 and len(blk_bp) >= 64:
+                t_mid = (float(bp_cursor) + 0.5 * float(len(blk_bp))) / float(sr)
+                az_att_db = -0.5 * az_wander_db * (1.0 - math.sin(2.0 * math.pi * 0.075 * t_mid))
+                if az_att_db < -0.1:
+                    freqs_az = np.fft.rfftfreq(len(blk_bp), d=1.0 / float(sr))
+                    tilt = np.clip((freqs_az - 3200.0) / 8000.0, 0.0, 1.0)
+                    blk_bp = np.fft.irfft(np.fft.rfft(blk_bp) * np.power(10.0, (az_att_db * tilt) / 20.0), n=len(blk_bp))
+
             blk_drop = _apply_windows(blk_bp, bp_cursor, drop_wins, taper_s, np)
             w = rng.standard_normal(len(blk_drop))
-            ar_pink = sp_signal.lfilter([1.0 - pink_alpha], [1.0, -pink_alpha], w)
-            decay = pink_alpha ** np.arange(1, len(w) + 1, dtype=np.float64)
-            ar_pink = ar_pink + (pink_prev * pink_alpha) * decay
-            pink_prev = float(ar_pink[-1])
-            blk_noisy = blk_drop + ar_pink * (noise_rms_target * pink_var_scale)
+            if has_colored_noise and len(w) >= 32:
+                freqs_n = np.fft.rfftfreq(len(w), d=1.0 / float(sr))
+                db_n = np.interp(np.log10(np.maximum(20.0, freqs_n)), cn_f_log, cn_db_vals, left=cn_db_vals[0], right=cn_db_vals[-1])
+                sh = np.fft.irfft(np.fft.rfft(w) * np.power(10.0, db_n / 20.0), n=len(w))
+                sh_rms = float(np.sqrt(np.mean(sh * sh)))
+                if sh_rms > 1e-9:
+                    sh = sh * (1.0 / sh_rms)
+                blk_noisy = blk_drop + sh * noise_rms_target
+            else:
+                ar_pink = sp_signal.lfilter([1.0 - pink_alpha], [1.0, -pink_alpha], w)
+                decay = pink_alpha ** np.arange(1, len(w) + 1, dtype=np.float64)
+                ar_pink = ar_pink + (pink_prev * pink_alpha) * decay
+                pink_prev = float(ar_pink[-1])
+                blk_noisy = blk_drop + ar_pink * (noise_rms_target * pink_var_scale)
+
+            if c.hum_spurs:
+                idx_h = bp_cursor + np.arange(len(blk_noisy), dtype=np.float64)
+                t_h = idx_h / float(sr)
+                for f_hum, dbfs_hum in c.hum_spurs:
+                    if float(f_hum) > 1.0 and float(dbfs_hum) > -110.0:
+                        amp_h = math.sqrt(2.0) * (10.0 ** (float(dbfs_hum) / 20.0))
+                        blk_noisy = blk_noisy + amp_h * np.sin(2.0 * math.pi * float(f_hum) * t_h)
+
             # Dead-gap splices mute both carrier and tape hiss across [s0, s1)
             blk_noisy = _apply_windows(blk_noisy, bp_cursor, splice_wins, taper_s, np)
             bp_cursor += len(blk_bp)
@@ -342,8 +464,27 @@ def simulate_tape_wav(
                 if not raw:
                     break
                 x = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+                if alc_knee > 0.0:
+                    # Smooth envelope-following ALC limiter (low THD compression)
+                    g_arr = np.ones_like(x)
+                    one_att = 1.0 - alc_att_a
+                    one_rel = 1.0 - alc_rel_a
+                    env_val = alc_env
+                    for i_a in range(len(x)):
+                        ax = abs(float(x[i_a]))
+                        if ax > env_val:
+                            env_val = alc_att_a * env_val + one_att * ax
+                        else:
+                            env_val = alc_rel_a * env_val + one_rel * ax
+                        if env_val > alc_knee:
+                            g_arr[i_a] = alc_knee / max(1e-6, env_val)
+                    alc_env = env_val
+                    x = x * g_arr
                 if sat_drive > 0.05:
-                    x = np.tanh(sat_drive * x) * sat_norm
+                    if abs(sat_asym_dc) > 1e-6:
+                        x = (np.tanh(sat_drive * (x + sat_asym_dc)) - sat_dc_off) * sat_norm
+                    else:
+                        x = np.tanh(sat_drive * x) * sat_norm
                 for blk in bp_filter.push(x):
                     _process_bp_block(blk, wf_out)
             for blk in bp_filter.flush():
@@ -434,6 +575,7 @@ def run_qualification_run(
     splice_gaps_sec: Sequence[Tuple[float, float]] = (),
     throttle_cfg: Optional[AutoThrottleConfig] = None,
     max_duration_sec: Optional[float] = None,
+    tape_sim_cfg: Optional[TapeSimConfig] = None,
     seed: int = 1337,
 ) -> Dict[str, Any]:
     """Run hidden end-to-end Movie v2 qualification pipeline and export JSON + JSONL."""
@@ -441,6 +583,7 @@ def run_qualification_run(
     os.makedirs(out_dir, exist_ok=True)
     prof = profile_or_tier if isinstance(profile_or_tier, TapeProfile) else get_tape_profile(profile_or_tier)
     events_path = os.path.join(out_dir, "events.jsonl")
+    timeline_path = os.path.join(out_dir, "events_timeline.jsonl")
     clean_wav = os.path.join(out_dir, f"{prof.name.lower()}_clean.wav")
     clean_tape_wav = os.path.join(out_dir, f"{prof.name.lower()}_clean_tape.wav")
     sim_wav = os.path.join(out_dir, f"{prof.name.lower()}_sim.wav")
@@ -459,6 +602,7 @@ def run_qualification_run(
             run_tag=run_tag,
             max_duration_sec=max_duration_sec,
             collect_truths=True,
+            collect_timeline=True,
         )
 
         # Clean-tape channel baseline (matching speed/bandpass/hiss without fault bursts)
@@ -505,18 +649,35 @@ def run_qualification_run(
                 clean_tape_wav, _collect_th, enable_crt_v2=False, v2_throttle_cfg=throttle_cfg
             )
 
-        sim_stats = simulate_tape_wav(
-            clean_wav,
-            sim_wav,
-            prof,
-            dropouts_enabled=dropouts_enabled,
-            dropout_times_sec=eff_drop_times,
-            splice_gaps_sec=splice_gaps_sec,
-            seed=seed,
-            hook_logger=hooks,
-            scene=os.path.basename(clip_path),
-            run_tag=run_tag,
-        )
+        if tape_sim_cfg is not None:
+            sim_target: Union[TapeProfile, TapeSimConfig] = replace(
+                tape_sim_cfg,
+                dropouts_enabled=bool(dropouts_enabled),
+                dropout_times_sec=eff_drop_times,
+                splice_gaps_sec=tuple((float(a), float(b)) for a, b in splice_gaps_sec),
+                seed=int(seed),
+            )
+            sim_stats = simulate_tape_wav(
+                clean_wav,
+                sim_wav,
+                sim_target,
+                hook_logger=hooks,
+                scene=os.path.basename(clip_path),
+                run_tag=run_tag,
+            )
+        else:
+            sim_stats = simulate_tape_wav(
+                clean_wav,
+                sim_wav,
+                prof,
+                dropouts_enabled=dropouts_enabled,
+                dropout_times_sec=eff_drop_times,
+                splice_gaps_sec=splice_gaps_sec,
+                seed=seed,
+                hook_logger=hooks,
+                scene=os.path.basename(clip_path),
+                run_tag=run_tag,
+            )
 
         tel = TelemetryEngine(hook_logger=hooks)
         for et in enc_res.get("encoder_truths", []):
@@ -534,9 +695,16 @@ def run_qualification_run(
                 ),
             )
 
+        dec_meta_by_fi: Dict[int, Dict[str, Any]] = {}
+
+        def _collect_sim_meta(fr: Any) -> None:
+            m2 = dict(getattr(fr, "movie_v2_meta", None) or {})
+            fi_k = int(m2.get("frame_idx", getattr(fr, "frame_index", len(dec_meta_by_fi))))
+            dec_meta_by_fi[fi_k] = m2
+
         _, dec_stats = NBSCStreamDecoder.stream_decode_wav(
             sim_wav,
-            lambda _fr: None,
+            _collect_sim_meta,
             enable_crt_v2=True,
             v2_throttle_cfg=throttle_cfg,
             v2_telemetry=tel,
@@ -549,14 +717,45 @@ def run_qualification_run(
     finally:
         hooks.close()
 
+    cc = prof.codec_cfg
+    fixed_s = int(cc.vs_samples) + int(cc.hdr_samples) + int(cc.hs)
+    nom_line_s = int(cc.nom_line)
+    tot_field_s = int(cc.field_samples)
+    enc_tl = list(enc_res.get("encoder_timeline", []))
+    with open(timeline_path, "w", encoding="utf-8") as tfp:
+        for row_t in enc_tl:
+            fi_k = int(row_t["field_idx"])
+            dm = dec_meta_by_fi.get(fi_k, {})
+            crc_ok = bool(dm.get("header_crc_ok", True))
+            is_lol = bool(dm.get("loss_of_lock", False))
+            dr_n = len(dm.get("dropped_rows", ()))
+            merged = dict(row_t)
+            merged.update({
+                "profile": prof.name,
+                "fixed_overhead_samples": fixed_s,
+                "nom_line_samples": nom_line_s,
+                "field_samples": tot_field_s,
+                "header_crc_ok": crc_ok,
+                "loss_of_lock": is_lol,
+                "concealed_rows": 0 if is_lol else dr_n,
+                "unconcealed_rows": dr_n if is_lol else 0,
+                "decode_ms": float(dm.get("decode_ms", 0.0)),
+                "crt_ms": float(dm.get("crt_ms", 0.0)),
+                "throttle_level": int(dm.get("throttle_level", 0)),
+            })
+            tfp.write(json.dumps(merged) + "\n")
+
+    dirty_proj = summarize_timeline_dirty_row_projection(timeline_path, profile=prof)
     payload = {
         "profile": prof.name,
         "clip": clip_path,
-        "encode": {k: v for k, v in enc_res.items() if k != "encoder_truths"},
+        "encode": {k: v for k, v in enc_res.items() if k not in ("encoder_truths", "encoder_timeline")},
         "channel_sim": sim_stats,
         "decode": dec_stats,
         "telemetry": tel_summary,
+        "dirty_row_projection": dirty_proj,
         "events_jsonl": events_path,
+        "timeline_jsonl": timeline_path,
     }
     with open(summary_path, "w", encoding="utf-8") as fp:
         json.dump(payload, fp, indent=2)
@@ -862,9 +1061,592 @@ def run_escalation_boundary_sweep(
     return summary
 
 
+def run_vsync_ab_benchmark(
+    profiles: Sequence[str] = ("TYPE_I_FERRIC", "TYPE_II_CHROME", "TYPE_IV_METAL"),
+    out_json_path: Optional[str] = None,
+    *,
+    n_fields: int = 12,
+    seed: int = 1337,
+) -> Dict[str, Any]:
+    """Lab-only A/B benchmark comparing full-length (72-96s) V-Sync pulses:
+    (a) current (640, 780) Hz tones,
+    (b) prototype (1500, 2300) Hz tones, and
+    (c) constant-envelope 1100<->3100 Hz linear chirp + speed-scaled analytic complex matched filter.
+    Zero production wire-format modifications.
+    """
+    np, sp_signal, _ = _load_nbsc_dsp_backends()
+    from .nbsc_movie_v2 import _MovieFDMEncoderStream
+
+    sr = 48000
+    candidates = (
+        ("tones_640_780", "tone", (640.0, 780.0)),
+        ("tones_1500_2300", "tone", (1500.0, 2300.0)),
+        ("chirp_1100_3100", "chirp", (1100.0, 3100.0)),
+    )
+    rng = np.random.default_rng(int(seed))
+    results: List[Dict[str, Any]] = []
+
+    def _build_vsync_wave(kind: str, f_pair: Tuple[float, float], n_vs: int, fi: int) -> Any:
+        t_vs = np.arange(n_vs, dtype=np.float64) / float(sr)
+        win_vs = np.ones(n_vs, dtype=np.float64)
+        if n_vs > 16:
+            win_vs[:8] = np.linspace(0.2, 1.0, 8)
+            win_vs[-8:] = np.linspace(1.0, 0.2, 8)
+        if kind == "tone":
+            f_hz = float(f_pair[fi % 2])
+            return 0.78 * np.sin(2.0 * math.pi * f_hz * t_vs) * win_vs
+        f_lo, f_hi = float(f_pair[0]), float(f_pair[1])
+        f_start, f_end = (f_lo, f_hi) if (fi % 2 == 0) else (f_hi, f_lo)
+        dur = float(n_vs) / float(sr)
+        k_r = (f_end - f_start) / max(1e-6, dur)
+        phi = 2.0 * math.pi * (f_start * t_vs + 0.5 * k_r * (t_vs * t_vs))
+        return 0.78 * np.sin(phi) * win_vs
+
+    def _eval_candidate(
+        prof: TapeProfile, kind: str, f_pair: Tuple[float, float], scenario: str
+    ) -> Dict[str, Any]:
+        c = prof.codec_cfg
+        cs = prof.channel_spec
+        n_vs = int(c.vs_samples)
+        field_len = int(c.field_samples)
+
+        # Build realistic baseband stream: lead pad + n_fields alternating F0/F1 fields + tail pad
+        lead = 300
+        bb_chunks = [np.zeros(lead, dtype=np.float64)]
+        sync_p = np.concatenate([np.full(c.hs // 2, -0.92), np.full(c.hs - (c.hs // 2), +0.92)])
+        hdr_noise_template = 0.65 * np.sign(rng.standard_normal(80 * c.hdr_spb))
+        line_body_len = c.nom_line - c.hs
+
+        true_centers_in: List[int] = []
+        guard_spans_in: List[Tuple[int, int]] = []
+        cursor = lead
+        for fi in range(n_fields):
+            vs_w = _build_vsync_wave(kind, f_pair, n_vs, fi)
+            true_centers_in.append(cursor + n_vs // 2)
+            bb_chunks.append(vs_w)
+            g0 = cursor + n_vs
+            guard_spans_in.append((g0, g0 + c.hdr_guard))
+            bb_chunks.append(np.zeros(c.hdr_guard, dtype=np.float64))
+            bb_chunks.append(hdr_noise_template)
+            bb_chunks.append(np.zeros(c.hdr_guard, dtype=np.float64))
+            for li in range(c.lines_per_field):
+                bb_chunks.append(sync_p)
+                body = 0.35 * np.sin(2.0 * math.pi * (0.04 + 0.01 * ((li + fi) % 7)) * np.arange(line_body_len))
+                bb_chunks.append(body)
+            bb_chunks.append(sync_p)
+            cursor += field_len
+        bb_chunks.append(np.zeros(600, dtype=np.float64))
+        bb = np.concatenate(bb_chunks)
+
+        # Modulate to RF FDM band, pass through scenario channel, then SSB-demodulate back to baseband
+        fdm = _MovieFDMEncoderStream(
+            np,
+            pilot_hz=c.pilot_hz,
+            audio_lp_hz=c.audio_lp_hz,
+            vbb_hi_hz=c.vbb_hi_hz,
+            audio_gain=0.55,
+            sr=sr,
+        )
+        aud_bed = 0.25 * np.sin(2.0 * math.pi * 440.0 * (np.arange(len(bb)) / float(sr)))
+        rf_blocks = list(fdm.push(bb, aud_bed)) + list(fdm.flush())
+        rf = np.concatenate(rf_blocks)
+
+        # Scenario channel parameters
+        lp_hz = float(cs.lp_hz)
+        snr_db = float(cs.snr_db)
+        speed_err = float(cs.speed_err)
+        wow_d = float(cs.wow_depth)
+        flt_d = float(cs.flutter_depth)
+        speed_init = 1.0 + speed_err
+        phase_theta = 0.65
+        add_head_bump = False
+        splice_field_idx: Optional[int] = None
+
+        if scenario == "nominal_tape":
+            pass
+        elif scenario == "uncomp_speed_4pct":
+            speed_err = 0.040
+            speed_init = 1.0  # intentionally uncompensated to expose range-Doppler coupling
+        elif scenario == "comp_speed_4pct_wow":
+            speed_err = 0.040
+            speed_init = 1.040
+            wow_d = cs.wow_depth * 3.0
+            flt_d = cs.flutter_depth * 3.0
+        elif scenario == "head_bump_low_tilt":
+            add_head_bump = True
+            phase_theta = 1.570796  # 90-degree phase rotation + low-end head tilt
+        elif scenario == "lp_cliff_and_splice":
+            lp_hz = 8400.0 if prof.profile_id == 0 else (10000.0 if prof.profile_id == 1 else 10500.0)
+            snr_db = 22.0
+            splice_field_idx = max(3, n_fields // 2)
+
+        # Apply saturation -> LP/BPF -> noise -> speed+wow+flutter -> optional splice
+        sat_d = float(cs.saturation_drive)
+        rf_ch = np.tanh(sat_d * rf) / max(1e-6, math.tanh(sat_d))
+        sos_bp = sp_signal.butter(4, [35.0, lp_hz], btype="bandpass", fs=float(sr), output="sos")
+        rf_ch = sp_signal.sosfiltfilt(sos_bp, rf_ch)
+
+        if add_head_bump:
+            sos_hb_hp = sp_signal.butter(2, 240.0, btype="highpass", fs=float(sr), output="sos")
+            rf_ch = sp_signal.sosfilt(sos_hb_hp, rf_ch)
+
+        noise_sigma = 0.25 * (10.0 ** (-snr_db / 20.0))
+        rf_ch = rf_ch + rng.standard_normal(len(rf_ch)) * noise_sigma
+
+        idx_out = np.arange(len(rf_ch), dtype=np.float64)
+        rates = (1.0 + speed_err) + wow_d * np.sin(2.0 * math.pi * 1.6 * idx_out / float(sr)) + flt_d * np.sin(
+            2.0 * math.pi * 22.0 * idx_out / float(sr)
+        )
+        pos_in = np.concatenate([np.zeros(1), np.cumsum(rates[:-1])])
+        valid_mask = pos_in < float(len(rf_ch) - 2)
+        pos_in = pos_in[valid_mask]
+        i0 = np.floor(pos_in).astype(np.int64)
+        frac = pos_in - i0.astype(np.float64)
+        rf_rs = rf_ch[i0] * (1.0 - frac) + rf_ch[i0 + 1] * frac
+
+        sp0_s = -1
+        sp1_s = -1
+        if splice_field_idx is not None:
+            sp_c = int(round((true_centers_in[splice_field_idx] + n_vs // 2) / (1.0 + speed_err)))
+            sp0_s = max(0, sp_c - int(0.08 * sr))
+            sp1_s = min(len(rf_rs), sp_c + int(0.12 * sr))
+            rf_rs[sp0_s:sp1_s] *= 1e-4
+
+        # SSB complex downconvert back around speed_init * pilot_hz
+        t_rs = np.arange(len(rf_rs), dtype=np.float64) / float(sr)
+        analytic = sp_signal.hilbert(rf_rs)
+        carrier = np.exp(-1j * (2.0 * math.pi * (float(c.pilot_hz) * speed_init) * t_rs + phase_theta))
+        bb_rx_raw = np.real(analytic * carrier)
+        sos_vid_lp = sp_signal.butter(4, min(float(sr) * 0.45, float(c.vbb_hi_hz) * speed_init * 1.05), btype="lowpass", fs=float(sr), output="sos")
+        bb_rx = sp_signal.sosfiltfilt(sos_vid_lp, bb_rx_raw)
+
+        # Speed-scaled V-Sync scoring bank (Guardrail #1)
+        vs_len_s = max(32, int(round(float(n_vs) / speed_init)))
+        kern_vs = np.ones(vs_len_s, dtype=np.float64) / float(vs_len_s)
+        pad = vs_len_s
+        if kind == "chirp":
+            t_t = np.arange(vs_len_s, dtype=np.float64) / float(sr)
+            win_t = np.ones(vs_len_s, dtype=np.float64)
+            if vs_len_s > 16:
+                win_t[:8] = np.linspace(0.2, 1.0, 8)
+                win_t[-8:] = np.linspace(1.0, 0.2, 8)
+            w_sq_rev = (win_t * win_t)[::-1]
+            h_energy = max(1e-9, float(np.sum(w_sq_rev)))
+            dur_t = float(vs_len_s) / float(sr)
+            f0_s = float(f_pair[0]) * speed_init
+            f1_s = float(f_pair[1]) * speed_init
+            templates = []
+            for f_a, f_b in ((f0_s, f1_s), (f1_s, f0_s)):
+                k_t = (f_b - f_a) / max(1e-6, dur_t)
+                phi_t = 2.0 * math.pi * (f_a * t_t + 0.5 * k_t * (t_t * t_t))
+                # Reverse conjugate for Cauchy-Schwarz normalized complex matched filter
+                templates.append((win_t * np.exp(-1j * phi_t))[::-1])
+
+        eff_scale = float(len(pos_in)) / max(1.0, float(pos_in[-1]))
+        eval_indices = [
+            fi
+            for fi in range(1, n_fields - 1)
+            if sp0_s < 0 or not (sp0_s - vs_len_s <= (float(true_centers_in[fi]) * eff_scale) <= sp1_s + vs_len_s)
+        ]
+
+        detects = 0
+        confusions = 0
+        psrs: List[float] = []
+        cross_margins: List[float] = []
+        abs_errs: List[float] = []
+        signed_errs_f0: List[float] = []
+        signed_errs_f1: List[float] = []
+        guard_ring_dbs: List[float] = []
+
+        half_search = int(round(0.11 * float(field_len) / speed_init))
+        excl_half = max(8, vs_len_s // 2)
+
+        for fi in eval_indices:
+            true_c_out = float(true_centers_in[fi]) * eff_scale
+            w0 = max(0, int(round(true_c_out)) - half_search - pad)
+            w1 = min(len(bb_rx), int(round(true_c_out)) + half_search + pad)
+            seg = bb_rx[w0:w1]
+            if len(seg) < 2 * pad + 16:
+                continue
+            sl = slice(pad, len(seg) - pad)
+            t_seg = np.arange(len(seg), dtype=np.float64) / float(sr)
+
+            if kind == "tone":
+                rms_seg = np.maximum(0.004, np.sqrt(np.maximum(1e-5, np.convolve(seg * seg, kern_vs, mode="same"))))
+            else:
+                local_e = np.convolve(seg * seg, w_sq_rev, mode="same")
+                rms_seg = np.maximum(0.004 * math.sqrt(h_energy), np.sqrt(np.maximum(1e-8, h_energy * local_e)))
+
+            scores_by_f = []
+            for cand_i in (0, 1):
+                if kind == "tone":
+                    f_hz = float(f_pair[cand_i]) * speed_init
+                    mix = seg * np.exp(-1j * 2.0 * math.pi * f_hz * t_seg)
+                    env = np.abs(np.convolve(mix, kern_vs, mode="same"))
+                    sc = (env / rms_seg)[sl]
+                else:
+                    # Multiply by sqrt(2) so peak amplitude aligns with [0..1] scale (real signal on complex template -> 1/sqrt(2))
+                    env = np.abs(np.convolve(seg, templates[cand_i], mode="same")) * math.sqrt(2.0)
+                    sc = (env / rms_seg)[sl]
+                scores_by_f.append(sc)
+
+            sc_true = scores_by_f[fi % 2]
+            sc_wrong = scores_by_f[1 - (fi % 2)]
+            pk_rel = int(np.argmax(sc_true))
+            pk_val = float(sc_true[pk_rel])
+            wrong_at_pk = float(np.max(sc_wrong))
+            det_c = float(w0 + pad + pk_rel)
+            err = det_c - true_c_out
+
+            # Sidelobe floor outside +-vs_len_s//2 of peak
+            sl_mask = np.ones(len(sc_true), dtype=bool)
+            sl_mask[max(0, pk_rel - excl_half) : min(len(sc_true), pk_rel + excl_half + 1)] = False
+            sidelobe = float(np.max(sc_true[sl_mask])) if np.any(sl_mask) else 0.01
+            psr = pk_val / max(1e-4, sidelobe)
+
+            is_right_field = pk_val > wrong_at_pk
+            is_locked = pk_val >= 0.40 and abs(err) <= float(vs_len_s // 2)
+            if is_locked and is_right_field:
+                detects += 1
+            if not is_right_field:
+                confusions += 1
+            psrs.append(psr)
+            cross_margins.append(pk_val - wrong_at_pk)
+            abs_errs.append(abs(err))
+            if fi % 2 == 0:
+                signed_errs_f0.append(err)
+            else:
+                signed_errs_f1.append(err)
+
+            g0_in, g1_in = guard_spans_in[fi]
+            g0_o = max(0, int(round(g0_in * eff_scale)) + 1)
+            g1_o = min(len(bb_rx), int(round(g1_in * eff_scale)) - 1)
+            if g1_o > g0_o:
+                g_rms = float(np.sqrt(np.mean(bb_rx[g0_o:g1_o] ** 2)))
+                guard_ring_dbs.append(20.0 * math.log10(max(1e-6, g_rms / 0.50)))
+
+        n_ev = max(1, len(eval_indices))
+        f0_m = float(np.mean(signed_errs_f0)) if signed_errs_f0 else 0.0
+        f1_m = float(np.mean(signed_errs_f1)) if signed_errs_f1 else 0.0
+        return {
+            "detect_rate_pct": round(100.0 * float(detects) / float(n_ev), 2),
+            "field_confusion_pct": round(100.0 * float(confusions) / float(n_ev), 2),
+            "psr_mean": round(float(np.mean(psrs)) if psrs else 0.0, 3),
+            "cross_margin_mean": round(float(np.mean(cross_margins)) if cross_margins else 0.0, 4),
+            "timing_mae_samples": round(float(np.mean(abs_errs)) if abs_errs else 0.0, 3),
+            "timing_f0_f1_skew_samples": round(abs(f0_m - f1_m), 3),
+            "header_guard_ringing_db": round(float(np.mean(guard_ring_dbs)) if guard_ring_dbs else -99.0, 2),
+        }
+
+    scenarios = (
+        "nominal_tape",
+        "uncomp_speed_4pct",
+        "comp_speed_4pct_wow",
+        "head_bump_low_tilt",
+        "lp_cliff_and_splice",
+    )
+    for pname in profiles:
+        prof = get_tape_profile(pname)
+        for scen in scenarios:
+            row_sc: Dict[str, Any] = {
+                "profile": prof.name,
+                "vs_samples": int(prof.codec_cfg.vs_samples),
+                "scenario": scen,
+                "candidates": {},
+            }
+            for cname, kind, f_pair in candidates:
+                row_sc["candidates"][cname] = _eval_candidate(prof, kind, f_pair, scen)
+            results.append(row_sc)
+
+    out_payload = {"schema": "vsync_ab_v1", "rows": results}
+    if out_json_path:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json_path)), exist_ok=True)
+        with open(out_json_path, "w", encoding="utf-8") as fp:
+            json.dump(out_payload, fp, indent=2)
+    return out_payload
+
+
+def _load_timeline_rows(jsonl_path: str) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if not os.path.isfile(jsonl_path):
+        return rows
+    with open(jsonl_path, "r", encoding="utf-8") as fp:
+        for ln in fp:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                rows.append(json.loads(s))
+            except Exception:
+                continue
+    return rows
+
+
+def summarize_timeline_dirty_row_projection(
+    jsonl_path: str,
+    *,
+    profile: Optional[TapeProfile] = None,
+) -> Dict[str, Any]:
+    """Compute theoretical variable-length dirty-row packing FPS from `events_timeline.jsonl`."""
+    rows = _load_timeline_rows(jsonl_path)
+    if not rows:
+        return {
+            "fields": 0,
+            "baseline_fps": 0.0,
+            "projected_mean_fps": 0.0,
+            "projected_p50_fps": 0.0,
+            "projected_p90_fps": 0.0,
+            "mean_active_lines": 0.0,
+            "line_savings_pct": 0.0,
+        }
+
+    first = rows[0]
+    prof_obj = profile if profile is not None else get_tape_profile(str(first.get("profile", "type_i")))
+    cc = prof_obj.codec_cfg
+    sr = float(cc.sr)
+    fixed_s = int(first.get("fixed_overhead_samples", int(cc.vs_samples) + int(cc.hdr_samples) + int(cc.hs)))
+    nom_line = int(first.get("nom_line_samples", int(cc.nom_line)))
+    base_lines = int(cc.lines_per_field)
+    base_samples = fixed_s + base_lines * nom_line
+    base_fps = sr / float(max(1, base_samples))
+
+    proj_fps_list: List[float] = []
+    act_lines_list: List[int] = []
+    for r in rows:
+        f_rows = max(0, min(int(cc.grid_rows) - 1, int(r.get("frozen_rows", 0))))
+        if bool(r.get("scene_cut", False)):
+            act_bands = int(cc.grid_rows)
+        else:
+            act_bands = max(1, int(cc.grid_rows) - f_rows)
+        act_lines = max(10, min(base_lines, int(round((float(act_bands) / float(cc.grid_rows)) * float(base_lines)))))
+        samp = fixed_s + act_lines * nom_line
+        proj_fps_list.append(sr / float(max(1, samp)))
+        act_lines_list.append(act_lines)
+
+    proj_sorted = sorted(proj_fps_list)
+    n = len(proj_sorted)
+    mean_lines = sum(act_lines_list) / float(n)
+    total_time_s = sum((fixed_s + al * nom_line) / sr for al in act_lines_list)
+    eff_mean_fps = float(n) / max(1e-6, total_time_s)
+    return {
+        "fields": n,
+        "profile": prof_obj.name,
+        "baseline_fps": round(base_fps, 3),
+        "projected_mean_fps": round(eff_mean_fps, 3),
+        "projected_p50_fps": round(proj_sorted[n // 2], 3),
+        "projected_p90_fps": round(proj_sorted[min(n - 1, int(0.90 * (n - 1)))], 3),
+        "mean_active_lines": round(mean_lines, 2),
+        "line_savings_pct": round(100.0 * (1.0 - mean_lines / float(max(1, base_lines))), 2),
+    }
+
+
+def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
+    """Render a stacked 4-track ms-accurate PIL PNG graph from `events_timeline.jsonl`."""
+    _np, _, _ = _load_nbsc_dsp_backends()
+    from PIL import Image, ImageDraw
+
+    rows = _load_timeline_rows(jsonl_path)
+    if not rows:
+        raise ValueError(f"Empty or missing timeline JSONL: {jsonl_path}")
+
+    proj = summarize_timeline_dirty_row_projection(jsonl_path)
+    W, H = 1400, 920
+    ML, MR, MT, MB = 92, 28, 46, 36
+    PW = W - ML - MR
+    bg = (14, 15, 20)
+    panel_bg = (22, 24, 32)
+    grid_c = (44, 48, 62)
+    txt_c = (232, 234, 242)
+    muted_c = (152, 158, 178)
+
+    im = Image.new("RGB", (W, H), bg)
+    draw = ImageDraw.Draw(im)
+
+    t0_min = float(rows[0].get("t_start_ms", 0.0))
+    t1_max = max(t0_min + 100.0, float(rows[-1].get("t_end_ms", t0_min + 1000.0)))
+    span_ms = max(100.0, t1_max - t0_min)
+
+    def _tx(t_ms: float) -> int:
+        u = max(0.0, min(1.0, (float(t_ms) - t0_min) / span_ms))
+        return int(round(ML + u * float(PW)))
+
+    title = (
+        f"NBSC+ Movie v2 Timeline ({proj.get('profile', 'UNKNOWN')} | "
+        f"{len(rows)} fields | {(t1_max - t0_min) / 1000.0:.2f}s | "
+        f"Dirty-Row Projection: {proj['projected_mean_fps']:.2f} vs {proj['baseline_fps']:.2f} FPS, "
+        f"-{proj['line_savings_pct']:.1f}% lines)"
+    )
+    draw.text((ML, 14), title, fill=txt_c)
+
+    # 4 vertical tracks sharing the synchronized ms x-axis
+    tracks = [
+        ("1. FPS & Cadence", MT, MT + 175),
+        ("2. Weave / Mode", MT + 195, MT + 345),
+        ("3. Motion & 48-Tile Strip", MT + 365, MT + 625),
+        ("4. Audio LP & Health", MT + 645, H - MB - 16),
+    ]
+    for label_t, y0, y1 in tracks:
+        draw.rectangle([ML, y0, W - MR, y1], fill=panel_bg, outline=grid_c, width=1)
+        draw.text((10, y0 + 6), label_t, fill=txt_c)
+
+    # Vertical grid ticks in seconds
+    tot_s = span_ms / 1000.0
+    step_s = 1.0 if tot_s <= 12.0 else (2.0 if tot_s <= 26.0 else 5.0)
+    t_tick = 0.0
+    while t_tick <= tot_s + 1e-6:
+        gx = _tx(t0_min + t_tick * 1000.0)
+        for _lbl, y0, y1 in tracks:
+            draw.line([gx, y0, gx, y1], fill=grid_c, width=1)
+        draw.text((max(ML, gx - 10), H - MB - 10), f"{t_tick:.0f}s", fill=muted_c)
+        t_tick += step_s
+
+    # Track 1: Instantaneous FPS (cyan), projected dirty-row FPS (green dashed/line), baseline FPS
+    t1_y0, t1_y1 = tracks[0][1] + 10, tracks[0][2] - 12
+    max_fps_y = max(14.0, proj["projected_p90_fps"] * 1.15)
+    base_fps_val = float(proj["baseline_fps"] or 4.974)
+    by = int(round(t1_y1 - min(1.0, base_fps_val / max_fps_y) * float(t1_y1 - t1_y0)))
+    draw.line([ML, by, W - MR, by], fill=(120, 130, 160), width=1)
+    draw.text((12, t1_y0 + 14), f"Nom {base_fps_val:.2f}", fill=muted_c)
+    draw.text((12, t1_y0 + 28), f"Proj {proj['projected_mean_fps']:.2f}", fill=(74, 222, 128))
+
+    cc_prof = get_tape_profile(str(proj.get("profile", "type_i"))).codec_cfg
+    fixed_s = int(rows[0].get("fixed_overhead_samples", int(cc_prof.vs_samples) + int(cc_prof.hdr_samples) + int(cc_prof.hs)))
+    nom_line_s = int(rows[0].get("nom_line_samples", int(cc_prof.nom_line)))
+    base_lines_n = int(cc_prof.lines_per_field)
+
+    pts_fps: List[Tuple[int, int]] = []
+    pts_proj: List[Tuple[int, int]] = []
+    for r in rows:
+        cx = _tx(0.5 * (float(r["t_start_ms"]) + float(r["t_end_ms"])))
+        fy = int(round(t1_y1 - min(1.0, float(r.get("inst_fps", base_fps_val)) / max_fps_y) * float(t1_y1 - t1_y0)))
+        pts_fps.append((cx, fy))
+        f_rows = max(0, min(int(cc_prof.grid_rows) - 1, int(r.get("frozen_rows", 0))))
+        act_b = int(cc_prof.grid_rows) if r.get("scene_cut") else max(1, int(cc_prof.grid_rows) - f_rows)
+        act_l = max(10, min(base_lines_n, int(round((float(act_b) / float(cc_prof.grid_rows)) * float(base_lines_n)))))
+        p_fps = float(cc_prof.sr) / float(max(1, fixed_s + act_l * nom_line_s))
+        py = int(round(t1_y1 - min(1.0, p_fps / max_fps_y) * float(t1_y1 - t1_y0)))
+        pts_proj.append((cx, py))
+    if len(pts_proj) >= 2:
+        draw.line(pts_proj, fill=(74, 222, 128), width=2)
+    if len(pts_fps) >= 2:
+        draw.line(pts_fps, fill=(34, 211, 238), width=2)
+
+    # Track 2: Weave & Mode Ribbon + Scene Cuts
+    t2_y0, t2_y1 = tracks[1][1] + 22, tracks[1][2] - 28
+    draw.text((12, t2_y0), "Cut/Full=Red", fill=(248, 113, 113))
+    draw.text((12, t2_y0 + 14), "Part+W=Amber", fill=(251, 191, 36))
+    draw.text((12, t2_y0 + 28), "Part/Prog=Blue", fill=(96, 165, 250))
+    draw.text((12, t2_y0 + 42), "Hold=Emerald", fill=(52, 211, 153))
+    for r in rows:
+        x0 = _tx(float(r["t_start_ms"]))
+        x1 = max(x0 + 1, _tx(float(r["t_end_ms"])))
+        fm = int(r.get("frame_mode", 0))
+        wf_v = int(r.get("weave_flag", 0))
+        if r.get("scene_cut") or fm == 0:
+            col = (220, 68, 68)
+        elif fm == 3:
+            col = (40, 185, 130)
+        elif wf_v == 1:
+            col = (234, 170, 38)
+        else:
+            col = (72, 145, 236)
+        draw.rectangle([x0, t2_y0, x1, t2_y1], fill=col)
+        if r.get("scene_cut"):
+            draw.line([x0, tracks[1][1], x0, tracks[1][2]], fill=(255, 255, 255), width=2)
+
+    # Track 3: Motion (frame_mad / p90_tile_mad) + 48-Row Tile Bitmap Strip
+    t3_top = tracks[2][1] + 8
+    t3_mid = tracks[2][1] + 108
+    t3_strip0 = tracks[2][1] + 116
+    t3_strip1 = tracks[2][2] - 8
+    draw.text((12, t3_top + 12), "MAD (Yel)", fill=(250, 204, 21))
+    draw.text((12, t3_top + 26), "P90 (Org)", fill=(251, 146, 60))
+    draw.text((12, t3_strip0 + 28), "48 Tiles", fill=muted_c)
+    draw.text((12, t3_strip0 + 42), "(Active)", fill=(56, 189, 248))
+
+    pts_mad: List[Tuple[int, int]] = []
+    pts_p90: List[Tuple[int, int]] = []
+    pts_frz: List[Tuple[int, int]] = []
+    strip_h = max(48, t3_strip1 - t3_strip0)
+    for r in rows:
+        x0 = _tx(float(r["t_start_ms"]))
+        x1 = max(x0 + 1, _tx(float(r["t_end_ms"])))
+        cx = (x0 + x1) // 2
+        mad_v = min(1.0, float(r.get("frame_mad", 0.0)) / 0.30)
+        p90_v = min(1.0, float(r.get("p90_tile_mad", 0.0)) / 0.45)
+        frz_v = min(1.0, float(r.get("frozen_tiles", 0)) / 48.0)
+        pts_mad.append((cx, int(round(t3_mid - mad_v * float(t3_mid - t3_top)))))
+        pts_p90.append((cx, int(round(t3_mid - p90_v * float(t3_mid - t3_top)))))
+        pts_frz.append((cx, int(round(t3_mid - frz_v * float(t3_mid - t3_top)))))
+
+        bm_hex = str(r.get("bitmap_48_hex", "ffffffffffff"))
+        try:
+            bm_b = bytes.fromhex(bm_hex)
+        except Exception:
+            bm_b = b"\xff" * 6
+        for t_i in range(48):
+            bit_on = bool(bm_b[t_i // 8] & (1 << (7 - (t_i % 8)))) if len(bm_b) >= 6 else True
+            sy0 = t3_strip0 + (t_i * strip_h) // 48
+            sy1 = max(sy0 + 1, t3_strip0 + ((t_i + 1) * strip_h) // 48)
+            scol = (56, 189, 248) if bit_on else (28, 34, 46)
+            draw.rectangle([x0, sy0, x1, sy1], fill=scol)
+
+    if len(pts_frz) >= 2:
+        draw.line(pts_frz, fill=(148, 163, 184), width=1)
+    if len(pts_p90) >= 2:
+        draw.line(pts_p90, fill=(251, 146, 60), width=1)
+    if len(pts_mad) >= 2:
+        draw.line(pts_mad, fill=(250, 204, 21), width=2)
+
+    # Track 4: Audio LP Cutoff (green), Latency ms (purple), CRC/DOC/LOL markers
+    t4_y0, t4_y1 = tracks[3][1] + 10, tracks[3][2] - 28
+    t4_crc0, t4_crc1 = tracks[3][2] - 22, tracks[3][2] - 6
+    max_fc = max(3600.0, float(cc_prof.audio_lp_hz))
+    draw.text((12, t4_y0 + 6), f"AudLP<={max_fc:.0f}", fill=(74, 222, 128))
+    draw.text((12, t4_y0 + 20), "Lat ms(Pur)", fill=(192, 132, 252))
+    draw.text((12, t4_crc0), "CRC/DOC", fill=muted_c)
+
+    pts_aud: List[Tuple[int, int]] = []
+    pts_lat: List[Tuple[int, int]] = []
+    for r in rows:
+        x0 = _tx(float(r["t_start_ms"]))
+        x1 = max(x0 + 1, _tx(float(r["t_end_ms"])))
+        cx = (x0 + x1) // 2
+        afc = min(1.0, max(0.0, float(r.get("audio_cutoff_hz", max_fc)) / max_fc))
+        lat = min(1.0, (float(r.get("decode_ms", 0.0)) + float(r.get("crt_ms", 0.0))) / 80.0)
+        pts_aud.append((cx, int(round(t4_y1 - afc * float(t4_y1 - t4_y0)))))
+        pts_lat.append((cx, int(round(t4_y1 - lat * float(t4_y1 - t4_y0)))))
+
+        crc_ok = bool(r.get("header_crc_ok", True))
+        is_lol = bool(r.get("loss_of_lock", False))
+        conc = int(r.get("concealed_rows", 0))
+        if (not crc_ok) or is_lol:
+            hcol = (239, 68, 68)
+        elif conc > 0:
+            hcol = (245, 158, 11)
+        else:
+            hcol = (34, 197, 94)
+        draw.rectangle([x0, t4_crc0, x1, t4_crc1], fill=hcol)
+
+    if len(pts_aud) >= 2:
+        draw.line(pts_aud, fill=(74, 222, 128), width=2)
+    if len(pts_lat) >= 2:
+        draw.line(pts_lat, fill=(192, 132, 252), width=2)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_png_path)), exist_ok=True)
+    im.save(out_png_path, format="PNG")
+    return {
+        "ok": True,
+        "png_path": out_png_path,
+        "fields": len(rows),
+        "duration_ms": round(t1_max - t0_min, 2),
+        "dirty_row_projection": proj,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hidden NBSC+ Movie Mode v2 Qualification Lab CLI")
-    parser.add_argument("clip", help="Input media path")
+    parser.add_argument("clip", nargs="?", default="", help="Input media path")
     parser.add_argument("--profile", default="type_i", help="type_i | type_ii | type_iv | worn_portable")
     parser.add_argument("--out-dir", default="movie_v2_qual_out", help="Output directory")
     parser.add_argument("--weave", type=int, default=0, help="Stream weave_pattern (0..3)")
@@ -872,7 +1654,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--splice", nargs=2, type=float, metavar=("T0", "T1"), help="Inject dead-gap splice (sec)")
     parser.add_argument("--pi-stress", type=float, default=0.0, help="Simulated slowdown factor under 111 ms budget")
     parser.add_argument("--escalate", action="store_true", help="Run escalation stress-boundary sweep")
+    parser.add_argument("--from-calibration", default="", help="Path to SwappableDeckProfile v3 JSON for Digital Twin simulation")
+    parser.add_argument("--vsync-ab", action="store_true", help="Run lab-only V-Sync A/B benchmark")
+    parser.add_argument("--plot-timeline", default="", help="Render 4-track PNG graph from existing events_timeline.jsonl (or auto-plot after run)")
+    parser.add_argument("--timeline-png", default="", help="Optional output PNG path when using --plot-timeline")
     args = parser.parse_args(argv)
+
+    if args.plot_timeline and not args.clip:
+        png_out = args.timeline_png or os.path.join(args.out_dir, "timeline_graph.png")
+        rep_p = render_timeline_graph(args.plot_timeline, png_out)
+        print(json.dumps(rep_p, indent=2))
+        return 0
+
+    if args.vsync_ab:
+        out_p = os.path.join(args.out_dir, "vsync_ab_table.json")
+        rep_v = run_vsync_ab_benchmark(out_json_path=out_p)
+        print(json.dumps(rep_v, indent=2))
+        return 0
+
+    if not args.clip:
+        parser.error("clip argument is required unless --vsync-ab or --plot-timeline is specified")
+
+    twin_cfg = TapeSimConfig.from_calibration_profile(args.from_calibration) if args.from_calibration else None
 
     if args.escalate:
         rep_e = run_escalation_boundary_sweep(args.clip, args.profile, args.out_dir)
@@ -893,8 +1696,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dropouts_enabled=bool(args.dropouts),
         splice_gaps_sec=splices,
         throttle_cfg=th_cfg,
+        tape_sim_cfg=twin_cfg,
     )
-    print(json.dumps({"decode": rep["decode"], "telemetry_taxonomy": rep["telemetry"]["taxonomy_unit_counts"]}, indent=2))
+    if args.plot_timeline:
+        png_out = args.timeline_png or os.path.join(args.out_dir, "timeline_graph.png")
+        rep["timeline_plot"] = render_timeline_graph(rep["timeline_jsonl"], png_out)
+    print(
+        json.dumps(
+            {
+                "decode": rep["decode"],
+                "telemetry_taxonomy": rep["telemetry"]["taxonomy_unit_counts"],
+                "dirty_row_projection": rep.get("dirty_row_projection"),
+                "timeline_jsonl": rep.get("timeline_jsonl"),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
