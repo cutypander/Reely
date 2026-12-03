@@ -64,6 +64,52 @@ AUDIO_CODE_MOVIE_FDM: int = 7
 MOVIE_AUDIO_4K: int = 0
 MOVIE_AUDIO_4K_GUARDED: int = 1
 MOVIE_AUDIO_5K: int = 2
+MOVIE_AUDIO_V2: int = 3
+
+MOVIE_V2_WEAVE_HORIZONTAL_2P: int = 0
+MOVIE_V2_WEAVE_PROGRESSIVE: int = 1
+MOVIE_V2_WEAVE_QUINCUNX: int = 2
+MOVIE_V2_WEAVE_4PHASE: int = 3
+
+MOVIE_V2_WEAVE_LABELS: Dict[int, str] = {
+    MOVIE_V2_WEAVE_HORIZONTAL_2P: "Horizontal 2-Phase",
+    MOVIE_V2_WEAVE_PROGRESSIVE: "Progressive",
+    MOVIE_V2_WEAVE_QUINCUNX: "Quincunx",
+    MOVIE_V2_WEAVE_4PHASE: "4-Phase",
+}
+
+MOVIE_V2_PROFILE_LABELS: Dict[int, str] = {
+    0: "Type I Ferric",
+    1: "Type II Chrome",
+    2: "Type IV Metal",
+}
+
+# profile_id -> (field_samples, vs_samples, hdr_samples, nom_line, act_y, act_c)
+MOVIE_V2_PROFILE_GEOM: Dict[int, Tuple[int, int, int, int, int, int]] = {
+    0: (9650, 96, 424, 152, 120, 12),   # TYPE_I_FERRIC  (4.974093 fps)
+    1: (6248, 80, 340, 97, 72, 9),      # TYPE_II_CHROME (7.682458 fps)
+    2: (5260, 72, 260, 82, 58, 8),      # TYPE_IV_METAL  (9.125475 fps)
+}
+
+
+def pack_movie_v2_n_tiles(profile_id: int, weave_pattern: int = 0) -> int:
+    """Pack `(profile_id 0..2, weave_pattern 0..3)` into 4-bit `n_tiles` (`1..15`)."""
+    pid = int(profile_id)
+    wp = int(weave_pattern)
+    if not (0 <= pid <= 2):
+        raise ValueError(f"Movie Mode v2 profile_id must be in 0..2, got {profile_id!r}")
+    if not (0 <= wp <= 3):
+        raise ValueError(f"Movie Mode v2 weave_pattern must be in 0..3, got {weave_pattern!r}")
+    return (wp << 2) | (pid + 1)
+
+
+def unpack_movie_v2_n_tiles(n_tiles: int) -> Tuple[int, int]:
+    """Unpack Movie Mode v2 `n_tiles` nibble into `(profile_id, weave_pattern)`."""
+    raw = int(n_tiles) & 0x0F
+    p_code = raw & 0x03
+    if p_code not in (1, 2, 3):
+        raise ValueError(f"Invalid packed Movie Mode v2 n_tiles={n_tiles!r} (profile_code={p_code})")
+    return (p_code - 1), ((raw >> 2) & 0x03)
 
 MOVIE_AUDIO_ORDER: Tuple[str, ...] = ("fdm_4k", "fdm_4k_guarded", "fdm_5k")
 MOVIE_AUDIO_DEFAULT: str = "fdm_4k_guarded"
@@ -751,11 +797,15 @@ class NBSCStreamHeader:
 
     @property
     def output_width(self) -> int:
+        if self.is_movie_mode_v2:
+            return int(self.width)
         return int(self.width) * (2 if self.movie_mode else 1)
 
     def movie_dar_height(self, restore_dar: bool = True) -> int:
         """Compute restored display height from Movie Mode DAR (`160x60 -> 160x90 / 160x120 / 160x68`)."""
         h_tx = int(self.height)
+        if self.is_movie_mode_v2:
+            return h_tx
         if not self.movie_mode or not restore_dar:
             return h_tx
         out_w = self.output_width
@@ -790,6 +840,18 @@ class NBSCStreamHeader:
     @property
     def is_movie_fdm(self) -> bool:
         return bool(self.movie_mode and int(self.audio_code) == AUDIO_CODE_MOVIE_FDM)
+
+    @property
+    def is_movie_mode_v2(self) -> bool:
+        return bool(self.is_movie_fdm and int(self.vbi_mod_mode) == MOVIE_AUDIO_V2)
+
+    @property
+    def movie_v2_profile_id(self) -> int:
+        return unpack_movie_v2_n_tiles(self.n_tiles)[0] if self.is_movie_mode_v2 else 0
+
+    @property
+    def movie_v2_weave_pattern(self) -> int:
+        return unpack_movie_v2_n_tiles(self.n_tiles)[1] if self.is_movie_mode_v2 else 0
 
     @property
     def movie_fdm_code(self) -> int:
@@ -828,6 +890,9 @@ class NBSCStreamHeader:
 
     @property
     def audio_label(self) -> str:
+        if self.is_movie_mode_v2:
+            prof_name = MOVIE_V2_PROFILE_LABELS.get(self.movie_v2_profile_id, "Type I Ferric")
+            return f"Movie v2 FDM ({prof_name})"
         if self.is_movie_fdm:
             return f"FDM {self.movie_fdm_params['label']}"
         meta = AUDIO_CODE_META.get(int(self.audio_code), AUDIO_CODE_META[AUDIO_CODE_NONE])
@@ -968,10 +1033,15 @@ class NBSCStreamHeader:
             return False
         if self.channels not in (1, 2):
             return False
-        if not (1 <= self.n_tiles <= 8) or (self.width % self.n_tiles) != 0:
-            return False
-        if (self.width // self.n_tiles) < 4:
-            return False
+        if self.is_movie_mode_v2:
+            p_code = int(self.n_tiles) & 0x03
+            if not (1 <= int(self.n_tiles) <= 15) or p_code not in (1, 2, 3):
+                return False
+        else:
+            if not (1 <= self.n_tiles <= 8) or (self.width % self.n_tiles) != 0:
+                return False
+            if (self.width // self.n_tiles) < 4:
+                return False
         if self.chroma_div not in (2, 4):
             return False
         if not (1 <= self.spp_y <= 6) or not (1 <= self.spp_c <= 6):
@@ -990,6 +1060,26 @@ class NBSCStreamHeader:
         return True
 
     def derived_geometry(self, sample_rate: int = SAMPLE_RATE) -> NBSCGeometry:
+        if self.is_movie_mode_v2:
+            field_samps, _vs_s, hdr_s, nom_l, act_y, act_c = MOVIE_V2_PROFILE_GEOM.get(
+                self.movie_v2_profile_id, MOVIE_V2_PROFILE_GEOM[0]
+            )
+            lines_per_field_ch = max(1, self.height // max(1, self.interlace))
+            return NBSCGeometry(
+                width=int(self.width),
+                height=int(self.height),
+                n_tiles=1,
+                tw=int(self.width),
+                cw=16,
+                act_y=int(act_y),
+                act_c=int(act_c),
+                nom_line=int(nom_l),
+                lines_per_field_ch=lines_per_field_ch,
+                sub_per_field_ch=lines_per_field_ch,
+                nom_payload_span=int(field_samps),
+                vitc_gap=0,
+                movie_preframe_samples=int(hdr_s),
+            )
         tw = self.width // self.n_tiles
         cw = max(2, tw // self.chroma_div)
         act_y = tw * self.spp_y
@@ -1056,6 +1146,8 @@ class NBSCStreamHeader:
         Newly encoded VBI streams already reserve >=24 guard samples via `solve_realtime_nbsc_fps`,
         while pre-patch Vault WAVs retain their exact historical `nom_payload_span` / `sr/fps` slot.
         """
+        if self.is_movie_mode_v2:
+            return int(MOVIE_V2_PROFILE_GEOM.get(self.movie_v2_profile_id, MOVIE_V2_PROFILE_GEOM[0])[0])
         geom = self.derived_geometry(sample_rate=sample_rate)
         if self.has_audio:
             return max(geom.nom_payload_span, int(round(float(sample_rate) / max(0.25, float(self.fps)))))
@@ -1067,6 +1159,8 @@ class NBSCStreamHeader:
         for 1:1 real-time A/V streams (zero 0.01-FPS drift), or `self.fps` for
         slow-time archival streams (`nom_payload_span > sr / fps`).
         """
+        if self.is_movie_mode_v2:
+            return float(sample_rate) / float(max(1, self.exact_field_slot_samples(sample_rate=sample_rate)))
         if self.has_audio:
             geom = self.derived_geometry(sample_rate=sample_rate)
             rt_slot = int(round(float(sample_rate) / max(0.25, float(self.fps))))
@@ -1123,7 +1217,7 @@ class NBSCStreamHeader:
         aud_str = f" | {self.audio_label}" if self.has_audio else ""
         vbi_str = f" | VBI {self.vbi_mod_label}" if self.has_vbi_data else ""
         vis_str = " | Vision" if self.vision_vbi else ""
-        mov_str = " | MovieMode" if self.movie_mode else ""
+        mov_str = " | MovieMode v2" if self.is_movie_mode_v2 else (" | MovieMode" if self.movie_mode else "")
         return (
             f"{self.display_width}x{self.display_height} @ {self.fps:g} FPS "
             f"({self.interlace}:1 {ch_str} {col_str}{pal_str} [{self.aspect_label}]{rot_str}{aud_str}{vbi_str}{vis_str}{mov_str})"
@@ -1620,6 +1714,9 @@ class NBSCVideoFrame:
     capture_ts: float
     vitc_recovered: bool = False
     audio_pcm_48k: bytes = b""
+    weave_pattern: int = 0
+    weave_flag: int = 0
+    movie_v2_meta: Optional[Dict[str, Any]] = None
 
 
 @dataclass

@@ -1448,6 +1448,7 @@ class CassetteGUIBridge:
         movie_detail_ch2: bool = False,
         movie_res_mode: str = "auto",
         movie_audio_mode: str = "fdm_4k_guarded",
+        movie_mode_v2: bool = False,
     ) -> None:
         """Encode any video or still image to NBSC / NBSC+ analog cassette WAV."""
         if not video_path or not os.path.isfile(video_path):
@@ -1533,6 +1534,7 @@ class CassetteGUIBridge:
                 movie_detail_ch2=eff_movie_ch2,
                 movie_res_mode=str(movie_res_mode or "auto"),
                 movie_audio_mode=str(movie_audio_mode or "fdm_4k_guarded"),
+                movie_mode_v2=bool(movie_mode_v2),
             )
             real_w = int(meta.get("width", init_w))
             real_out_w = int(meta.get("output_width", (real_w * 2) if is_movie else real_w))

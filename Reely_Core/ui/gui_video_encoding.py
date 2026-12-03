@@ -2594,6 +2594,14 @@ def build_tk_video_encoding_page(
         variable=movie_mode_var,
     )
     movie_mode_chk_tk.pack(side="left", padx=(0, 12))
+    movie_mode_v2_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_mode_v2", False)))
+    movie_mode_v2_chk_tk = ttk.Checkbutton(
+        row_movie,
+        text="Movie Mode v2",
+        style="Sub.TCheckbutton",
+        variable=movie_mode_v2_var,
+    )
+    movie_mode_v2_chk_tk.pack(side="left", padx=(0, 12))
     movie_ch2_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_detail_ch2", False)))
     movie_ch2_chk_tk = ttk.Checkbutton(
         row_movie,
@@ -2816,6 +2824,7 @@ def build_tk_video_encoding_page(
                 "override_empirical_limits": bool(state["override"]),
                 "max_duration_sec": _safe_tk_int(max_dur_var, 0),
                 "movie_mode": bool(movie_mode_var.get()),
+                "movie_mode_v2": bool(movie_mode_v2_var.get()),
                 "movie_detail_ch2": bool(movie_ch2_var.get()),
                 "movie_res_mode": str(state["movie_res_mode"]),
                 "movie_restore_dar": bool(movie_restore_dar_var.get()),
@@ -3061,6 +3070,7 @@ def build_tk_video_encoding_page(
         autocrop_var.set(bool(defs["auto_crop_black_bars"]))
         autorot_var.set(bool(defs["auto_rotate_vertical"]))
         movie_mode_var.set(bool(defs["movie_mode"]))
+        movie_mode_v2_var.set(bool(defs.get("movie_mode_v2", False)))
         movie_ch2_var.set(bool(defs["movie_detail_ch2"]))
         state["movie_res_mode"] = str(defs.get("movie_res_mode", "auto") or "auto")
         if state["movie_res_mode"] not in MOVIE_RES_ORDER:
@@ -3201,9 +3211,22 @@ def build_tk_video_encoding_page(
         if is_on:
             state["syncing"] = True
             try:
+                movie_mode_v2_var.set(False)
                 autocrop_var.set(True)
                 if not was_on and not state["override"] and _safe_tk_int(porch_var, 6) < 5:
                     porch_var.set(5)
+            finally:
+                state["syncing"] = False
+        _update_policy_ui(repopulate=True)
+
+    def _on_tk_movie_mode_v2_changed(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        if bool(movie_mode_v2_var.get()):
+            state["syncing"] = True
+            try:
+                movie_mode_var.set(False)
+                state["prev_movie_mode"] = False
             finally:
                 state["syncing"] = False
         _update_policy_ui(repopulate=True)
@@ -3425,6 +3448,7 @@ def build_tk_video_encoding_page(
     autocrop_var.trace_add("write", _on_tk_autocrop_changed)
     autorot_var.trace_add("write", _on_tk_param_change)
     movie_mode_var.trace_add("write", _on_tk_movie_mode_changed)
+    movie_mode_v2_var.trace_add("write", _on_tk_movie_mode_v2_changed)
     movie_ch2_var.trace_add("write", _on_tk_param_repop)
     movie_restore_dar_var.trace_add("write", _on_tk_param_change)
     movie_res_combo.bind("<<ComboboxSelected>>", _on_tk_movie_res)
@@ -3482,6 +3506,7 @@ def build_tk_video_encoding_page(
             movie_detail_ch2=bool(movie_mode_var.get() and movie_ch2_var.get()),
             movie_res_mode=str(state["movie_res_mode"]),
             movie_audio_mode=str(state["movie_audio_mode"]),
+            movie_mode_v2=bool(movie_mode_v2_var.get()),
         )
 
     def _on_tk_crush_clicked() -> None:
@@ -3612,6 +3637,7 @@ def build_tk_video_encoding_page(
             "autocrop_var": autocrop_var,
             "autorot_var": autorot_var,
             "movie_mode_var": movie_mode_var,
+            "movie_mode_v2_var": movie_mode_v2_var,
             "movie_ch2_var": movie_ch2_var,
             "movie_restore_dar_var": movie_restore_dar_var,
             "width_var": width_var,
@@ -3660,6 +3686,7 @@ def build_tk_video_encoding_page(
             "auto_rotate_vertical": bool(autorot_var.get()),
             "max_duration_sec": _tk_max_duration_opt(),
             "movie_mode": bool(movie_mode_var.get()),
+            "movie_mode_v2": bool(movie_mode_v2_var.get()),
             "movie_detail_ch2": bool(movie_ch2_var.get()),
             "movie_res_mode": str(state["movie_res_mode"]),
             "movie_restore_dar": bool(movie_restore_dar_var.get()),

@@ -1,0 +1,2126 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+nbsc_movie_v2.py - NBSC+ Movie Mode v2 ("Sketchy Packing") Streaming Encoder
+=============================================================================
+Production streaming encoder integrating Movie Mode v2 research cleanly into Reely:
+  - Pure stdlib at import time (lazy NumPy/SciPy loading via `_load_nbsc_dsp_backends`).
+  - Standard Reely `NBSCStreamHeader` (`vbi_mod_mode == MOVIE_AUDIO_V2 (3)`) in a
+    1500 Hz pilot + Hamming(7,4)/CRC-16 FSK leader so `is_nbsc_wav()` and
+    `NBSCStreamVerifier` recognize Movie Mode v2 tapes natively.
+  - Zero-overhead bit packing:
+      * Stream-level `(profile_id 0..2, weave_pattern 0..3)` packed into the 4-bit
+        `NBSCStreamHeader.n_tiles` nibble via `pack_movie_v2_n_tiles`.
+      * Per-frame 1-bit `weave_flag` packed into bit 3 of `ctrl` inside the 10-byte
+        (80-bit) PRBS-whitened hardened pre-frame header alongside 3-bit `scrub_slot`.
+  - Bounded O(1)-RAM two-pass audio + lockstep frame-by-frame video/audio streaming
+    (throwaway Pass 1 peak scan -> Pass 2 lockstep `AudioLookaheadProcessor` +
+    `SketchyActivityAnalyzer` + `_MovieFDMEncoderStream`).
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import math
+import os
+import shutil
+import struct
+import subprocess
+import time
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+import wave
+
+from .audio_lookahead import AudioLookaheadConfig, AudioLookaheadProcessor
+from .crt_recon import CRTReconConfig, DownvoltedCRTReconstructor
+from .event_hooks import EventHookEmitter
+from .nbsc_codec import (
+    NBSCVideoCodec,
+    _FloatBlockQueue,
+    _MovieFDMEncoderStream,
+    _OverlapSaveBlockFilter,
+    _StreamingAudioPipe,
+    _load_nbsc_dsp_backends,
+)
+from .nbsc_protocol import (
+    AUDIO_CODE_MOVIE_FDM,
+    FIELD_SYNC_HZ,
+    MOVIE_AUDIO_V2,
+    MOVIE_V2_WEAVE_PROGRESSIVE,
+    PILOT_HZ,
+    SAMPLE_RATE,
+    NBSCStreamHeader,
+    NBSCVideoFrame,
+    apply_black_level_chroma_coring_numpy,
+    apply_shadow_floor_toe_numpy,
+    clamp_scanline_back_porch,
+    crc16_ccitt,
+    cubic_interp_1d_numpy,
+    dering_scanline_multitap_numpy,
+    detrended_phase_smooth,
+    estimate_scanline_step_taps,
+    hsync_phase_refine,
+    measure_porch_pair_stdlib,
+    pack_movie_v2_n_tiles,
+)
+from .tape_profiles import (
+    SketchyPackingConfig,
+    TapeProfile,
+    get_tape_profile,
+    get_tape_profile_by_id,
+)
+from .telemetry import DecoderFrameState, EncoderFrameTruth, TelemetryEngine
+
+PREFRAME_MAGIC: int = 0xA5
+
+
+def build_interleave_perm(n_lines: int = 60, stride: int = 19) -> List[int]:
+    """Deterministic bijection `slot_t -> logical_line_k` scattering contiguous bursts."""
+    if math.gcd(n_lines, stride) != 1:
+        raise ValueError(f"Interleave stride {stride} must be coprime with n_lines {n_lines}")
+    return [(t * stride) % n_lines for t in range(n_lines)]
+
+
+def invert_perm(perm: Sequence[int]) -> List[int]:
+    """Invert a permutation `slot_t -> line_k` into `line_k -> slot_t`."""
+    inv = [0] * len(perm)
+    for t, k in enumerate(perm):
+        inv[int(k)] = int(t)
+    return inv
+
+
+def _prbs_mask(n_bits: int, seed: int = 0x5A3C) -> List[int]:
+    """Generate deterministic 16-bit LFSR whitening mask for pre-frame headers."""
+    st = int(seed) & 0xFFFF
+    if st == 0:
+        st = 0x5A3C
+    out: List[int] = []
+    for _ in range(n_bits):
+        b = ((st >> 15) ^ (st >> 13) ^ (st >> 12) ^ (st >> 10)) & 1
+        st = ((st << 1) | b) & 0xFFFF
+        out.append(b)
+    return out
+
+
+def encode_sketchy_header_wave(
+    frame_mode: int,
+    cb_phase: int,
+    scene_cut: bool,
+    scrub_slot: int,
+    bitmap_48: Sequence[int],
+    cfg: SketchyPackingConfig,
+    *,
+    weave_flag: int = 0,
+    np_mod: Any = None,
+) -> Any:
+    """Encode 10-byte (80-bit) PRBS-whitened hardened pre-frame header waveform."""
+    if np_mod is None:
+        np_mod, _, _ = _load_nbsc_dsp_backends()
+    ctrl = (
+        ((int(frame_mode) & 0x03) << 6)
+        | ((int(cb_phase) & 0x01) << 5)
+        | ((1 if scene_cut else 0) << 4)
+        | ((int(weave_flag) & 0x01) << 3)
+        | (int(scrub_slot) & 0x07)
+    )
+    bm_bytes = bytearray(6)
+    for i in range(48):
+        if i < len(bitmap_48) and int(bitmap_48[i]):
+            bm_bytes[i // 8] |= 1 << (7 - (i % 8))
+    body = bytes([PREFRAME_MAGIC, ctrl & 0xFF]) + bytes(bm_bytes)
+    crc = crc16_ccitt(body)
+    pkt = body + struct.pack(">H", crc)
+
+    bits: List[int] = []
+    for by in pkt:
+        for bi in range(7, -1, -1):
+            bits.append((by >> bi) & 1)
+    mask = _prbs_mask(80)
+    spb = int(cfg.hdr_spb)
+    g = int(cfg.hdr_guard)
+    w = [0.0] * g
+    for b, m in zip(bits, mask):
+        val = 0.68 if (b ^ m) else -0.68
+        w.extend([val] * spb)
+    w.extend([0.0] * g)
+    return np_mod.asarray(w, dtype=np_mod.float64)
+
+
+def decode_sketchy_header_wave(
+    wave_seq: Sequence[float],
+    cfg: SketchyPackingConfig,
+    *,
+    np_mod: Any = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Demodulate `cfg.hdr_samples` header slot with +/-2 sample timing sweep & CRC-16 check."""
+    if np_mod is None:
+        np_mod, _, _ = _load_nbsc_dsp_backends()
+    arr = np_mod.asarray(wave_seq, dtype=np_mod.float64)
+    spb = int(cfg.hdr_spb)
+    g = int(cfg.hdr_guard)
+    n_tot = len(arr)
+    mask = _prbs_mask(80)
+    wt = np_mod.zeros(spb, dtype=np_mod.float64)
+    if spb >= 5:
+        wt[1:-1] = 1.0 / float(spb - 2)
+    elif spb == 4:
+        wt[1:3] = 0.5
+    elif spb == 3:
+        wt[:] = np_mod.array([0.15, 0.70, 0.15], dtype=np_mod.float64)
+    else:
+        wt[:] = 1.0 / float(max(1, spb))
+
+    for off in (0, -1, 1, -2, 2):
+        s0 = g + off
+        if s0 < 0 or s0 + 80 * spb > n_tot:
+            continue
+        seg = arr[s0 : s0 + 80 * spb].reshape((80, spb))
+        syms = seg @ wt
+        dc_mean = float(np_mod.mean(syms))
+        for dc in (0.0, dc_mean):
+            raw = bytearray(10)
+            for bi in range(10):
+                val = 0
+                for k in range(8):
+                    idx = bi * 8 + k
+                    bit = (1 if (syms[idx] - dc) >= 0.0 else 0) ^ mask[idx]
+                    val = (val << 1) | bit
+                raw[bi] = val
+            if raw[0] != PREFRAME_MAGIC:
+                continue
+            exp_crc = struct.unpack(">H", bytes(raw[8:10]))[0]
+            if crc16_ccitt(bytes(raw[:8])) == exp_crc:
+                ctrl = raw[1]
+                bm = [
+                    1 if (raw[2 + (i // 8)] & (1 << (7 - (i % 8)))) else 0
+                    for i in range(48)
+                ]
+                return {
+                    "frame_mode": (ctrl >> 6) & 0x03,
+                    "cb_phase": (ctrl >> 5) & 0x01,
+                    "scene_cut": bool((ctrl >> 4) & 0x01),
+                    "weave_flag": (ctrl >> 3) & 0x01,
+                    "scrub_slot": ctrl & 0x07,
+                    "bitmap": bm,
+                }, True
+    return None, False
+
+
+def build_movie_v2_stream_header(
+    profile: TapeProfile,
+    weave_pattern: Optional[int] = None,
+    *,
+    embed_vitc: bool = False,
+) -> NBSCStreamHeader:
+    """Build standard Reely `NBSCStreamHeader` signaling Movie Mode v2."""
+    c = profile.codec_cfg
+    wp = int(c.weave_mode if weave_pattern is None else weave_pattern)
+    n_tiles_packed = pack_movie_v2_n_tiles(profile.profile_id, wp)
+    return NBSCStreamHeader(
+        version=2,
+        color=True,
+        channels=1,
+        interlace=int(c.interlace),
+        chroma_div=2,
+        embed_vitc=bool(embed_vitc),
+        width=int(c.disp_w),
+        height=int(c.height),
+        fps=round(float(c.fps), 2),
+        spp_y=1,
+        spp_c=1,
+        hs_samples=int(c.hs),
+        porch_samples=int(c.porch),
+        vs_samples=96,
+        n_tiles=n_tiles_packed,
+        copy_rem=0,
+        aspect_flag=0,
+        audio_code=AUDIO_CODE_MOVIE_FDM,
+        pal_chroma_alt=True,
+        vbi_mod_mode=MOVIE_AUDIO_V2,
+        vision_vbi=False,
+        movie_mode=True,
+    )
+
+
+def build_movie_v2_leader_wave(
+    np_mod: Any,
+    hdr: NBSCStreamHeader,
+    sr: int = SAMPLE_RATE,
+    *,
+    worn_deck: bool = False,
+) -> Tuple[Any, int]:
+    """Build Reely-compatible opening pilot + Hamming(7,4)/CRC-16 FSK leader."""
+    n_leader_copies = 4 if worn_deck else 3
+    gap_sec = 0.04 if worn_deck else 0.03
+    pilot_dur_sec = 2.75 if worn_deck else 0.60
+    pilot_amp = 0.88 if worn_deck else 0.72
+
+    t_pil = np_mod.arange(int(pilot_dur_sec * sr), dtype=np_mod.float64) / float(sr)
+    pil_wave = pilot_amp * np_mod.sin(2.0 * math.pi * PILOT_HZ * t_pil)
+    edge = int(0.01 * sr)
+    if edge > 1 and len(pil_wave) > 2 * edge:
+        pil_wave[:edge] *= np_mod.linspace(0.0, 1.0, edge)
+        pil_wave[-edge:] *= np_mod.linspace(1.0, 0.2, edge)
+
+    fsk_gap = np_mod.zeros(int(gap_sec * sr), dtype=np_mod.float64)
+    parts: List[Any] = [np_mod.zeros(int(0.10 * sr), dtype=np_mod.float64), pil_wave]
+    pkt_bits_c0 = hdr.pack_bits(copy_rem=0)
+    for c_rem in range(n_leader_copies - 1, -1, -1):
+        pkt_bits = pkt_bits_c0 if c_rem == 0 else hdr.pack_bits(copy_rem=c_rem)
+        parts.append(fsk_gap)
+        parts.append(NBSCVideoCodec._modulate_fsk_bits(np_mod, pkt_bits, NBSCVideoCodec.LEADER_BAUD, sr=sr, amp=0.72))
+    parts.append(np_mod.zeros(int(0.05 * sr), dtype=np_mod.float64))
+    leader = np_mod.concatenate(parts)
+    return leader, len(leader)
+
+
+class SketchyActivityAnalyzer:
+    """Bounded 3-frame lookahead analyzer generating 8x6 activity bitmaps & TX luma/chroma."""
+
+    def __init__(self, cfg: SketchyPackingConfig, *, weave_pattern: Optional[int] = None) -> None:
+        self._np, _, _ = _load_nbsc_dsp_backends()
+        self.cfg = cfg
+        self.weave_pattern = int(cfg.weave_mode if weave_pattern is None else weave_pattern) & 0x03
+        self._buf: Deque[Tuple[int, Any, Any, Any]] = deque(maxlen=3)
+        self._prev_y: Optional[Any] = None
+
+        rows = int(cfg.grid_rows)
+        cols = int(cfg.grid_cols)
+        H = int(cfg.height)
+        self._r_map = self._np.minimum(rows - 1, (self._np.arange(H, dtype=self._np.int64) * rows) // H)
+        self._c_map = self._np.minimum(cols - 1, (self._np.arange(cfg.tx_w, dtype=self._np.int64) * cols) // cfg.tx_w)
+
+    def _analyze_cur(
+        self,
+        f_idx: int,
+        Y_cur: Any,
+        Cb_cur: Any,
+        Cr_cur: Any,
+        Y_nxt: Optional[Any],
+    ) -> Dict[str, Any]:
+        np = self._np
+        c = self.cfg
+        H, W_hr = Y_cur.shape
+        rows, cols = c.grid_rows, c.grid_cols
+        cb_phase = (f_idx // c.interlace) & 1
+
+        scene_cut = False
+        if self._prev_y is None:
+            scene_cut = True
+            mot_fwd = np.ones_like(Y_cur)
+        else:
+            mot_fwd = np.abs(Y_cur - self._prev_y)
+            if float(np.mean(mot_fwd)) >= c.scene_cut_mad_thr:
+                scene_cut = True
+        mot_nxt = np.abs(Y_nxt - Y_cur) if (Y_nxt is not None and not scene_cut) else mot_fwd
+        mot = np.maximum(mot_fwd, mot_nxt)
+
+        scrub_band = f_idx % c.scrub_bands
+        bitmap: List[int] = [1] * (rows * cols)
+        frozen_tiles: List[int] = []
+        motion_tiles: List[int] = []
+
+        if scene_cut:
+            frame_mode = 0
+        else:
+            for ty in range(rows):
+                y0 = (ty * H) // rows
+                y1 = max(y0 + 1, ((ty + 1) * H) // rows)
+                for tx in range(cols):
+                    t_id = ty * cols + tx
+                    if ty == scrub_band:
+                        bitmap[t_id] = 1
+                        continue
+                    x0 = (tx * W_hr) // cols
+                    x1 = max(x0 + 1, ((tx + 1) * W_hr) // cols)
+                    patch = mot[y0:y1, x0:x1]
+                    m_val = float(np.mean(patch))
+                    p90_val = float(np.percentile(patch, 90.0))
+                    is_moving = (m_val > c.static_tile_mean_thr) or (p90_val > c.static_tile_p90_thr)
+                    bitmap[t_id] = 1 if is_moving else 0
+                    if is_moving:
+                        motion_tiles.append(t_id)
+                    else:
+                        frozen_tiles.append(t_id)
+            if len(frozen_tiles) == 0:
+                frame_mode = 0
+            elif len(motion_tiles) == 0 and f_idx >= 3:
+                frame_mode = 3
+            else:
+                frame_mode = 2
+
+        frozen_rows: List[int] = [
+            rr for rr in range(rows) if all(bitmap[rr * cols + cc] == 0 for cc in range(cols))
+        ]
+        frozen_cols: List[int] = [
+            cc for cc in range(cols) if all(bitmap[rr * cols + cc] == 0 for rr in range(rows))
+        ]
+        frozen_all_non_scrub = bool(not scene_cut and len(frozen_tiles) == (rows * cols - cols))
+
+        # Per-frame weave toggle in ctrl bit 3: 0 when Progressive mode or all-base scene cut
+        weave_flag = (
+            0
+            if (self.weave_pattern == MOVIE_V2_WEAVE_PROGRESSIVE or scene_cut or frame_mode == 0)
+            else 1
+        )
+        Y_base = 0.5 * (Y_cur[:, 0::2] + Y_cur[:, 1::2])
+        if weave_flag == 1:
+            Y_sub = Y_cur[:, cb_phase::2]
+            grid_arr = np.asarray(bitmap, dtype=np.float64).reshape((rows, cols))
+            mv_mask = grid_arr[self._r_map[:, None], self._c_map[None, :]] > 0.5
+            Y_tx = np.where(mv_mask, Y_base, Y_sub)
+        else:
+            Y_tx = Y_base
+
+        n_c_full = 2 * c.cw_half
+        blk_w = W_hr // n_c_full
+        Cb_16 = Cb_cur.reshape(H, n_c_full, blk_w).mean(axis=2)
+        Cr_16 = Cr_cur.reshape(H, n_c_full, blk_w).mean(axis=2)
+
+        truth = EncoderFrameTruth(
+            frame_idx=int(f_idx),
+            grid_mode=int(frame_mode),
+            grid_cols=int(cols),
+            grid_rows=int(rows),
+            total_rows=int(H),
+            total_cols=int(W_hr),
+            frozen_full=False,
+            frozen_tiles=tuple(i for i, b in enumerate(bitmap) if b == 0),
+            frozen_rows=tuple(frozen_rows),
+            frozen_cols=tuple(frozen_cols),
+        )
+        self._prev_y = Y_cur.copy()
+        return {
+            "frame_idx": int(f_idx),
+            "frame_mode": int(frame_mode),
+            "cb_phase": int(cb_phase),
+            "scene_cut": bool(scene_cut),
+            "weave_flag": int(weave_flag),
+            "scrub_slot": int(scrub_band),
+            "bitmap": bitmap,
+            "frozen_all_non_scrub": frozen_all_non_scrub,
+            "Y_tx": Y_tx,
+            "Cb_16": Cb_16,
+            "Cr_16": Cr_16,
+            "truth": truth,
+        }
+
+    def push_frame(self, f_idx: int, Y_cur: Any, Cb_cur: Any, Cr_cur: Any) -> Optional[Dict[str, Any]]:
+        self._buf.append((int(f_idx), Y_cur, Cb_cur, Cr_cur))
+        if len(self._buf) < 2:
+            return None
+        if len(self._buf) == 3:
+            self._buf.popleft()
+        idx_c, y_c, cb_c, cr_c = self._buf[0]
+        y_n = self._buf[1][1]
+        return self._analyze_cur(idx_c, y_c, cb_c, cr_c, y_n)
+
+    def flush(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        if len(self._buf) >= 2:
+            idx_c, y_c, cb_c, cr_c = self._buf[-1]
+            out.append(self._analyze_cur(idx_c, y_c, cb_c, cr_c, None))
+        elif len(self._buf) == 1:
+            idx_c, y_c, cb_c, cr_c = self._buf[0]
+            out.append(self._analyze_cur(idx_c, y_c, cb_c, cr_c, None))
+        self._buf.clear()
+        return out
+
+
+def _scan_peak_audio_gain(
+    np_mod: Any,
+    sp_signal: Any,
+    cfg: SketchyPackingConfig,
+    audio_pass1_iter: Optional[Iterable[Any]],
+) -> float:
+    """Pass 1 O(1)-RAM throwaway audio bandpass peak scan returning FDM audio gain."""
+    if audio_pass1_iter is None:
+        return 1.0
+    sos_pk = sp_signal.butter(3, [80.0, float(cfg.audio_lp_hz)], btype="bandpass", fs=float(cfg.sr), output="sos")
+    pk_ols = _OverlapSaveBlockFilter(
+        np_mod,
+        lambda s: sp_signal.sosfiltfilt(sos_pk, s),
+        core_size=65536,
+        halo_size=4096,
+    )
+    pk_a = 1e-9
+    for chunk in audio_pass1_iter:
+        arr = np_mod.asarray(chunk, dtype=np_mod.float64).ravel()
+        if len(arr) == 0:
+            continue
+        for fb in pk_ols.push(arr):
+            if len(fb) > 0:
+                pk_a = max(pk_a, float(np_mod.max(np_mod.abs(fb))))
+    for fb in pk_ols.flush():
+        if len(fb) > 0:
+            pk_a = max(pk_a, float(np_mod.max(np_mod.abs(fb))))
+    return min(3.0, 0.28 / max(pk_a, 1e-4))
+
+
+def _encode_field_waveform(
+    np_mod: Any,
+    it: Dict[str, Any],
+    cfg: SketchyPackingConfig,
+    perm: Sequence[int],
+    vs_waves: Sequence[Any],
+    sync_p: Any,
+    br_pos: Any,
+    wr_pos: Any,
+    br_neg: Any,
+    wr_neg: Any,
+    yx_src: Any,
+    yx_dst: Any,
+    cx_src: Any,
+    cx_dst: Any,
+) -> Any:
+    """Encode a single interlaced Movie Mode v2 field into its analog baseband waveform."""
+    f_idx = int(it["frame_idx"])
+    fi = f_idx % cfg.interlace
+    Y_tx = it["Y_tx"]
+    Cb_16 = it["Cb_16"]
+    Cr_16 = it["Cr_16"]
+    hdr_w = encode_sketchy_header_wave(
+        it["frame_mode"],
+        it["cb_phase"],
+        it["scene_cut"],
+        it["scrub_slot"],
+        it["bitmap"],
+        cfg,
+        weave_flag=int(it.get("weave_flag", 0)),
+        np_mod=np_mod,
+    )
+    parts: List[Any] = [vs_waves[fi], hdr_w]
+    field_rows = range(fi, cfg.height, cfg.interlace)
+    row_list = list(field_rows)
+    for slot_t in range(cfg.lines_per_field):
+        line_k = perm[slot_t]
+        r_abs = row_list[line_k]
+        is_pos = (slot_t % 2) == 0
+        pol = 1.0 if is_pos else -1.0
+        c_pol = 1.0 if ((r_abs // 8) % 2 == 1) else -1.0
+
+        y_s = np_mod.interp(yx_dst, yx_src, Y_tx[r_abs])
+        c_mode = (r_abs // 2) % 4
+        if c_mode == 0:
+            c_8 = Cb_16[r_abs, : cfg.cw_half]
+        elif c_mode == 1:
+            c_8 = Cb_16[r_abs, cfg.cw_half :]
+        elif c_mode == 2:
+            c_8 = Cr_16[r_abs, : cfg.cw_half]
+        else:
+            c_8 = Cr_16[r_abs, cfg.cw_half :]
+        c_s = np_mod.interp(cx_dst, cx_src, c_8)
+        c_wave = c_pol * (c_s * 1.10 - 0.55)
+        c_wave[-1] = 0.0
+
+        parts.extend([
+            sync_p,
+            br_pos if is_pos else br_neg,
+            wr_pos if is_pos else wr_neg,
+            pol * (y_s * 1.10 - 0.55),
+            c_wave,
+        ])
+    parts.append(sync_p)
+    return np_mod.concatenate(parts)
+
+
+def encode_movie_v2_stream(
+    rgb_frame_iter: Iterable[Any],
+    audio_pass1_iter: Optional[Iterable[Any]],
+    audio_pass2_iter: Optional[Iterable[Any]],
+    out_wav_path: str,
+    profile: TapeProfile,
+    *,
+    weave_pattern: Optional[int] = None,
+    worn_deck: bool = False,
+    hook_logger: Optional[EventHookEmitter] = None,
+    scene: str = "",
+    run_tag: str = "",
+    collect_truths: bool = False,
+    progress_cb: Optional[Callable[[int], None]] = None,
+) -> Dict[str, Any]:
+    """Stream-encode RGB frames and audio iterators into a Movie Mode v2 FDM WAV in O(1) RAM."""
+    np_m, sp_signal, _ = _load_nbsc_dsp_backends()
+    c = profile.codec_cfg
+    wp = int(c.weave_mode if weave_pattern is None else weave_pattern) & 0x03
+    os.makedirs(os.path.dirname(os.path.abspath(out_wav_path)), exist_ok=True)
+
+    # Pass 1: throwaway peak scan in bounded O(1) RAM
+    fdm_gain_aud = _scan_peak_audio_gain(np_m, sp_signal, c, audio_pass1_iter)
+
+    # Pass 2 setup: streaming 3-frame lookahead audio conditioner
+    la_cfg = AudioLookaheadConfig(
+        sr=c.sr,
+        fps=c.fps,
+        max_cutoff_hz=float(c.audio_lp_hz),
+        loud_cutoff_hz=round(0.60 * float(c.audio_lp_hz), 1),
+    )
+    la_proc = AudioLookaheadProcessor(la_cfg, hook_logger=hook_logger, scene=scene, run_tag=run_tag)
+    aud_iter: Optional[Iterator[Any]] = iter(audio_pass2_iter) if audio_pass2_iter is not None else None
+    aud_eof = aud_iter is None
+    aud_flushed = aud_iter is None
+
+    fdm_aud_q = _FloatBlockQueue(np_m)
+    leadin_n = int(round(0.02 * c.sr))
+    fdm_aud_q.push_one(np_m.zeros(leadin_n, dtype=np_m.float64))
+
+    fade_n = max(2, int(round(0.005 * c.sr)))
+    fade_pos = 0
+
+    def _apply_head_fade(blk: Any) -> Any:
+        nonlocal fade_pos
+        if fade_pos >= fade_n or len(blk) == 0:
+            return blk
+        n_apply = min(len(blk), fade_n - fade_pos)
+        idx = np_m.arange(fade_pos, fade_pos + n_apply, dtype=np_m.float64)
+        ramp = 0.5 * (1.0 - np_m.cos(math.pi * idx / float(fade_n - 1)))
+        out_b = blk.copy()
+        out_b[:n_apply] *= ramp
+        fade_pos += n_apply
+        return out_b
+
+    def _next_audio_chunk() -> Optional[Any]:
+        if aud_iter is None:
+            return None
+        try:
+            return next(aud_iter)
+        except StopIteration:
+            return None
+
+    # Video & FDM pipelines
+    sos_bp = sp_signal.butter(4, [35.0, float(c.channel_lp_hz)], btype="bandpass", fs=float(c.sr), output="sos")
+    vid_ols = _OverlapSaveBlockFilter(
+        np_m,
+        lambda s: sp_signal.sosfiltfilt(sos_bp, s),
+        core_size=65536,
+        halo_size=8192,
+    )
+    fdm_enc = _MovieFDMEncoderStream(
+        np_m,
+        pilot_hz=c.pilot_hz,
+        audio_lp_hz=c.audio_lp_hz,
+        vbb_hi_hz=c.vbb_hi_hz,
+        audio_gain=fdm_gain_aud,
+        sr=c.sr,
+    )
+
+    t_vs = np_m.arange(c.vs_samples, dtype=np_m.float64) / float(c.sr)
+    win_vs = np_m.ones(c.vs_samples, dtype=np_m.float64)
+    if c.vs_samples > 16:
+        win_vs[:8] = np_m.linspace(0.2, 1.0, 8)
+        win_vs[-8:] = np_m.linspace(1.0, 0.2, 8)
+    vs_waves = [0.78 * np_m.sin(2.0 * math.pi * f_hz * t_vs) * win_vs for f_hz in FIELD_SYNC_HZ]
+
+    sync_p = np_m.concatenate([np_m.full(c.hs // 2, -0.92), np_m.full(c.hs - (c.hs // 2), +0.92)])
+    br_pos = np_m.full(c.porch, -0.55, dtype=np_m.float64)
+    wr_pos = np_m.full(c.porch, +0.55, dtype=np_m.float64)
+    br_neg = np_m.full(c.porch, +0.55, dtype=np_m.float64)
+    wr_neg = np_m.full(c.porch, -0.55, dtype=np_m.float64)
+
+    yx_src = np_m.arange(c.tx_w, dtype=np_m.float64)
+    yx_dst = np_m.linspace(0.0, float(c.tx_w - 1), c.act_y)
+    cx_src = np_m.arange(c.cw_half, dtype=np_m.float64)
+    cx_dst = np_m.linspace(0.0, float(c.cw_half - 1), c.act_c)
+    perm = build_interleave_perm(c.lines_per_field, c.interleave_stride)
+
+    hdr = build_movie_v2_stream_header(profile, weave_pattern=wp)
+    leader_wave, fdm_start = build_movie_v2_leader_wave(np_m, hdr, sr=c.sr, worn_deck=worn_deck)
+
+    analyzer = SketchyActivityAnalyzer(c, weave_pattern=wp)
+    vid_q = _FloatBlockQueue(np_m)
+    written_samples = 0
+    frames_encoded = 0
+    encoder_truths: List[EncoderFrameTruth] = []
+
+    with wave.open(out_wav_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(c.sr)
+        pcm_lead = np_m.clip(np_m.round(leader_wave * 32767.0), -32767, 32767).astype("<i2")
+        wf.writeframes(pcm_lead.tobytes())
+        written_samples += len(leader_wave)
+
+        def _drain_fdm(force: bool = False) -> None:
+            nonlocal written_samples, aud_eof, aud_flushed
+            min_b = 1 if force else 16384
+            while vid_q.total_len >= min_b:
+                take = vid_q.total_len if force else min(vid_q.total_len, 32768)
+                v_seg = vid_q.pop(take)
+
+                # Prime audio queue from AudioLookaheadProcessor BEFORE any EOF zero-padding
+                while fdm_aud_q.total_len < take and not aud_flushed:
+                    if not aud_eof:
+                        raw_blk = _next_audio_chunk()
+                        if raw_blk is None:
+                            aud_eof = True
+                        else:
+                            arr_a = np_m.asarray(raw_blk, dtype=np_m.float64).ravel()
+                            if len(arr_a) == 0:
+                                continue
+                            out_blk = la_proc.push(arr_a)
+                            if len(out_blk) > 0:
+                                fdm_aud_q.push_one(_apply_head_fade(out_blk))
+                    if aud_eof and not aud_flushed:
+                        tail_blk = la_proc.flush()
+                        aud_flushed = True
+                        if len(tail_blk) > 0:
+                            fdm_aud_q.push_one(_apply_head_fade(tail_blk))
+
+                if fdm_aud_q.total_len < take:
+                    fdm_aud_q.push_one(np_m.zeros(take - fdm_aud_q.total_len, dtype=np_m.float64))
+                a_seg = fdm_aud_q.pop(take)
+
+                for fb in fdm_enc.push(v_seg, a_seg):
+                    pcm = np_m.clip(np_m.round(fb * 32767.0), -32767, 32767).astype("<i2")
+                    wf.writeframes(pcm.tobytes())
+                    written_samples += len(fb)
+
+            if force:
+                for fb in fdm_enc.flush():
+                    pcm = np_m.clip(np_m.round(fb * 32767.0), -32767, 32767).astype("<i2")
+                    wf.writeframes(pcm.tobytes())
+                    written_samples += len(fb)
+
+        def _emit_item(it: Dict[str, Any]) -> None:
+            nonlocal frames_encoded
+            if collect_truths:
+                encoder_truths.append(it["truth"])
+            field_arr = _encode_field_waveform(
+                np_m,
+                it,
+                c,
+                perm,
+                vs_waves,
+                sync_p,
+                br_pos,
+                wr_pos,
+                br_neg,
+                wr_neg,
+                yx_src,
+                yx_dst,
+                cx_src,
+                cx_dst,
+            )
+            vid_q.push_blocks(vid_ols.push(field_arr))
+            _drain_fdm(force=False)
+            frames_encoded += 1
+            if progress_cb is not None:
+                progress_cb(frames_encoded)
+
+        for fi, rgb in enumerate(rgb_frame_iter):
+            fr_f = np_m.asarray(rgb, dtype=np_m.float64) / 255.0
+            R, G, B = fr_f[:, :, 0], fr_f[:, :, 1], fr_f[:, :, 2]
+            Y_im = np_m.clip(0.299 * R + 0.587 * G + 0.114 * B, 0.0, 1.0)
+            Cb_im = np_m.clip(-0.168736 * R - 0.331264 * G + 0.5 * B + 0.5, 0.0, 1.0)
+            Cr_im = np_m.clip(0.5 * R - 0.418688 * G - 0.081312 * B + 0.5, 0.0, 1.0)
+            it = analyzer.push_frame(fi, Y_im, Cb_im, Cr_im)
+            if it is not None:
+                _emit_item(it)
+
+        for it in analyzer.flush():
+            _emit_item(it)
+
+        # Clean tail guard frame before EOF flush
+        vid_q.push_blocks(vid_ols.push(np_m.zeros(c.field_samples, dtype=np_m.float64)))
+        vid_q.push_blocks(vid_ols.flush())
+        _drain_fdm(force=True)
+
+    return {
+        "out_wav_path": out_wav_path,
+        "profile_name": profile.name,
+        "profile_id": int(profile.profile_id),
+        "weave_pattern": int(wp),
+        "fps": float(c.fps),
+        "frames_encoded": int(frames_encoded),
+        "written_samples": int(written_samples),
+        "fdm_start_sample": int(fdm_start),
+        "audio_leadin_samples": int(leadin_n),
+        "fdm_gain_aud": float(fdm_gain_aud),
+        "min_audio_cutoff_hz": float(la_proc.min_cutoff_seen),
+        "min_audio_gain": float(la_proc.min_gain_seen),
+        "stream_header": hdr.to_dict(),
+        "encoder_truths": encoder_truths if collect_truths else [],
+    }
+
+
+def _iter_ffmpeg_rgb_frames(
+    np_mod: Any,
+    ffmpeg: str,
+    clip_path: str,
+    width: int,
+    height: int,
+    fps: float,
+    *,
+    max_duration_sec: Optional[float] = None,
+) -> Iterator[Any]:
+    """Yield `(height, width, 3)` uint8 frames one by one from FFmpeg stdout in O(1) RAM."""
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-i", clip_path]
+    if max_duration_sec is not None and float(max_duration_sec) > 0.0:
+        cmd.extend(["-t", f"{max(0.25, float(max_duration_sec)):.2f}"])
+    cmd.extend([
+        "-vf",
+        f"scale={int(width)}:{int(height)}:flags=area,fps={float(fps):.5f}",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ])
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=131072)
+    frame_bytes = int(width) * int(height) * 3
+    try:
+        assert proc.stdout is not None
+        while True:
+            buf = bytearray()
+            while len(buf) < frame_bytes:
+                chunk = proc.stdout.read(frame_bytes - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if len(buf) < frame_bytes:
+                break
+            yield np_mod.frombuffer(buf, dtype=np_mod.uint8).reshape((int(height), int(width), 3)).copy()
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            proc.kill()
+            proc.wait()
+
+
+def _iter_streaming_audio_pipe(
+    np_mod: Any,
+    ffmpeg: str,
+    clip_path: str,
+    sr: int,
+    *,
+    max_duration_sec: Optional[float] = None,
+) -> Iterator[Any]:
+    """Yield mono float64 audio chunks from `_StreamingAudioPipe` and always close cleanly."""
+    pipe = _StreamingAudioPipe(
+        np_mod,
+        ffmpeg,
+        clip_path,
+        sr=sr,
+        max_duration_sec=max_duration_sec,
+    )
+    try:
+        if not pipe.probe_has_audio():
+            return
+        while True:
+            blk = pipe.read_chunk(16384)
+            if len(blk) == 0:
+                break
+            yield blk
+    finally:
+        pipe.close()
+
+
+def encode_movie_v2_wav(
+    clip_path: str,
+    out_wav_path: str,
+    profile_or_tier: Union[str, TapeProfile] = "type_i",
+    *,
+    weave_pattern: Optional[int] = None,
+    worn_deck: Optional[bool] = None,
+    hook_logger: Optional[EventHookEmitter] = None,
+    scene: str = "",
+    run_tag: str = "",
+    max_duration_sec: Optional[float] = None,
+    collect_truths: bool = False,
+    progress_cb: Optional[Callable[[int], None]] = None,
+) -> Dict[str, Any]:
+    """Stream-encode any FFmpeg-readable clip into an NBSC+ Movie Mode v2 FDM WAV."""
+    np_m, _, _ = _load_nbsc_dsp_backends()
+    if isinstance(profile_or_tier, TapeProfile):
+        profile = profile_or_tier
+        eff_worn = bool(worn_deck) if worn_deck is not None else False
+    else:
+        key_raw = str(profile_or_tier or "type_i").strip()
+        profile = get_tape_profile(key_raw)
+        eff_worn = bool(worn_deck) if worn_deck is not None else (key_raw.lower() == "worn_portable")
+
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        raise RuntimeError("ffmpeg is required for encode_movie_v2_wav")
+
+    c = profile.codec_cfg
+    pass1_iter = _iter_streaming_audio_pipe(np_m, ff, clip_path, c.sr, max_duration_sec=max_duration_sec)
+    pass2_iter = _iter_streaming_audio_pipe(np_m, ff, clip_path, c.sr, max_duration_sec=max_duration_sec)
+    rgb_iter = _iter_ffmpeg_rgb_frames(
+        np_m, ff, clip_path, c.disp_w, c.height, c.fps, max_duration_sec=max_duration_sec
+    )
+    return encode_movie_v2_stream(
+        rgb_iter,
+        pass1_iter,
+        pass2_iter,
+        out_wav_path,
+        profile,
+        weave_pattern=weave_pattern,
+        worn_deck=eff_worn,
+        hook_logger=hook_logger,
+        scene=scene,
+        run_tag=run_tag,
+        collect_truths=collect_truths,
+        progress_cb=progress_cb,
+    )
+
+
+NATIVE_BUDGET_MS: float = 201.0
+PI_HEADROOM_BUDGET_MS: float = 111.0
+
+
+@dataclass
+class AutoThrottleConfig:
+    """Budget & priority-shedding configuration for real-time / Pi-class Movie v2 decoding."""
+
+    budget_ms: float = PI_HEADROOM_BUDGET_MS
+    warn_frac: float = 0.72
+    high_frac: float = 0.85
+    crit_frac: float = 0.95
+    hysteresis_frames: int = 2
+    recovery_ratio: float = 0.80
+    simulated_slowdown_factor: float = 1.0
+
+
+@dataclass
+class ThrottleDecision:
+    """Per-frame shedding flags and telemetry drop names."""
+
+    level: int
+    load_frac: float
+    effective_ms: float
+    enable_sharpening: bool
+    dering_n_taps: int
+    enable_refinement: bool
+    intentional_drops: Tuple[str, ...] = field(default_factory=tuple)
+
+
+class AutoThrottleController:
+    """Progressive priority pass-shedder (`sharpening -> dering_taps -> refinement`)."""
+
+    def __init__(self, cfg: Optional[AutoThrottleConfig] = None) -> None:
+        self.cfg = cfg if cfg is not None else AutoThrottleConfig()
+        self.level: int = 0
+        self._ewma_frac: float = 0.0
+        self._cool_streak: int = 0
+        self.history: List[Dict[str, Any]] = []
+        self.peak_level: int = 0
+        self.shed_events_by_type: Dict[str, int] = {
+            "sharpening": 0,
+            "dering_taps": 0,
+            "refinement": 0,
+        }
+
+    def current_decision(
+        self, effective_ms: float = 0.0, load_frac: float = 0.0
+    ) -> ThrottleDecision:
+        drops: List[str] = []
+        if self.level >= 1:
+            drops.append("sharpening")
+        if self.level >= 2:
+            drops.append("dering_taps")
+        if self.level >= 3:
+            drops.append("refinement")
+        return ThrottleDecision(
+            level=self.level,
+            load_frac=round(float(load_frac), 4),
+            effective_ms=round(float(effective_ms), 3),
+            enable_sharpening=(self.level < 1),
+            dering_n_taps=(3 if self.level >= 2 else 5),
+            enable_refinement=(self.level < 3),
+            intentional_drops=tuple(drops),
+        )
+
+    def observe_frame(self, raw_frame_ms: float) -> ThrottleDecision:
+        """Update throttle state after finishing a frame and return decision for next."""
+        c = self.cfg
+        eff_ms = float(raw_frame_ms) * float(c.simulated_slowdown_factor)
+        frac = eff_ms / max(float(c.budget_ms), 1e-6)
+        if not self.history:
+            self._ewma_frac = frac
+        else:
+            self._ewma_frac = 0.55 * self._ewma_frac + 0.45 * frac
+        load = max(frac, self._ewma_frac)
+
+        target_up = 0
+        if load >= c.crit_frac:
+            target_up = 3
+        elif load >= c.high_frac:
+            target_up = 2
+        elif load >= c.warn_frac:
+            target_up = 1
+
+        if target_up > self.level:
+            self.level = target_up
+            self._cool_streak = 0
+        elif self.level > 0:
+            cur_thr = (
+                c.crit_frac
+                if self.level == 3
+                else (c.high_frac if self.level == 2 else c.warn_frac)
+            )
+            if load < cur_thr * c.recovery_ratio:
+                self._cool_streak += 1
+                if self._cool_streak >= max(1, int(c.hysteresis_frames)):
+                    self.level -= 1
+                    self._cool_streak = 0
+            else:
+                self._cool_streak = 0
+
+        self.peak_level = max(self.peak_level, self.level)
+        dec = self.current_decision(effective_ms=eff_ms, load_frac=frac)
+        for d in dec.intentional_drops:
+            if d in self.shed_events_by_type:
+                self.shed_events_by_type[d] += 1
+        self.history.append({
+            "raw_ms": round(float(raw_frame_ms), 3),
+            "effective_ms": dec.effective_ms,
+            "load_frac": dec.load_frac,
+            "level": dec.level,
+            "intentional_drops": list(dec.intentional_drops),
+        })
+        return dec
+
+
+class NBSCMovieV2StreamDecoder:
+    """O(1)-RAM streaming NBSC+ Movie Mode v2 decoder with hold-and-relock resilience.
+
+    Combines chunked overlap-save Wiener EQ, rolling local V-Sync / H-Sync TBC tracking,
+    hold-and-relock dropout/splice survival, priority pass-shedding, and Downvolted CRT
+    `480x360` reconstruction while keeping demodulated audio locked to Field 0 V-Sync.
+    """
+
+    def __init__(
+        self,
+        header: NBSCStreamHeader,
+        speed_init: float = 1.0,
+        start_abs: int = 0,
+        sample_rate: int = SAMPLE_RATE,
+        *,
+        enable_crt: bool = True,
+        enable_chroma_coring: bool = True,
+        early_exit: bool = True,
+        throttle_cfg: Optional[AutoThrottleConfig] = None,
+        telemetry: Optional[TelemetryEngine] = None,
+        scene: str = "",
+        run_tag: str = "",
+        clean_refs_160: Optional[Sequence[Any]] = None,
+        throttle_matched_refs_160: Optional[Sequence[Any]] = None,
+        speed_comp_factor: float = 1.0,
+    ) -> None:
+        self._np, _, _ = _load_nbsc_dsp_backends()
+        np = self._np
+
+        self.header = header
+        self.profile = get_tape_profile_by_id(header.movie_v2_profile_id)
+        self.cfg = self.profile.codec_cfg
+        self.weave_pattern = int(header.movie_v2_weave_pattern) & 0x03
+        self.sr = int(sample_rate or self.cfg.sr)
+        self.speed_init = max(0.75, min(1.30, float(speed_init or 1.0)))
+        self.speed_ratio = self.speed_init
+        self._start_abs = max(0, int(start_abs))
+        self._enable_crt = bool(enable_crt)
+        self._enable_chroma_coring = bool(enable_chroma_coring)
+        self._early_exit = bool(early_exit)
+
+        self.telemetry = telemetry
+        self._scene = str(scene)
+        self._run_tag = str(run_tag)
+        self._clean_refs_160 = list(clean_refs_160) if clean_refs_160 else None
+        self._throttle_matched_refs_160 = (
+            list(throttle_matched_refs_160) if throttle_matched_refs_160 else None
+        )
+        self._speed_comp_factor = float(speed_comp_factor or 1.0)
+
+        self.throttle = AutoThrottleController(throttle_cfg) if throttle_cfg is not None else None
+        self._dec_decision = (
+            self.throttle.current_decision()
+            if self.throttle is not None
+            else ThrottleDecision(
+                level=0,
+                load_frac=0.0,
+                effective_ms=0.0,
+                enable_sharpening=True,
+                dering_n_taps=5,
+                enable_refinement=True,
+                intentional_drops=(),
+            )
+        )
+        self.crt = DownvoltedCRTReconstructor(self.profile.crt_cfg)
+
+        from .nbsc_live import _MovieFDMDemodStream
+
+        c = self.cfg
+        self._fdm_demod = _MovieFDMDemodStream(
+            pilot_hz=c.pilot_hz,
+            audio_lp_hz=c.audio_lp_hz,
+            speed_hint=self.speed_init,
+            sr=self.sr,
+            np_mod=np,
+        )
+        self._eq_cache: Dict[int, Any] = {}
+        self._vid_ols = _OverlapSaveBlockFilter(
+            np,
+            self._wiener_eq_block,
+            core_size=8192,
+            halo_size=2048,
+        )
+
+        self._rx_buf = np.empty(0, dtype=np.float64)
+        self._rx_origin: int = 0
+        self._aud_buf = np.empty(0, dtype=np.float64)
+        self._aud_origin: int = 0
+        self._aud_pos: float = 0.0
+        self._eof: bool = False
+
+        # V-Sync & H-Sync parameters
+        self._vs_len_s = max(32, int(round(float(c.vs_samples) / self.speed_init)))
+        self._kern_vs = np.ones(self._vs_len_s, dtype=np.float64) / float(self._vs_len_s)
+        self._est_period = float(c.field_samples) / self.speed_init
+        self._need_payload = int(0.88 * float(c.field_samples) / self.speed_init)
+        self._hs_eff = max(6, int(round(float(c.hs) / self.speed_init)))
+        self._sync_p = np.concatenate([
+            np.full(self._hs_eff // 2, -0.92, dtype=np.float64),
+            np.full(self._hs_eff - (self._hs_eff // 2), +0.92, dtype=np.float64),
+        ])
+
+        self._locked_initial: bool = False
+        self._cur_c: int = self._start_abs
+        self._v0_abs: int = self._start_abs
+        self._expected_fi: int = 0
+        self._missed_fields: int = 0
+        self._relock_pending: bool = False
+
+        # Precomputed geometry tables
+        self._perm = build_interleave_perm(c.lines_per_field, c.interleave_stride)
+        self._line_off_np = np.arange(c.nom_line, dtype=np.float64)
+        self._yx_dec_src = np.linspace(0.0, float(c.tx_w - 1), c.act_y)
+        self._yx_dec_dst = np.arange(c.tx_w, dtype=np.float64)
+        self._cx_dec_src = np.linspace(0.0, float(c.cw_half - 1), c.act_c)
+        self._cx_dec_dst = np.arange(c.cw_half, dtype=np.float64)
+        self._c_xp = np.arange(2 * c.cw_half, dtype=np.float64)
+        self._c_xi = np.linspace(0.0, float(2 * c.cw_half - 1), c.disp_w)
+        self._r_grid_map = np.minimum(
+            c.grid_rows - 1, (np.arange(c.height, dtype=np.int64) * c.grid_rows) // c.height
+        )
+        self._c_grid_map = np.minimum(
+            c.grid_cols - 1, (np.arange(c.disp_w, dtype=np.int64) * c.grid_cols) // c.disp_w
+        )
+        self._c_grid_tx_map = np.minimum(
+            c.grid_cols - 1, (np.arange(c.tx_w, dtype=np.int64) * c.grid_cols) // c.tx_w
+        )
+
+        # Compositor & TBC state
+        self._Y_base_tx = np.zeros((c.height, c.tx_w), dtype=np.float64)
+        self._Y_cb_hr = np.zeros((c.height, c.disp_w), dtype=np.float64)
+        self._cb_age = np.full((c.height, c.disp_w), 99, dtype=np.int32)
+        self._row_has_data = np.zeros(c.height, dtype=bool)
+        self._row_cb_mask = np.zeros((c.height, c.grid_cols), dtype=np.uint8)
+        self._cached_valid_row = np.zeros(c.height, dtype=bool)
+        self._Cb_16 = np.full((c.height, 2 * c.cw_half), 0.5, dtype=np.float64)
+        self._Cr_16 = np.full((c.height, 2 * c.cw_half), 0.5, dtype=np.float64)
+        self._chroma_valid = np.zeros((c.height, 4), dtype=bool)
+
+        self._last_bitmap = [1] * (c.grid_rows * c.grid_cols)
+        self._last_weave_flag: int = 0
+        self._span_hist: List[float] = []
+        self._ewma_dc: List[Optional[float]] = [None, None]
+        self._ewma_step_taps: Optional[Tuple[float, ...]] = None
+        self._est_stride = float(c.nom_line) / self.speed_init
+
+        self._last_rgb_160: Optional[Any] = None
+        self._last_rgb_480: Optional[Any] = None
+
+        # Telemetry & runtime metrics
+        self.frames_decoded: int = 0
+        self.dropouts_concealed: int = 0
+        self.loss_of_lock_fields: int = 0
+        self.crc_checks: int = 0
+        self.crc_passes: int = 0
+        self.mode_counts: Dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
+        self._scanlines_total: int = 0
+        self._scanlines_skipped: int = 0
+        self._crt_tiles_total: int = 0
+        self._crt_tiles_skipped: int = 0
+        self._decode_ms_sum: float = 0.0
+        self._crt_ms_sum: float = 0.0
+        self._total_ms_sum: float = 0.0
+        self._aud_out_frac_err: float = 0.0
+
+    def _wiener_eq_block(self, ext: Any) -> Any:
+        np = self._np
+        n = len(ext)
+        if n < 16:
+            return ext.copy()
+        w_eq = self._eq_cache.get(n)
+        if w_eq is None:
+            c = self.cfg
+            fr = np.fft.rfftfreq(n, d=1.0 / float(self.sr))
+            f_eff = fr / max(0.85, min(1.15, self.speed_init))
+            h_chan = (1.0 / (1.0 + (f_eff / float(c.vbb_hi_hz)) ** 6)) * (
+                1.0 / (1.0 + ((float(c.pilot_hz) + f_eff) / float(c.channel_lp_hz)) ** 8)
+            )
+            w_eq = np.minimum(2.15, h_chan / (h_chan * h_chan + 0.055)) * np.where(
+                f_eff <= float(c.vbb_hi_hz),
+                1.0,
+                np.exp(-((f_eff - float(c.vbb_hi_hz)) / 850.0) ** 2),
+            )
+            self._eq_cache[n] = w_eq
+        return np.fft.irfft(np.fft.rfft(ext) * w_eq, n=n)
+
+    @property
+    def signal_lost(self) -> bool:
+        """Only declare hard signal loss after ~45 consecutive unrecoverable dead fields."""
+        return bool(self._missed_fields >= 45)
+
+    def set_crt_enabled(self, enabled: bool) -> None:
+        """Toggle live CRT `480x360` vs raw `160x120` output."""
+        self._enable_crt = bool(enabled)
+
+    def _local_vsync_metrics(
+        self, g_lo: int, g_hi: int, field_indices: Sequence[int]
+    ) -> Optional[Tuple[int, Dict[int, Tuple[Any, Any]]]]:
+        np = self._np
+        rx_end = self._rx_origin + len(self._rx_buf)
+        s0 = max(self._rx_origin, int(g_lo))
+        s1 = min(rx_end, int(g_hi))
+        if s1 - s0 < 8:
+            return None
+        pad = self._vs_len_s
+        w0 = max(self._rx_origin, s0 - pad)
+        w1 = min(rx_end, s1 + pad)
+        seg = self._rx_buf[w0 - self._rx_origin : w1 - self._rx_origin]
+        rms_seg = np.maximum(
+            0.004, np.sqrt(np.maximum(1e-5, np.convolve(seg * seg, self._kern_vs, mode="same")))
+        )
+        t_win = np.arange(len(seg), dtype=np.float64) / float(self.sr)
+        sl = slice(s0 - w0, s1 - w0)
+        res: Dict[int, Tuple[Any, Any]] = {}
+        for fi in field_indices:
+            f_hz = FIELD_SYNC_HZ[int(fi) % len(FIELD_SYNC_HZ)]
+            mix = seg * np.exp(-1j * 2.0 * math.pi * (float(f_hz) * self.speed_init) * t_win)
+            env = np.abs(np.convolve(mix, self._kern_vs, mode="same"))
+            score = env / rms_seg
+            res[int(fi)] = (score[sl], env[sl])
+        return s0, res
+
+    def _slice_frame_audio_pcm(self) -> bytes:
+        """Slice & speed-correct exact `c.field_samples` PCM16 audio locked to video cursor."""
+        np = self._np
+        c = self.cfg
+        n_out = int(c.field_samples)
+        eff_spd = max(0.75, min(1.30, float(c.field_samples) / max(1.0, self._est_period)))
+        step_in = float(n_out) / eff_spd
+        aud_end = self._aud_origin + len(self._aud_buf)
+        avail = float(aud_end) - self._aud_pos
+        if len(self._aud_buf) >= 2 and avail >= 2.0:
+            src_pos = self._aud_pos + np.arange(n_out, dtype=np.float64) / eff_spd
+            max_rel = float(max(0, len(self._aud_buf) - 1))
+            rel = np.clip(src_pos - float(self._aud_origin), 0.0, max_rel)
+            xp = np.arange(len(self._aud_buf), dtype=np.float64)
+            aud_seg = np.interp(rel, xp, self._aud_buf)
+            over = src_pos > float(aud_end - 1)
+            if np.any(over):
+                aud_seg = np.where(over, 0.0, aud_seg)
+            pcm = np.clip(np.round(aud_seg * 32767.0), -32767, 32767).astype("<i2").tobytes()
+        else:
+            pcm = b"\x00\x00" * n_out
+        self._aud_pos += step_in
+        keep_a = max(self._aud_origin, int(self._aud_pos) - 2048)
+        del_a = keep_a - self._aud_origin
+        if del_a >= 4096 and del_a <= len(self._aud_buf):
+            self._aud_buf = self._aud_buf[del_a:].copy()
+            self._aud_origin = keep_a
+        return pcm
+
+    def _trim_rx_history(self, consumed_vs_c: int) -> None:
+        keep_g = max(
+            self._rx_origin,
+            min(self._cur_c - int(0.65 * self._est_period), int(consumed_vs_c) - int(0.30 * self._est_period)),
+        )
+        del_n = keep_g - self._rx_origin
+        if del_n >= 4096 and del_n <= len(self._rx_buf):
+            self._rx_buf = self._rx_buf[del_n:].copy()
+            self._rx_origin = keep_g
+
+    def _emit_held_field(self, vs_c: int, fi: int, hdr_ok: bool) -> NBSCVideoFrame:
+        np = self._np
+        c = self.cfg
+        self._missed_fields += 1
+        self.loss_of_lock_fields += 1
+        self.dropouts_concealed += c.lines_per_field
+
+        if self._last_rgb_160 is not None:
+            rgb_160 = self._last_rgb_160
+        else:
+            rgb_160 = np.zeros((c.height, c.disp_w, 3), dtype=np.uint8)
+        if self._enable_crt:
+            if self._last_rgb_480 is not None:
+                rgb_out = self._last_rgb_480
+            else:
+                rgb_out = np.zeros((self.profile.crt_cfg.out_height, self.profile.crt_cfg.out_width, 3), dtype=np.uint8)
+        else:
+            rgb_out = rgb_160
+
+        out_h, out_w = rgb_out.shape[:2]
+        field_rows = tuple(range(fi, c.height, c.interlace))
+        f_idx = self.frames_decoded
+        self.frames_decoded += 1
+        self.mode_counts[0] = self.mode_counts.get(0, 0) + 1
+
+        if self.telemetry is not None:
+            ref_i = self._clean_refs_160[min(f_idx, len(self._clean_refs_160) - 1)] if self._clean_refs_160 else None
+            tref_i = (
+                self._throttle_matched_refs_160[min(f_idx, len(self._throttle_matched_refs_160) - 1)]
+                if self._throttle_matched_refs_160
+                else None
+            )
+            dec_st = DecoderFrameState(
+                frame_idx=int(f_idx),
+                field_idx=int(fi),
+                f_start_abs=int(max(0, vs_c - self._vs_len_s // 2)),
+                f_end_abs=int(max(0, vs_c - self._vs_len_s // 2 + int(round(self._est_period)))),
+                rows_transmitted=field_rows,
+                dropped_rows_concealed=field_rows,
+                header_crc_ok=bool(hdr_ok),
+                decoded_grid_mode=0,
+                intentional_drops=tuple(self._dec_decision.intentional_drops),
+            )
+            self.telemetry.record_decoder_frame(
+                self._scene,
+                self._run_tag,
+                dec_st,
+                frame_rgb=rgb_160,
+                clean_ref_rgb=ref_i,
+                throttle_matched_ref_rgb=tref_i,
+                speed_comp_factor=self._speed_comp_factor,
+            )
+
+        pcm = self._slice_frame_audio_pcm()
+        meta = {
+            "frame_idx": int(f_idx),
+            "field_idx": int(fi),
+            "profile_id": int(self.profile.profile_id),
+            "weave_pattern": int(self.weave_pattern),
+            "weave_flag": int(self._last_weave_flag),
+            "header_crc_ok": bool(hdr_ok),
+            "loss_of_lock": True,
+            "dropped_rows": field_rows,
+            "bitmap_48": tuple(int(b) for b in self._last_bitmap),
+            "decode_ms": 0.0,
+            "crt_ms": 0.0,
+            "total_ms": 0.0,
+            "throttle_level": int(self._dec_decision.level),
+            "intentional_drops": tuple(self._dec_decision.intentional_drops),
+            "crt_tiles_skipped": 0,
+        }
+        self._cur_c = int(vs_c + int(round(self._est_period)))
+        self._expected_fi = (fi + 1) % max(1, c.interlace)
+        self._trim_rx_history(vs_c)
+        return NBSCVideoFrame(
+            rgb_bytes=rgb_out.tobytes(),
+            width=int(out_w),
+            height=int(out_h),
+            frame_index=int(f_idx),
+            field_index=int(fi),
+            fps=float(c.fps),
+            speed_ratio=float(self.speed_ratio),
+            dropouts_concealed=int(c.lines_per_field),
+            decode_ms=0.0,
+            capture_ts=time.monotonic(),
+            vitc_recovered=False,
+            audio_pcm_48k=pcm,
+            weave_pattern=int(self.weave_pattern),
+            weave_flag=int(self._last_weave_flag),
+            movie_v2_meta=meta,
+        )
+
+    def _decode_one_field(self, vs_c: int, fi: int, *, relock_cut: bool) -> Optional[NBSCVideoFrame]:
+        np = self._np
+        c = self.cfg
+        rx_end = self._rx_origin + len(self._rx_buf)
+        t_f0 = time.perf_counter()
+
+        # Local H-Sync correlation slice around predicted field
+        f_lo = max(self._rx_origin, int(vs_c) - int(0.08 * self._est_period))
+        f_hi = min(rx_end, int(vs_c) + int(1.18 * self._est_period))
+        if f_hi - f_lo < c.nom_line:
+            return self._emit_held_field(vs_c, fi, hdr_ok=False)
+
+        field_seg = self._rx_buf[f_lo - self._rx_origin : f_hi - self._rx_origin]
+        corr_h = np.correlate(field_seg, self._sync_p, mode="same")
+        n_f = len(field_seg)
+
+        self._ewma_dc[0] = None
+        self._ewma_dc[1] = None
+        nom_str = float(c.nom_line) / self.speed_init
+        self._est_stride = max(0.88 * nom_str, min(1.12 * nom_str, self._est_stride))
+
+        l0_est = int(round((vs_c - f_lo) + (c.vs_samples // 2 + c.hdr_samples + c.hs // 2) / self.speed_init))
+        pad_s = max(18, int(0.32 * self._est_stride))
+        lo0 = max(0, l0_est - pad_s)
+        hi0 = min(n_f - 1, l0_est + pad_s)
+        if hi0 <= lo0 + 2:
+            if self._eof and float(np.sqrt(np.mean(field_seg * field_seg))) < 0.08:
+                return None
+            return self._emit_held_field(vs_c, fi, hdr_ok=False)
+
+        p0_idx = lo0 + int(np.argmax(corr_h[lo0:hi0]))
+        tracked: List[float] = [hsync_phase_refine(field_seg, corr_h, p0_idx, np_mod=np)]
+        h_peak = float(corr_h[p0_idx])
+        half_w = max(4, min(int(0.14 * self._est_stride), int(round(0.65 * self._hs_eff))))
+        for _ in range(1, c.lines_per_field + 1):
+            pred = tracked[-1] + self._est_stride
+            lo = max(0, int(round(pred)) - half_w)
+            hi = min(n_f - 1, int(round(pred)) + half_w + 1)
+            if hi > lo:
+                bl = lo + int(np.argmax(corr_h[lo:hi]))
+                if corr_h[bl] >= 0.22 * max(0.5, h_peak):
+                    pk = hsync_phase_refine(field_seg, corr_h, bl, np_mod=np)
+                    sd = pk - tracked[-1]
+                    if 0.85 * nom_str <= sd <= 1.15 * nom_str:
+                        self._est_stride = 0.78 * self._est_stride + 0.22 * sd
+                    tracked.append(pk)
+                else:
+                    tracked.append(pred)
+            else:
+                tracked.append(pred)
+        if len(tracked) >= 7:
+            tracked = detrended_phase_smooth(tracked, np_mod=np)
+
+        str_pf = (
+            max(0.85 * self._est_stride, min(1.15 * self._est_stride, tracked[1] - tracked[0]))
+            if len(tracked) > 1
+            else self._est_stride
+        )
+        sr_pf = float(c.nom_line) / str_pf
+        l0_start = tracked[0] - (c.hs / 2.0) / sr_pf
+        hdr_s0 = l0_start - float(c.hdr_samples) / sr_pf
+        h_idx = np.clip(
+            hdr_s0 + np.arange(c.hdr_samples, dtype=np.float64) / sr_pf,
+            0.0,
+            float(n_f - 1),
+        )
+        h_wave = cubic_interp_1d_numpy(field_seg, h_idx)
+        hdr_dec, hdr_ok = decode_sketchy_header_wave(h_wave, c, np_mod=np)
+        self.crc_checks += 1
+        f_seq = self.frames_decoded
+        if hdr_ok and hdr_dec is not None:
+            self.crc_passes += 1
+            self._last_bitmap = list(hdr_dec["bitmap"])
+            cb_phase = int(hdr_dec["cb_phase"])
+            scene_cut = bool(hdr_dec["scene_cut"]) or relock_cut
+            frame_mode = int(hdr_dec["frame_mode"])
+            weave_flag = int(hdr_dec.get("weave_flag", 0))
+            scrub_slot = int(hdr_dec["scrub_slot"])
+        else:
+            cb_phase = (f_seq // max(1, c.interlace)) & 1
+            scene_cut = (f_seq == 0) or relock_cut
+            frame_mode = 2 if not scene_cut else 0
+            weave_flag = 0 if (scene_cut or self.weave_pattern == MOVIE_V2_WEAVE_PROGRESSIVE) else 1
+            scrub_slot = f_seq % max(1, c.scrub_bands)
+        self._last_weave_flag = weave_flag
+        self.mode_counts[frame_mode] = self.mode_counts.get(frame_mode, 0) + 1
+
+        mv_grid = np.asarray(self._last_bitmap, dtype=np.float64).reshape((c.grid_rows, c.grid_cols))
+        mv_bool = mv_grid > 0.5
+        if scene_cut:
+            self._row_cb_mask.fill(0)
+            self._cached_valid_row.fill(False)
+
+        tile_h = c.height // c.grid_rows
+        tile_warm_48 = np.zeros((c.grid_rows, c.grid_cols), dtype=bool)
+        for ty in range(c.grid_rows):
+            r0, r1 = ty * tile_h, (ty + 1) * tile_h
+            for tx in range(c.grid_cols):
+                tile_warm_48[ty, tx] = bool(
+                    (not scene_cut)
+                    and np.all(self._row_cb_mask[r0:r1, tx] == 3)
+                    and np.all(self._row_has_data[r0:r1])
+                )
+        row_band_frozen_warm = np.zeros(c.height, dtype=bool)
+        if self._early_exit and not scene_cut:
+            for ty in range(c.grid_rows):
+                if (not np.any(mv_bool[ty, :])) and np.all(tile_warm_48[ty, :]):
+                    row_band_frozen_warm[ty * tile_h : (ty + 1) * tile_h] = True
+
+        # Pass 1: TBC resample interleaved scanlines
+        slot_l_tbc: List[Optional[Any]] = [None] * c.lines_per_field
+        valid_waves: List[Any] = []
+        field_rows = list(range(fi, c.height, c.interlace))
+
+        for slot_t in range(c.lines_per_field):
+            c0, c1 = tracked[slot_t], tracked[slot_t + 1]
+            stride = max(0.80 * self._est_stride, min(1.22 * self._est_stride, c1 - c0))
+            sr_t = float(c.nom_line) / stride
+            ls = c0 - (c.hs / 2.0) / sr_t
+            if ls < 0.0 or ls + stride >= float(n_f - 1):
+                continue
+            s_idx = ls + self._line_off_np / sr_t
+            lt = cubic_interp_1d_numpy(field_seg, s_idx)
+            slot_l_tbc[slot_t] = lt
+            if not row_band_frozen_warm[field_rows[self._perm[slot_t]]]:
+                valid_waves.append(lt)
+
+        if not valid_waves:
+            valid_waves = [lt for lt in slot_l_tbc if lt is not None]
+
+        active_n_taps = self._dec_decision.dering_n_taps
+        field_taps = (
+            estimate_scanline_step_taps(
+                valid_waves,
+                c.hs,
+                c.porch,
+                prev_taps=self._ewma_step_taps,
+                n_taps=active_n_taps,
+            )
+            if len(valid_waves) >= 4
+            else (self._ewma_step_taps or (0.0,) * active_n_taps)
+        )
+        if field_taps and field_taps[0] > 0.005:
+            self._ewma_step_taps = field_taps
+
+        # Pass 2a: Porch measurement & multi-tap de-ringing
+        slot_cleaned: List[Optional[Any]] = [None] * c.lines_per_field
+        slot_vb: List[float] = [0.0] * c.lines_per_field
+        slot_vw: List[float] = [0.0] * c.lines_per_field
+        slot_span: List[float] = [0.0] * c.lines_per_field
+        slot_drop: List[bool] = [False] * c.lines_per_field
+        slot_early_skipped: List[bool] = [False] * c.lines_per_field
+
+        med_ref = float(np.median(self._span_hist[-60:])) if len(self._span_hist) >= 12 else 1.10
+
+        for slot_t in range(c.lines_per_field):
+            r_abs = field_rows[self._perm[slot_t]]
+            lt = slot_l_tbc[slot_t]
+            if lt is None:
+                slot_drop[slot_t] = True
+                continue
+            vb0, vw0 = measure_porch_pair_stdlib(lt, c.hs, c.porch)
+            raw_sp = vw0 - vb0
+            self._scanlines_total += 1
+
+            if (
+                self._early_exit
+                and row_band_frozen_warm[r_abs]
+                and abs(raw_sp) >= max(0.88, c.doc_span_ratio + 0.08) * max(med_ref, 0.14)
+            ):
+                slot_vb[slot_t] = vb0
+                slot_vw[slot_t] = vw0
+                slot_span[slot_t] = raw_sp
+                slot_early_skipped[slot_t] = True
+                self._scanlines_skipped += 1
+                continue
+
+            taps_use = field_taps[:active_n_taps] if field_taps else None
+            if taps_use and taps_use[0] > 0.005 and abs(raw_sp) >= 0.14:
+                lc, vb_c, vw_c = dering_scanline_multitap_numpy(
+                    lt,
+                    c.hs,
+                    c.porch,
+                    c.act_y,
+                    c.act_c,
+                    vb0,
+                    vw0,
+                    taps_use,
+                    do_luma=True,
+                    do_chroma=True,
+                    pal_end_zero=True,
+                )
+            else:
+                lc, vb_c, vw_c = lt, vb0, vw0
+            slot_cleaned[slot_t] = lc
+            slot_vb[slot_t] = vb_c
+            slot_vw[slot_t] = vw_c
+            slot_span[slot_t] = vw_c - vb_c
+
+        good_spans = [abs(sp) for sp in slot_span if abs(sp) >= 0.14]
+        field_med = (
+            float(np.median(good_spans))
+            if good_spans
+            else (float(np.median(self._span_hist[-60:])) if self._span_hist else 1.10)
+        )
+        med_ref = float(np.median(self._span_hist[-60:])) if len(self._span_hist) >= 12 else field_med
+
+        # Pass 2b: Tightened DOC + +/-1/2 burst-edge guard
+        for slot_t in range(c.lines_per_field):
+            if abs(slot_span[slot_t]) < c.doc_span_ratio * max(med_ref, 0.14):
+                slot_drop[slot_t] = True
+        if c.doc_burst_edge_dilate:
+            base_drops = list(slot_drop)
+            t_i = 0
+            n_s = c.lines_per_field
+            while t_i < n_s:
+                if not base_drops[t_i]:
+                    t_i += 1
+                    continue
+                t_j = t_i
+                while t_j + 1 < n_s and base_drops[t_j + 1]:
+                    t_j += 1
+                run_len = t_j - t_i + 1
+                rad = 2 if run_len >= 3 else 1
+                for off in range(1, rad + 1):
+                    for nb in (t_i - off, t_j + off):
+                        if 0 <= nb < n_s and not base_drops[nb]:
+                            if run_len >= 2 or abs(slot_span[nb]) < c.doc_edge_neighbor_ratio * max(med_ref, 0.14):
+                                slot_drop[nb] = True
+                t_i = t_j + 1
+
+        # Hold-and-relock instead of fatal break when field has <25% valid lines
+        n_valid_slots = sum(1 for d in slot_drop if not d)
+        if n_valid_slots < max(4, int(0.25 * c.lines_per_field)):
+            tail_s = max(0, int(vs_c - self._rx_origin))
+            tail_rms = float(np.sqrt(np.mean(self._rx_buf[tail_s:] ** 2))) if tail_s < len(self._rx_buf) else 0.0
+            if self._eof and (tail_rms < 0.08 or (rx_end - vs_c) < int(0.85 * self._est_period)):
+                return None
+            return self._emit_held_field(vs_c, fi, hdr_ok=hdr_ok)
+
+        self._missed_fields = 0
+
+        # Snapshot prior base luma & checkerboard avg BEFORE updating state
+        prev_Y_base = self._Y_base_tx.copy()
+        prev_Y_cb_avg = 0.5 * (self._Y_cb_hr[:, 0::2] + self._Y_cb_hr[:, 1::2])
+
+        fresh_row = np.zeros(c.height, dtype=bool)
+        self._cached_valid_row.fill(False)
+        dropped_rows: List[int] = []
+        ys0 = c.hs + 2 * c.porch
+        ye0 = ys0 + c.act_y
+
+        for slot_t in range(c.lines_per_field):
+            r_abs = field_rows[self._perm[slot_t]]
+            if slot_drop[slot_t]:
+                dropped_rows.append(int(r_abs))
+                self._row_cb_mask[r_abs, :] = 0
+                continue
+            if slot_early_skipped[slot_t] and slot_cleaned[slot_t] is None:
+                self._Y_base_tx[r_abs] = self._Y_cb_hr[r_abs, cb_phase::2]
+                self._cached_valid_row[r_abs] = True
+                continue
+            if slot_cleaned[slot_t] is None:
+                dropped_rows.append(int(r_abs))
+                self._row_cb_mask[r_abs, :] = 0
+                continue
+
+            sp_abs = abs(slot_span[slot_t])
+            self._span_hist.append(sp_abs)
+            if len(self._span_hist) > 120:
+                del self._span_hist[:-60]
+            vb_eff, vw_eff, sp_eff, _ = clamp_scanline_back_porch(
+                slot_vb[slot_t], slot_vw[slot_t], med_ref, self._ewma_dc
+            )
+            lc = slot_cleaned[slot_t]
+            y_act = np.clip((lc[ys0:ye0] - vb_eff) / sp_eff, 0.0, 1.0)
+            y_80 = apply_shadow_floor_toe_numpy(np.interp(self._yx_dec_dst, self._yx_dec_src, y_act), np)
+
+            self._Y_base_tx[r_abs] = y_80
+            fresh_row[r_abs] = True
+            self._row_has_data[r_abs] = True
+
+            ty = self._r_grid_map[r_abs]
+            for tx in range(c.grid_cols):
+                if mv_bool[ty, tx]:
+                    self._row_cb_mask[r_abs, tx] = 3
+                else:
+                    self._row_cb_mask[r_abs, tx] |= 1 << cb_phase
+
+            pol_t = 1.0 if (slot_t % 2 == 0) else -1.0
+            c_pol = 1.0 if ((r_abs // 8) % 2 == 1) else -1.0
+            c_same_pol = (c_pol * pol_t) > 0.0
+            c_act = lc[ye0 : ye0 + c.act_c]
+            c_s = (
+                np.clip((c_act - vb_eff) / sp_eff, 0.0, 1.0)
+                if c_same_pol
+                else np.clip((vw_eff - c_act) / sp_eff, 0.0, 1.0)
+            )
+            c_8 = np.interp(self._cx_dec_dst, self._cx_dec_src, c_s)
+            if c.cw_half >= 6:
+                c_8[-2] = c_8[-3]
+                c_8[-1] = c_8[-3]
+
+            c_mode = (r_abs // 2) % 4
+            if c_mode == 0:
+                self._Cb_16[r_abs, : c.cw_half] = c_8
+                self._chroma_valid[r_abs, 0] = True
+            elif c_mode == 1:
+                self._Cb_16[r_abs, c.cw_half :] = c_8
+                self._chroma_valid[r_abs, 1] = True
+            elif c_mode == 2:
+                self._Cr_16[r_abs, : c.cw_half] = c_8
+                self._chroma_valid[r_abs, 2] = True
+            else:
+                self._Cr_16[r_abs, c.cw_half :] = c_8
+                self._chroma_valid[r_abs, 3] = True
+
+        if self._early_exit and not scene_cut:
+            for r in range(c.height):
+                if (not fresh_row[r]) and (r not in dropped_rows) and row_band_frozen_warm[r]:
+                    self._Y_base_tx[r] = self._Y_cb_hr[r, cb_phase::2]
+                    self._cached_valid_row[r] = True
+
+        mv_row_cols = mv_grid[self._r_grid_map[:, None], self._c_grid_tx_map[None, :]] > 0.5
+        mv_row_hr = mv_grid[self._r_grid_map[:, None], self._c_grid_map[None, :]] > 0.5
+        if scene_cut:
+            self._cb_age[:] = 99
+            self._chroma_valid[:, :] = False
+        else:
+            for dr_r in dropped_rows:
+                self._chroma_valid[dr_r, :] = False
+
+        self._cb_age += 1
+        for r in range(c.height):
+            if fresh_row[r]:
+                y_r = self._Y_base_tx[r]
+                mv_c = mv_row_cols[r]
+                self._Y_cb_hr[r, 0::2] = np.where(mv_c | (cb_phase == 0), y_r, self._Y_cb_hr[r, 0::2])
+                self._Y_cb_hr[r, 1::2] = np.where(mv_c | (cb_phase == 1), y_r, self._Y_cb_hr[r, 1::2])
+                self._cb_age[r, 0::2] = np.where(mv_c | (cb_phase == 0), 0, self._cb_age[r, 0::2])
+                self._cb_age[r, 1::2] = np.where(mv_c | (cb_phase == 1), 0, self._cb_age[r, 1::2])
+            elif self._cached_valid_row[r]:
+                self._cb_age[r] = np.minimum(self._cb_age[r], 2)
+
+        valid_for_spat = fresh_row | self._cached_valid_row
+        dropped_set = set(dropped_rows)
+        for r in range(c.height):
+            if valid_for_spat[r]:
+                continue
+            was_dropped = r in dropped_set
+            pr = next((k for k in range(r - 1, -1, -1) if valid_for_spat[k]), None)
+            nr = next((k for k in range(r + 1, c.height) if valid_for_spat[k]), None)
+            if pr is not None and nr is not None:
+                a = float(r - pr) / float(nr - pr)
+                y_spat = (1.0 - a) * self._Y_base_tx[pr] + a * self._Y_base_tx[nr]
+            elif pr is not None:
+                y_spat = self._Y_base_tx[pr].copy()
+            elif nr is not None:
+                y_spat = self._Y_base_tx[nr].copy()
+            else:
+                y_spat = self._Y_base_tx[r].copy()
+
+            if was_dropped:
+                mv_eff_row = mv_row_cols[r].copy()
+                ty = int(self._r_grid_map[r])
+                if ty == scrub_slot and not scene_cut:
+                    r_b0, r_b1 = ty * tile_h, (ty + 1) * tile_h
+                    b_fresh = fresh_row[r_b0:r_b1]
+                    if np.any(b_fresh):
+                        tile_w_tx = c.tx_w // c.grid_cols
+                        for tx in range(c.grid_cols):
+                            c0_t, c1_t = tx * tile_w_tx, (tx + 1) * tile_w_tx
+                            mad_t = float(
+                                np.mean(
+                                    np.abs(
+                                        self._Y_base_tx[r_b0:r_b1, c0_t:c1_t][b_fresh]
+                                        - prev_Y_base[r_b0:r_b1, c0_t:c1_t][b_fresh]
+                                    )
+                                )
+                            )
+                            if mad_t < 0.045:
+                                mv_eff_row[c0_t:c1_t] = False
+                use_cache = (
+                    (~mv_eff_row)
+                    & (self._cb_age[r, 0::2] <= 4)
+                    & (self._cb_age[r, 1::2] <= 4)
+                    & (not scene_cut)
+                )
+                y_cache_avg = 0.5 * (self._Y_cb_hr[r, 0::2] + self._Y_cb_hr[r, 1::2])
+                y_cache_tx = np.where(use_cache, self._Y_cb_hr[r, cb_phase::2], y_cache_avg)
+                if (pr is not None) and (nr is not None) and (not scene_cut):
+                    age_ok = (self._cb_age[r, 0::2] <= 4) & (self._cb_age[r, 1::2] <= 4)
+                    cur_d = self._Y_base_tx[nr] - self._Y_base_tx[pr]
+                    prev_d = prev_Y_cb_avg[nr] - prev_Y_cb_avg[pr]
+                    edge_mask = (
+                        age_ok
+                        & (np.abs(cur_d) > 0.12)
+                        & (np.abs(prev_d) > 0.12)
+                        & ((cur_d * prev_d) > 0.0)
+                    )
+                    denom_d = np.where(np.abs(prev_d) > 1e-6, prev_d, 1.0)
+                    a_edge = np.clip((prev_Y_cb_avg[r] - prev_Y_cb_avg[pr]) / denom_d, 0.0, 1.0)
+                    y_spat = np.where(
+                        edge_mask,
+                        (1.0 - a_edge) * self._Y_base_tx[pr] + a_edge * self._Y_base_tx[nr],
+                        y_spat,
+                    )
+                    nb_motion = 0.5 * (
+                        np.abs(self._Y_base_tx[pr] - prev_Y_base[pr])
+                        + np.abs(self._Y_base_tx[nr] - prev_Y_base[nr])
+                    )
+                    w_temp = np.where(age_ok, np.clip((0.065 - nb_motion) / 0.045, 0.0, 1.0), 0.0)
+                    w_temp = np.where(use_cache, 1.0, w_temp)
+                else:
+                    w_temp = use_cache.astype(np.float64)
+
+                y_conc = w_temp * y_cache_tx + (1.0 - w_temp) * y_spat
+                self._Y_base_tx[r] = y_conc
+                self._Y_cb_hr[r, 0::2] = np.where(
+                    use_cache, self._Y_cb_hr[r, 0::2], w_temp * self._Y_cb_hr[r, 0::2] + (1.0 - w_temp) * y_spat
+                )
+                self._Y_cb_hr[r, 1::2] = np.where(
+                    use_cache, self._Y_cb_hr[r, 1::2], w_temp * self._Y_cb_hr[r, 1::2] + (1.0 - w_temp) * y_spat
+                )
+            else:
+                self._Y_base_tx[r] = y_spat
+
+        Y_base_hr = np.empty((c.height, c.disp_w), dtype=np.float64)
+        Y_base_hr[:, :-1:2] = self._Y_base_tx
+        if c.tx_w >= 2:
+            Y_base_hr[:, 1:-1:2] = 0.5 * (self._Y_base_tx[:, :-1] + self._Y_base_tx[:, 1:])
+            Y_base_hr[:, -1] = self._Y_base_tx[:, -1]
+        else:
+            Y_base_hr[:, 1::2] = self._Y_base_tx
+
+        use_weave = (
+            self._dec_decision.enable_refinement
+            and (weave_flag == 1)
+            and (self.weave_pattern != MOVIE_V2_WEAVE_PROGRESSIVE)
+        )
+        if use_weave:
+            warm_static = (~mv_row_hr) & (self._cb_age <= 3) & (not scene_cut)
+            Y_disp = np.where(warm_static, self._Y_cb_hr, Y_base_hr)
+        else:
+            Y_disp = Y_base_hr
+
+        cb_grid = self._Cb_16.copy()
+        cr_grid = self._Cr_16.copy()
+        for half_idx, (c_arr, v_col) in enumerate(((cb_grid, 0), (cb_grid, 1), (cr_grid, 2), (cr_grid, 3))):
+            sl = slice(0, c.cw_half) if (half_idx % 2 == 0) else slice(c.cw_half, 2 * c.cw_half)
+            v_rows = [r for r in range(c.height) if self._chroma_valid[r, v_col]]
+            if not v_rows:
+                continue
+            if len(v_rows) >= 3:
+                combed = c_arr[v_rows, sl].copy()
+                for vi, r in enumerate(v_rows):
+                    rp = v_rows[max(0, vi - 1)]
+                    rn = v_rows[min(len(v_rows) - 1, vi + 1)]
+                    combed[vi] = 0.25 * c_arr[rp, sl] + 0.50 * c_arr[r, sl] + 0.25 * c_arr[rn, sl]
+                c_arr[v_rows, sl] = combed
+            for r in range(c.height):
+                if self._chroma_valid[r, v_col]:
+                    continue
+                pr = next((k for k in reversed(v_rows) if k < r), None)
+                nr = next((k for k in v_rows if k > r), None)
+                if pr is not None and nr is not None:
+                    a = float(r - pr) / float(nr - pr)
+                    c_arr[r, sl] = (1.0 - a) * c_arr[pr, sl] + a * c_arr[nr, sl]
+                elif pr is not None:
+                    c_arr[r, sl] = c_arr[pr, sl]
+                elif nr is not None:
+                    c_arr[r, sl] = c_arr[nr, sl]
+
+        Cb_disp = np.empty((c.height, c.disp_w), dtype=np.float64)
+        Cr_disp = np.empty((c.height, c.disp_w), dtype=np.float64)
+        for r in range(c.height):
+            Cb_disp[r] = np.interp(self._c_xi, self._c_xp, cb_grid[r]) - 0.5
+            Cr_disp[r] = np.interp(self._c_xi, self._c_xp, cr_grid[r]) - 0.5
+        Cb_disp, Cr_disp = apply_black_level_chroma_coring_numpy(Y_disp, Cb_disp, Cr_disp, np)
+
+        R_f = np.clip(Y_disp + 1.402 * Cr_disp, 0.0, 1.0)
+        G_f = np.clip(Y_disp - 0.344136 * Cb_disp - 0.714136 * Cr_disp, 0.0, 1.0)
+        B_f = np.clip(Y_disp + 1.772 * Cb_disp, 0.0, 1.0)
+        rgb_160 = np.clip(np.round(np.stack([R_f, G_f, B_f], axis=-1) * 255.0), 0.0, 255.0).astype(np.uint8)
+        self._last_rgb_160 = rgb_160
+        t_dec_end = time.perf_counter()
+        dec_ms = (t_dec_end - t_f0) * 1000.0
+
+        rgb_480, crt_stats = self.crt.process_frame(
+            rgb_160,
+            bitmap_48=self._last_bitmap,
+            tile_warm_48=tile_warm_48,
+            dropped_rows_120=dropped_rows,
+            scene_cut=scene_cut,
+            early_exit=self._early_exit,
+            enable_chroma_coring=self._enable_chroma_coring,
+            enable_sharpening=self._dec_decision.enable_sharpening,
+        )
+        self._last_rgb_480 = rgb_480
+        t_crt_end = time.perf_counter()
+        crt_ms = (t_crt_end - t_dec_end) * 1000.0 if self._enable_crt else 0.0
+        tot_ms = (t_crt_end - t_f0) * 1000.0
+
+        self.frames_decoded += 1
+        self.dropouts_concealed += len(dropped_rows)
+        self._crt_tiles_total += int(crt_stats["crt_tiles_total"])
+        self._crt_tiles_skipped += int(crt_stats["crt_tiles_skipped"])
+        self._decode_ms_sum += dec_ms
+        self._crt_ms_sum += crt_ms
+        self._total_ms_sum += tot_ms
+        self.speed_ratio = float(c.field_samples) / max(1.0, self._est_period)
+
+        if self.telemetry is not None:
+            ref_i = self._clean_refs_160[min(f_seq, len(self._clean_refs_160) - 1)] if self._clean_refs_160 else None
+            tref_i = (
+                self._throttle_matched_refs_160[min(f_seq, len(self._throttle_matched_refs_160) - 1)]
+                if self._throttle_matched_refs_160
+                else None
+            )
+            dec_st = DecoderFrameState(
+                frame_idx=int(f_seq),
+                field_idx=int(fi),
+                f_start_abs=int(max(0, vs_c - self._vs_len_s // 2)),
+                f_end_abs=int(max(0, vs_c - self._vs_len_s // 2 + int(round(self._est_period)))),
+                rows_transmitted=tuple(sorted(field_rows)),
+                dropped_rows_concealed=tuple(sorted(dropped_rows)),
+                header_crc_ok=bool(hdr_ok),
+                decoded_grid_mode=int(frame_mode),
+                intentional_drops=tuple(self._dec_decision.intentional_drops),
+            )
+            self.telemetry.record_decoder_frame(
+                self._scene,
+                self._run_tag,
+                dec_st,
+                frame_rgb=rgb_160,
+                clean_ref_rgb=ref_i,
+                throttle_matched_ref_rgb=tref_i,
+                speed_comp_factor=self._speed_comp_factor,
+            )
+
+        pcm = self._slice_frame_audio_pcm()
+        rgb_out = rgb_480 if self._enable_crt else rgb_160
+        out_h, out_w = rgb_out.shape[:2]
+
+        meta = {
+            "frame_idx": int(f_seq),
+            "field_idx": int(fi),
+            "profile_id": int(self.profile.profile_id),
+            "weave_pattern": int(self.weave_pattern),
+            "weave_flag": int(weave_flag),
+            "header_crc_ok": bool(hdr_ok),
+            "loss_of_lock": False,
+            "dropped_rows": tuple(sorted(dropped_rows)),
+            "bitmap_48": tuple(int(b) for b in self._last_bitmap),
+            "decode_ms": round(dec_ms, 3),
+            "crt_ms": round(crt_ms, 3),
+            "total_ms": round(tot_ms, 3),
+            "throttle_level": int(self._dec_decision.level),
+            "intentional_drops": tuple(self._dec_decision.intentional_drops),
+            "crt_tiles_skipped": int(crt_stats["crt_tiles_skipped"]),
+        }
+
+        if self.throttle is not None:
+            self._dec_decision = self.throttle.observe_frame(tot_ms)
+
+        self._cur_c = int(vs_c)
+        self._expected_fi = (fi + 1) % max(1, c.interlace)
+        self._trim_rx_history(vs_c)
+
+        return NBSCVideoFrame(
+            rgb_bytes=rgb_out.tobytes(),
+            width=int(out_w),
+            height=int(out_h),
+            frame_index=int(f_seq),
+            field_index=int(fi),
+            fps=float(c.fps),
+            speed_ratio=float(self.speed_ratio),
+            dropouts_concealed=len(dropped_rows),
+            decode_ms=round(dec_ms + crt_ms, 3),
+            capture_ts=time.monotonic(),
+            vitc_recovered=False,
+            audio_pcm_48k=pcm,
+            weave_pattern=int(self.weave_pattern),
+            weave_flag=int(weave_flag),
+            movie_v2_meta=meta,
+        )
+
+    def _process_ready_fields(self) -> List[NBSCVideoFrame]:
+        np = self._np
+        c = self.cfg
+        out: List[NBSCVideoFrame] = []
+        rx_end = self._rx_origin + len(self._rx_buf)
+
+        if not self._locked_initial:
+            min_init = self._start_abs + int(0.65 * self._est_period) + self._need_payload
+            if (not self._eof) and (rx_end < min_init):
+                return out
+            if rx_end - self._rx_origin < self._need_payload:
+                return out
+            w0 = max(self._rx_origin + self._vs_len_s // 2, self._start_abs - int(0.05 * self.sr))
+            w1 = min(rx_end - self._need_payload, self._start_abs + int(0.65 * self._est_period))
+            if w1 <= w0 + 4:
+                return out
+            met = self._local_vsync_metrics(w0, w1, (0,))
+            if met is None:
+                return out
+            s0_loc, fmap = met
+            sc0, env0 = fmap[0]
+            obj0 = sc0 * np.clip(env0 / 0.15, 0.0, 1.0)
+            c0_vs = s0_loc + int(np.argmax(obj0))
+            self._locked_initial = True
+            self._v0_abs = max(0, int(c0_vs) - self._vs_len_s // 2)
+            self._aud_pos = float(self._v0_abs) + (0.02 * float(self.sr)) / self.speed_init
+            self._cur_c = int(c0_vs)
+            self._expected_fi = 0
+            # Decode Field 0 right away!
+            fr0 = self._decode_one_field(c0_vs, 0, relock_cut=False)
+            if fr0 is not None:
+                out.append(fr0)
+            self._relock_pending = False
+
+        # Subsequent fields loop
+        while not self.signal_lost:
+            rx_end = self._rx_origin + len(self._rx_buf)
+            margin_ahead = (
+                int(round(1.65 * self._est_period + self._need_payload))
+                if self._missed_fields >= 1
+                else int(round(1.22 * self._est_period + self._need_payload))
+            )
+            if (not self._eof) and (rx_end < self._cur_c + margin_ahead):
+                break
+            if self._eof and (self._cur_c + self._need_payload > rx_end):
+                break
+
+            pred = float(self._cur_c) + self._est_period
+            relock_cut = False
+            if self._missed_fields >= 1:
+                lo = max(self._rx_origin + self._vs_len_s // 2, int(pred - 1.45 * self._est_period))
+                hi = min(rx_end - self._need_payload, int(pred + 0.65 * self._est_period))
+                if hi <= lo + 4:
+                    break
+                f_cands = tuple(range(max(1, c.interlace)))
+                met = self._local_vsync_metrics(lo, hi, f_cands)
+                if met is None:
+                    break
+                s0_loc, fmap = met
+                best_fi = self._expected_fi
+                best_idx = int(round(pred))
+                best_val = -1.0
+                best_sc = 0.0
+                best_en = 0.0
+                for cand_fi in f_cands:
+                    sc_w, env_w = fmap[cand_fi]
+                    obj_w = sc_w * np.clip(env_w / 0.15, 0.0, 1.0)
+                    bi_loc = int(np.argmax(obj_w))
+                    val = float(obj_w[bi_loc])
+                    if val > best_val:
+                        best_val = val
+                        best_fi = cand_fi
+                        best_idx = s0_loc + bi_loc
+                        best_sc = float(sc_w[bi_loc])
+                        best_en = float(env_w[bi_loc])
+                if best_sc >= 0.40 and best_en >= 0.08:
+                    vs_c = best_idx
+                    fi = best_fi
+                    relock_cut = True
+                else:
+                    vs_c = int(round(pred))
+                    fi = self._expected_fi
+            else:
+                lo = max(self._cur_c + int(0.85 * self._est_period), int(pred - 0.08 * self._est_period))
+                hi = min(rx_end - self._vs_len_s // 2, int(pred + 0.08 * self._est_period))
+                if hi <= lo + 4 or (self._eof and int(pred) + self._need_payload > rx_end):
+                    break
+                fi = self._expected_fi
+                met = self._local_vsync_metrics(lo, hi, (fi,))
+                if met is None:
+                    break
+                s0_loc, fmap = met
+                sc_w, env_w = fmap[fi]
+                obj_w = sc_w * np.clip(env_w / 0.15, 0.0, 1.0)
+                best_i = s0_loc + int(np.argmax(obj_w))
+                if float(sc_w[best_i - s0_loc]) >= 0.35:
+                    step = float(best_i - self._cur_c)
+                    if 0.85 * (float(c.field_samples) / self.speed_init) <= step <= 1.15 * (
+                        float(c.field_samples) / self.speed_init
+                    ):
+                        self._est_period = 0.78 * self._est_period + 0.22 * step
+                    vs_c = best_i
+                else:
+                    vs_c = int(round(pred))
+
+            if vs_c + self._need_payload > rx_end:
+                break
+
+            # Detect clean encoder trailing silence frame at EOF before running field decode
+            if self._eof:
+                chk_s = max(0, vs_c - self._rx_origin)
+                chk_e = min(len(self._rx_buf), chk_s + int(self._est_period))
+                if chk_e > chk_s + 32:
+                    if float(np.sqrt(np.mean(self._rx_buf[chk_s:chk_e] ** 2))) < 0.08 and (
+                        rx_end - vs_c <= int(1.45 * self._est_period)
+                    ):
+                        break
+
+            fr = self._decode_one_field(vs_c, fi, relock_cut=relock_cut)
+            if fr is None:
+                break
+            out.append(fr)
+        return out
+
+    def feed(self, mono_samples: Sequence[float]) -> List[NBSCVideoFrame]:
+        """Push mono 48 kHz tape samples and emit newly decoded Movie v2 frames."""
+        if mono_samples is None or len(mono_samples) == 0:
+            return []
+        np = self._np
+        v_out, a_out = self._fdm_demod.process_np(mono_samples)
+        if len(a_out) > 0:
+            a_arr = np.asarray(a_out, dtype=np.float64)
+            self._aud_buf = np.concatenate([self._aud_buf, a_arr]) if len(self._aud_buf) > 0 else a_arr.copy()
+        if len(v_out) > 0:
+            eq_blocks = self._vid_ols.push(np.asarray(v_out, dtype=np.float64))
+            if eq_blocks:
+                blk = np.concatenate(eq_blocks) if len(eq_blocks) > 1 else eq_blocks[0]
+                self._rx_buf = np.concatenate([self._rx_buf, blk]) if len(self._rx_buf) > 0 else blk.copy()
+        return self._process_ready_fields()
+
+    def mark_eof(self) -> List[NBSCVideoFrame]:
+        """Flush buffered FDM/EQ tails and decode remaining complete trailing fields."""
+        np = self._np
+        self._eof = True
+        v_tail, a_tail = self._fdm_demod.flush_np()
+        if len(a_tail) > 0:
+            a_arr = np.asarray(a_tail, dtype=np.float64)
+            self._aud_buf = np.concatenate([self._aud_buf, a_arr]) if len(self._aud_buf) > 0 else a_arr.copy()
+        if len(v_tail) > 0:
+            eq_blocks = self._vid_ols.push(np.asarray(v_tail, dtype=np.float64))
+            if eq_blocks:
+                blk = np.concatenate(eq_blocks) if len(eq_blocks) > 1 else eq_blocks[0]
+                self._rx_buf = np.concatenate([self._rx_buf, blk]) if len(self._rx_buf) > 0 else blk.copy()
+        fl_blocks = self._vid_ols.flush()
+        if fl_blocks:
+            blk = np.concatenate(fl_blocks) if len(fl_blocks) > 1 else fl_blocks[0]
+            self._rx_buf = np.concatenate([self._rx_buf, blk]) if len(self._rx_buf) > 0 else blk.copy()
+        return self._process_ready_fields()
+
+    def get_stats(self) -> Dict[str, Any]:
+        n_f = max(1, self.frames_decoded)
+        crc_pct = 100.0 * float(self.crc_passes) / float(max(1, self.crc_checks))
+        return {
+            "movie_mode_v2": True,
+            "profile_name": self.profile.name,
+            "profile_id": int(self.profile.profile_id),
+            "weave_pattern": int(self.weave_pattern),
+            "frames_decoded": int(self.frames_decoded),
+            "dropouts_concealed": int(self.dropouts_concealed),
+            "loss_of_lock_fields": int(self.loss_of_lock_fields),
+            "header_crc_checks": int(self.crc_checks),
+            "header_crc_passes": int(self.crc_passes),
+            "header_crc_pass_pct": round(crc_pct, 2),
+            "movie_preframe_crc_pass_pct": round(crc_pct, 1),
+            "movie_mode_counts": dict(self.mode_counts),
+            "mean_decode_ms": round(self._decode_ms_sum / float(n_f), 3),
+            "mean_crt_ms": round(self._crt_ms_sum / float(n_f), 3),
+            "mean_total_ms": round(self._total_ms_sum / float(n_f), 3),
+            "scanline_skip_pct": round(
+                100.0 * float(self._scanlines_skipped) / float(max(1, self._scanlines_total)), 2
+            ),
+            "crt_tile_skip_pct": round(
+                100.0 * float(self._crt_tiles_skipped) / float(max(1, self._crt_tiles_total)), 2
+            ),
+            "throttle": (
+                {
+                    "budget_ms": self.throttle.cfg.budget_ms,
+                    "simulated_slowdown_factor": self.throttle.cfg.simulated_slowdown_factor,
+                    "peak_level": self.throttle.peak_level,
+                    "shed_events_by_type": dict(self.throttle.shed_events_by_type),
+                    "history_len": len(self.throttle.history),
+                }
+                if self.throttle is not None
+                else None
+            ),
+        }

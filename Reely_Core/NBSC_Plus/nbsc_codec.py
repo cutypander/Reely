@@ -1920,14 +1920,57 @@ class NBSCVideoCodec:
         start_sec: Optional[float] = None,
         movie_res_mode: str = "auto",
         movie_audio_mode: str = MOVIE_AUDIO_DEFAULT,
+        movie_mode_v2: bool = False,
+        movie_v2_weave: int = 0,
     ) -> Dict[str, Any]:
         """
         Encode any video or still image into an NBSC v2 hybrid binary-FEC +
         tiled polarity-alternating component MAC WAV (`hifi` or `worn_deck`).
         Supports both optional presets and arbitrary freeform `[Width x Height]`,
         `[Target FPS]`, `[Channels]`, custom `[Low Hz – High Hz]` passbands, and
-        opt-in asymmetric Movie Mode (`movie_mode=True`).
+        opt-in asymmetric Movie Mode (`movie_mode=True` or `movie_mode_v2=True`).
         """
+        if bool(movie_mode_v2):
+            from Reely_Core.NBSC_Plus.nbsc_movie_v2 import encode_movie_v2_wav
+
+            eff_tier = str(tape_type or ("worn_portable" if encoding_mode == "worn_deck" else "type_i")).strip()
+            res_v2 = encode_movie_v2_wav(
+                video_path,
+                output_wav_path,
+                profile_or_tier=eff_tier,
+                weave_pattern=int(movie_v2_weave),
+                worn_deck=(encoding_mode == "worn_deck" or eff_tier.lower() == "worn_portable"),
+                max_duration_sec=max_duration_sec,
+            )
+            hdr_v2 = res_v2.get("stream_header", {})
+            w_v2 = int(hdr_v2.get("width", 160))
+            h_v2 = int(hdr_v2.get("height", 120))
+            fps_v2 = float(res_v2.get("fps", 4.974))
+            return {
+                "output_wav_path": output_wav_path,
+                "preset": "movie_mode_v2",
+                "preset_label": f"Movie Mode v2 ({res_v2.get('profile_name', eff_tier)})",
+                "width": w_v2,
+                "height": h_v2,
+                "output_width": w_v2,
+                "dar_height": h_v2,
+                "fps": fps_v2,
+                "channels": 1,
+                "color": bool(color),
+                "movie_mode": True,
+                "movie_mode_v2": True,
+                "is_movie_fdm": True,
+                "movie_res_mode": str(movie_res_mode or "auto"),
+                "movie_audio_mode": "movie_mode_v2",
+                "vbi_mod_mode": 3,
+                "tape_type": eff_tier,
+                "profile_name": res_v2.get("profile_name"),
+                "profile_id": int(res_v2.get("profile_id", 0)),
+                "weave_pattern": int(res_v2.get("weave_pattern", 0)),
+                "frames_encoded": int(res_v2.get("frames_encoded", 0)),
+                "written_samples": int(res_v2.get("written_samples", 0)),
+                "stream_header": hdr_v2,
+            }
         np, sp_signal, sp_ndimage = cls._ensure_deps()
         p_key = preset if preset in cls.PRESETS else "r10_standard"
         cfg = dict(cls.PRESETS[p_key])
@@ -3905,6 +3948,7 @@ class NBSCVideoCodec:
         tbc_tier: str = "tier2_frac_phase",
         demuffle_eq: bool = False,
         movie_restore_dar: bool = True,
+        movie_v2_crt: bool = True,
     ) -> Dict[str, Any]:
         """
         Demodulate an NBSC v2 (or legacy NBSC v1) WAV back into a playable MP4
@@ -4048,6 +4092,7 @@ class NBSCVideoCodec:
                     tbc_tier=tbc_tier,
                     skip_live_split_audio=has_scipy,
                     movie_restore_dar=bool(movie_restore_dar),
+                    enable_crt_v2=bool(movie_v2_crt),
                 )
             except _NBSCNoV2HeaderError:
                 if not has_scipy or np is None:
@@ -4163,6 +4208,7 @@ class NBSCVideoCodec:
                 "vision_packets_verified": int(stats.get("vision_packets_verified", 0)),
                 "vision_crc_pass_pct": float(stats.get("vision_crc_pass_pct", 0.0)),
                 "movie_mode": bool(getattr(hdr_obj, "movie_mode", False)),
+                "movie_mode_v2": bool(getattr(hdr_obj, "is_movie_mode_v2", False)),
                 "is_movie_fdm": bool(getattr(hdr_obj, "is_movie_fdm", False)),
                 "movie_audio_mode": (
                     hdr_obj.movie_fdm_key

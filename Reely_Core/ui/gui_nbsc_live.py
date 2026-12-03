@@ -99,6 +99,7 @@ class NBSCLiveController:
         self.volume_pct: int = max(0, min(100, int(bridge.settings.get("live_nbsc_volume", 80))))
         self.volume: float = self.volume_pct / 100.0
         self.muted: bool = bool(bridge.settings.get("live_nbsc_muted", False))
+        self.v2_crt_enabled: bool = bool(bridge.settings.get("live_nbsc_v2_crt", True))
         self.paused: bool = False
         self._on_wake_ui_cb: Optional[Callable[[], None]] = None
 
@@ -113,6 +114,14 @@ class NBSCLiveController:
     def set_auto_open(self, enabled: bool) -> None:
         self.auto_open_enabled = bool(enabled)
         self.bridge.update_setting("auto_open_live_nbsc", self.auto_open_enabled)
+
+    def set_v2_crt_enabled(self, enabled: bool) -> None:
+        self.v2_crt_enabled = bool(enabled)
+        self.bridge.update_setting("live_nbsc_v2_crt", self.v2_crt_enabled)
+        with self._lock:
+            sess = self.active_session
+        if sess is not None and hasattr(sess, "set_v2_crt_enabled"):
+            sess.set_v2_crt_enabled(self.v2_crt_enabled)
 
     def set_buffer_mode(self, mode_key: str) -> None:
         self.buffer_mode = str(mode_key or "auto")
@@ -337,6 +346,7 @@ class NBSCLiveController:
                 initial_volume=self.volume,
                 initial_muted=self.muted,
             )
+            sess.set_v2_crt_enabled(self.v2_crt_enabled)
             with self._lock:
                 self.wav_feeder = feeder
             self.attach_session(sess)
@@ -932,6 +942,14 @@ def build_tk_nbsc_live_page(
         style="Sub.TCheckbutton",
         variable=tk_auto_var,
         command=lambda: ctrl.set_auto_open(tk_auto_var.get()),
+    ).pack(side="left", padx=(0, 10))
+    tk_crt_v2_var = tk.BooleanVar(value=ctrl.v2_crt_enabled)
+    ttk.Checkbutton(
+        opt_row,
+        text="CRT 480x360",
+        style="Sub.TCheckbutton",
+        variable=tk_crt_v2_var,
+        command=lambda: ctrl.set_v2_crt_enabled(tk_crt_v2_var.get()),
     ).pack(side="left")
 
     ribbon1 = make_tk_ribbon(parent_page, pad_top=4)

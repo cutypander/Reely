@@ -843,6 +843,7 @@ DEFAULT_NBSC_ENCODE_PREFS: Dict[str, Any] = {
     "override_empirical_limits": False,
     "max_duration_sec": 0,
     "movie_mode": False,
+    "movie_mode_v2": False,
     "movie_detail_ch2": False,
     "movie_res_mode": "auto",
     "movie_restore_dar": True,
@@ -948,6 +949,8 @@ def _sanitize_nbsc_prefs(raw: Dict[str, Any], fallback_tape_type: Optional[str] 
             prefs["max_duration_sec"] = max(0, min(7200, int(round(float(raw["max_duration_sec"])))))
         if "movie_mode" in raw:
             prefs["movie_mode"] = bool(raw["movie_mode"])
+        if "movie_mode_v2" in raw:
+            prefs["movie_mode_v2"] = bool(raw["movie_mode_v2"])
         if "movie_detail_ch2" in raw:
             prefs["movie_detail_ch2"] = bool(raw["movie_detail_ch2"])
         if "movie_res_mode" in raw and isinstance(raw["movie_res_mode"], str):

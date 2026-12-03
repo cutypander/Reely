@@ -191,7 +191,7 @@ class _MovieFDMDemodStream:
             self._vid_st = [0.0, 0.0, 0.0, 0.0]
             self._lo_idx = 0
 
-    def _run_np_window(self, win: Any, core_n: int) -> Tuple[List[float], List[float]]:
+    def _run_np_window_arr(self, win: Any, core_n: int) -> Tuple[Any, Any]:
         np = self._np
         L = len(win)
         X = np.fft.rfft(win, n=self.fft_n)
@@ -214,7 +214,76 @@ class _MovieFDMDemodStream:
         z_v = np.fft.ifft(Z_v, n=self.fft_n)[:L]
         sl = slice(self.pad, self.pad + core_n)
         v_core = np.real(z_v[sl] * carrier_conj[sl]) / 0.36
+        return v_core, a_core
+
+    def _run_np_window(self, win: Any, core_n: int) -> Tuple[List[float], List[float]]:
+        v_core, a_core = self._run_np_window_arr(win, core_n)
         return v_core.tolist(), a_core.tolist()
+
+    def process_np(self, chunk: Any) -> Tuple[Any, Any]:
+        """Zero-copy NumPy chunk processing returning `(video_arr, audio_arr)`."""
+        if self._np is None:
+            v_l, a_l = self.process(chunk)
+            return v_l, a_l
+        np = self._np
+        if chunk is None or len(chunk) == 0:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty
+        arr = np.asarray(chunk, dtype=np.float64).ravel()
+        self._q.append(arr)
+        self._q_len += len(arr)
+
+        need = self.block_size + 2 * self.pad
+        if len(self._tail) + self._q_len < need:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty
+
+        all_in = np.concatenate([self._tail, *list(self._q)])
+        self._q.clear()
+        self._q_len = 0
+
+        v_parts: List[Any] = []
+        a_parts: List[Any] = []
+        pos = 0
+        n_all = len(all_in)
+        while n_all - pos >= need:
+            win = all_in[pos : pos + need]
+            vc, ac = self._run_np_window_arr(win, self.block_size)
+            v_parts.append(vc)
+            a_parts.append(ac)
+            pos += self.block_size
+        self._tail = all_in[pos:].copy()
+        v_cat = np.concatenate(v_parts) if len(v_parts) > 1 else v_parts[0]
+        a_cat = np.concatenate(a_parts) if len(a_parts) > 1 else a_parts[0]
+        return v_cat, a_cat
+
+    def flush_np(self) -> Tuple[Any, Any]:
+        """Zero-copy NumPy flush returning `(video_arr, audio_arr)`."""
+        if self._np is None:
+            return self.flush()
+        np = self._np
+        all_in = np.concatenate([self._tail, *list(self._q)]) if self._q else self._tail
+        self._q.clear()
+        self._q_len = 0
+        rem = len(all_in) - self.pad
+        self._tail = np.zeros(self.pad, dtype=np.float64)
+        if rem <= 0:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty
+        buf = np.concatenate([all_in, np.zeros(self.pad, dtype=np.float64)])
+        v_parts: List[Any] = []
+        a_parts: List[Any] = []
+        pos = 0
+        while rem > 0:
+            take = min(rem, self.block_size)
+            vc, ac = self._run_np_window_arr(buf[pos : pos + take + 2 * self.pad], take)
+            v_parts.append(vc)
+            a_parts.append(ac)
+            pos += take
+            rem -= take
+        v_cat = np.concatenate(v_parts) if len(v_parts) > 1 else v_parts[0]
+        a_cat = np.concatenate(a_parts) if len(a_parts) > 1 else a_parts[0]
+        return v_cat, a_cat
 
     @staticmethod
     def _biquad_step(x: float, coeff: Tuple[float, float, float, float, float], st: List[float]) -> float:
@@ -2450,6 +2519,14 @@ class NBSCStreamDecoder:
         tbc_tier: str = "tier2_frac_phase",
         skip_live_split_audio: bool = False,
         movie_restore_dar: bool = True,
+        live_mode: bool = False,
+        enable_crt_v2: bool = True,
+        v2_throttle_cfg: Optional[Any] = None,
+        v2_telemetry: Optional[Any] = None,
+        v2_scene: str = "",
+        v2_run_tag: str = "",
+        v2_clean_refs_160: Optional[Sequence[Any]] = None,
+        v2_throttle_matched_refs_160: Optional[Sequence[Any]] = None,
     ) -> None:
         self.header = header
         self.geom = header.derived_geometry(sample_rate=sample_rate)
@@ -2464,6 +2541,65 @@ class NBSCStreamDecoder:
         self._np = _try_import_numpy()
         self.is_movie_mode = bool(getattr(header, "movie_mode", False))
         self.is_movie_fdm = bool(getattr(header, "is_movie_fdm", False))
+        self.is_movie_mode_v2 = bool(getattr(header, "is_movie_mode_v2", False))
+        self._v2_decoder: Optional[Any] = None
+        if self.is_movie_mode_v2:
+            from Reely_Core.NBSC_Plus.nbsc_movie_v2 import (
+                AutoThrottleConfig,
+                NBSCMovieV2StreamDecoder,
+            )
+            from Reely_Core.NBSC_Plus.tape_profiles import get_tape_profile_by_id
+
+            prof = get_tape_profile_by_id(header.movie_v2_profile_id)
+            eff_throttle = (
+                v2_throttle_cfg
+                if v2_throttle_cfg is not None
+                else (AutoThrottleConfig(budget_ms=prof.native_budget_ms) if live_mode else None)
+            )
+            self._v2_decoder = NBSCMovieV2StreamDecoder(
+                header=header,
+                speed_init=speed_init,
+                start_abs=start_abs,
+                sample_rate=self.sample_rate,
+                enable_crt=bool(enable_crt_v2),
+                throttle_cfg=eff_throttle,
+                telemetry=v2_telemetry,
+                scene=v2_scene,
+                run_tag=v2_run_tag,
+                clean_refs_160=v2_clean_refs_160,
+                throttle_matched_refs_160=v2_throttle_matched_refs_160,
+            )
+            self.compositor: Any = None
+            self.backend = "movie_v2_numpy"
+            self._fdm_demod: Optional[_MovieFDMDemodStream] = None
+            self._fdm_fadein_done: bool = False
+            self.trackers = []
+            self._ch_queues: List[deque] = []
+            self._split_r_buf: List[float] = []
+            self._split_r_origin: int = 0
+            self._split_r_cursor: Optional[int] = None
+            self._split_r_hp_prev_x: float = 0.0
+            self._split_r_hp_prev_y: float = 0.0
+            self._split_r_rms_hist: List[float] = []
+            self._split_r_pk_abs: float = 0.0
+            self._split_r_gate_prev: float = 1.0
+            self.first_split_a0: Optional[int] = None
+            self.last_split_a1: int = 0
+            self._vbi_prev_tail: float = 0.0
+            self._aud_sample_accum: float = 0.0
+            self.vbi_data_packets: List[bytes] = []
+            self.vbi_data_crc_checks: int = 0
+            self.vbi_data_crc_passes: int = 0
+            self.vision_tracker = NBSCVisionDecoderTracker(enabled=False, color=True)
+            self.vision_packets: List[Tuple[int, int, int]] = []
+            self._last_movie_hdr: Optional[NBSCMovieFrameHeader] = None
+            self.movie_preframe_crc_checks: int = 0
+            self.movie_preframe_crc_passes: int = 0
+            self.movie_mode_counts: Dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
+            self.frames_decoded = 0
+            self.dropouts_concealed = 0
+            self.speed_ratio = float(speed_init)
+            return
         if self.is_movie_mode:
             self.compositor: Any = NBSCMovieCompositor(
                 header, use_numpy=(self._np is not None), restore_dar=self.movie_restore_dar
@@ -2535,8 +2671,27 @@ class NBSCStreamDecoder:
                 del self._split_r_buf[:drop_n]
                 self._split_r_origin += drop_n
 
+    def _sync_v2_stats(self) -> None:
+        dec = self._v2_decoder
+        if dec is None:
+            return
+        self.frames_decoded = int(dec.frames_decoded)
+        self.dropouts_concealed = int(dec.dropouts_concealed)
+        self.speed_ratio = float(dec.speed_ratio)
+        self.movie_preframe_crc_checks = int(dec.crc_checks)
+        self.movie_preframe_crc_passes = int(dec.crc_passes)
+        self.movie_mode_counts = dict(dec.mode_counts)
+
+    def set_v2_crt_enabled(self, enabled: bool) -> None:
+        if self._v2_decoder is not None:
+            self._v2_decoder.set_crt_enabled(bool(enabled))
+
     def feed_channels(self, ch_floats: Sequence[Sequence[float]]) -> List[NBSCVideoFrame]:
         t0 = time.monotonic()
+        if self.is_movie_mode_v2 and self._v2_decoder is not None:
+            frames = self._v2_decoder.feed(ch_floats[0] if ch_floats else ())
+            self._sync_v2_stats()
+            return frames
         if self.is_movie_fdm and self._fdm_demod is not None:
             v_out, a_out = self._fdm_demod.process(ch_floats[0])
             if a_out:
@@ -2567,6 +2722,10 @@ class NBSCStreamDecoder:
 
     def mark_eof(self) -> List[NBSCVideoFrame]:
         t0 = time.monotonic()
+        if self.is_movie_mode_v2 and self._v2_decoder is not None:
+            frames = self._v2_decoder.mark_eof()
+            self._sync_v2_stats()
+            return frames
         if self.is_movie_fdm and self._fdm_demod is not None:
             v_tail, a_tail = self._fdm_demod.flush()
             if a_tail:
@@ -2583,6 +2742,8 @@ class NBSCStreamDecoder:
 
     @property
     def signal_lost(self) -> bool:
+        if self.is_movie_mode_v2 and self._v2_decoder is not None:
+            return bool(self._v2_decoder.signal_lost)
         return all(t._signal_lost for t in self.trackers)
 
     def _synthesize_dead_channel_field(
@@ -2858,6 +3019,13 @@ class NBSCStreamDecoder:
         tbc_tier: str = "tier2_frac_phase",
         skip_live_split_audio: bool = False,
         movie_restore_dar: bool = True,
+        enable_crt_v2: bool = True,
+        v2_throttle_cfg: Optional[Any] = None,
+        v2_telemetry: Optional[Any] = None,
+        v2_scene: str = "",
+        v2_run_tag: str = "",
+        v2_clean_refs_160: Optional[Sequence[Any]] = None,
+        v2_throttle_matched_refs_160: Optional[Sequence[Any]] = None,
     ) -> Tuple[NBSCStreamHeader, Dict[str, Any]]:
         """
         Bounded O(1)-memory streaming WAV -> `NBSCVideoFrame` decoder.
@@ -3023,6 +3191,14 @@ class NBSCStreamDecoder:
                 tbc_tier=tbc_tier,
                 skip_live_split_audio=skip_live_split_audio,
                 movie_restore_dar=movie_restore_dar,
+                live_mode=False,
+                enable_crt_v2=bool(enable_crt_v2),
+                v2_throttle_cfg=v2_throttle_cfg,
+                v2_telemetry=v2_telemetry,
+                v2_scene=v2_scene,
+                v2_run_tag=v2_run_tag,
+                v2_clean_refs_160=v2_clean_refs_160,
+                v2_throttle_matched_refs_160=v2_throttle_matched_refs_160,
             )
             speed_sum = 0.0
             speed_cnt = 0
@@ -3080,7 +3256,12 @@ class NBSCStreamDecoder:
             if decoder.movie_preframe_crc_checks > 0
             else 0.0
         )
-        return decoder.header, {
+        v2_stats = (
+            decoder._v2_decoder.get_stats()
+            if (decoder.is_movie_mode_v2 and decoder._v2_decoder is not None)
+            else {}
+        )
+        out_stats: Dict[str, Any] = {
             "frames_decoded": decoder.frames_decoded,
             "dropouts_concealed": decoder.dropouts_concealed,
             "avg_speed_ratio": round(avg_spd, 4),
@@ -3094,6 +3275,7 @@ class NBSCStreamDecoder:
             "vision_crc_pass_pct": vision_crc_pct,
             "vision_packets_sample": list(decoder.vision_packets),
             "movie_mode": bool(decoder.is_movie_mode),
+            "movie_mode_v2": bool(decoder.is_movie_mode_v2),
             "movie_preframe_crc_pass_pct": movie_crc_pct,
             "movie_mode_counts": dict(decoder.movie_mode_counts),
             "data_start_48k": data_start_global,
@@ -3103,6 +3285,9 @@ class NBSCStreamDecoder:
             "wav_sr_in": n_wav_sr,
             "wav_total_48k": n_wav_total_48k,
         }
+        if v2_stats:
+            out_stats.update(v2_stats)
+        return decoder.header, out_stats
 
     @classmethod
     def decode_wav_to_rgb_frames(
@@ -3171,6 +3356,7 @@ class NBSCLiveSession:
         self._volume = max(0.0, min(1.0, float(initial_volume)))
         self._muted = bool(initial_muted)
         self._movie_restore_dar = bool(movie_restore_dar)
+        self._v2_crt_enabled: bool = True
         self._audio_player: Optional[Any] = None
 
         self._np = _try_import_numpy()
@@ -3333,6 +3519,14 @@ class NBSCLiveSession:
             self._enable_audio_output = en
         if not en:
             self._stop_audio_player()
+
+    def set_v2_crt_enabled(self, enabled: bool) -> None:
+        en = bool(enabled)
+        with self._lock:
+            self._v2_crt_enabled = en
+            dec = self._decoder
+        if dec is not None:
+            dec.set_v2_crt_enabled(en)
 
     def abort(self) -> None:
         self._abort_evt.set()
@@ -3596,6 +3790,8 @@ class NBSCLiveSession:
             sample_rate=SAMPLE_RATE,
             compensation=self.compensation,
             movie_restore_dar=self._movie_restore_dar,
+            live_mode=True,
+            enable_crt_v2=self._v2_crt_enabled,
         )
         disp_w, disp_h = hdr.display_size(movie_restore_dar=self._movie_restore_dar)
         buf = NBSCPlaybackBuffer(
