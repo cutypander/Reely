@@ -19,6 +19,8 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import shutil
+import subprocess
 import wave
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -561,6 +563,305 @@ def run_qualification_run(
     return payload
 
 
+def audit_wav_and_mp4_safety(
+    wav_path: str,
+    mp4_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Stream-audit WAV & optional MP4 outputs for hardware/software safety & A/V duration alignment."""
+    np, _, _ = _load_nbsc_dsp_backends()
+    violations: List[str] = []
+    wav_info: Dict[str, Any] = {}
+    if not os.path.isfile(wav_path):
+        return {"safe": False, "wav": wav_info, "mp4": {}, "violations": [f"Missing WAV: {wav_path}"]}
+
+    total_sum = 0.0
+    total_sq = 0.0
+    total_n = 0
+    peak_abs = 0.0
+    max_clip_run = 0
+    cur_clip_run = 0
+    first_samp: Optional[float] = None
+    last_samp: float = 0.0
+
+    with wave.open(wav_path, "rb") as wf:
+        n_ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        n_frames = wf.getnframes()
+        if sr != 48000 or sw != 2 or n_frames <= 0:
+            violations.append(f"Invalid WAV format (ch={n_ch}, sw={sw}, sr={sr}, n={n_frames})")
+        while True:
+            raw = wf.readframes(32768)
+            if not raw:
+                break
+            arr = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+            if len(arr) == 0:
+                break
+            if first_samp is None:
+                first_samp = float(arr[0])
+            last_samp = float(arr[-1])
+            total_n += len(arr)
+            total_sum += float(np.sum(arr))
+            total_sq += float(np.sum(arr * arr))
+            a_abs = np.abs(arr)
+            peak_abs = max(peak_abs, float(np.max(a_abs)))
+            clipped = a_abs >= 0.9995
+            if np.any(clipped):
+                for c_flag in clipped:
+                    if c_flag:
+                        cur_clip_run += 1
+                        if cur_clip_run > max_clip_run:
+                            max_clip_run = cur_clip_run
+                    else:
+                        cur_clip_run = 0
+            else:
+                cur_clip_run = 0
+
+    dc_offset = (total_sum / float(max(1, total_n))) if total_n > 0 else 0.0
+    rms_val = math.sqrt(total_sq / float(max(1, total_n))) if total_n > 0 else 0.0
+    first_val = abs(first_samp or 0.0)
+    last_val = abs(last_samp)
+
+    if abs(dc_offset) > 0.008:
+        violations.append(f"Excessive DC offset: {dc_offset:+.5f}")
+    if max_clip_run >= 12:
+        violations.append(f"Sustained hard-rail clipping: {max_clip_run} consecutive samples")
+    if first_val > 0.05 or last_val > 0.05:
+        violations.append(f"Loud boundary transient (head={first_val:.4f}, tail={last_val:.4f})")
+    if rms_val > 0.70:
+        violations.append(f"Excessive RMS power: {rms_val:.4f}")
+
+    wav_info = {
+        "samples": int(total_n),
+        "sr": int(sr),
+        "dc_offset": round(dc_offset, 6),
+        "rms": round(rms_val, 5),
+        "peak_abs": round(peak_abs, 5),
+        "max_clip_run": int(max_clip_run),
+        "head_abs": round(first_val, 5),
+        "tail_abs": round(last_val, 5),
+    }
+
+    mp4_info: Dict[str, Any] = {}
+    if mp4_path is not None:
+        if not os.path.isfile(mp4_path):
+            violations.append(f"Missing MP4: {mp4_path}")
+        else:
+            fp_bin = shutil.which("ffprobe")
+            if fp_bin:
+                raw_j = subprocess.check_output(
+                    [fp_bin, "-v", "error", "-show_streams", "-show_format", "-of", "json", mp4_path],
+                    text=True,
+                )
+                probe = json.loads(raw_j)
+                streams = probe.get("streams", [])
+                vs = [s for s in streams if s.get("codec_type") == "video"]
+                as_ = [s for s in streams if s.get("codec_type") == "audio"]
+                if not vs or not as_:
+                    violations.append(f"MP4 missing streams (video={len(vs)}, audio={len(as_)})")
+                else:
+                    v_dur = float(vs[0].get("duration") or probe.get("format", {}).get("duration") or 0.0)
+                    a_dur = float(as_[0].get("duration") or probe.get("format", {}).get("duration") or 0.0)
+                    av_diff = abs(v_dur - a_dur)
+                    if v_dur <= 0.0 or a_dur <= 0.0:
+                        violations.append(f"Zero MP4 stream duration (v={v_dur:.3f}, a={a_dur:.3f})")
+                    if av_diff > 0.30:
+                        violations.append(f"MP4 A/V duration skew {av_diff:.3f}s > 0.30s")
+                    mp4_info = {
+                        "video_codec": vs[0].get("codec_name"),
+                        "pix_fmt": vs[0].get("pix_fmt"),
+                        "width": int(vs[0].get("width", 0)),
+                        "height": int(vs[0].get("height", 0)),
+                        "audio_codec": as_[0].get("codec_name"),
+                        "video_dur_s": round(v_dur, 4),
+                        "audio_dur_s": round(a_dur, 4),
+                        "av_diff_s": round(av_diff, 4),
+                    }
+
+    return {
+        "safe": len(violations) == 0,
+        "wav": wav_info,
+        "mp4": mp4_info,
+        "violations": violations,
+    }
+
+
+def run_escalation_boundary_sweep(
+    clip_path: str,
+    profile_or_tier: Union[str, TapeProfile] = "type_i",
+    out_dir: str = ".",
+    *,
+    max_duration_sec: Optional[float] = None,
+    seed: int = 1337,
+) -> Dict[str, Any]:
+    """Escalate SNR, bandwidth LP, speed/wow, and dropout ms until regression, recording last-safe rung."""
+    np, _, _ = _load_nbsc_dsp_backends()
+    os.makedirs(out_dir, exist_ok=True)
+    prof = profile_or_tier if isinstance(profile_or_tier, TapeProfile) else get_tape_profile(profile_or_tier)
+    cs = prof.channel_spec
+
+    clean_wav = os.path.join(out_dir, f"{prof.name.lower()}_esc_clean.wav")
+    clean_tape_wav = os.path.join(out_dir, f"{prof.name.lower()}_esc_clean_tape.wav")
+    sim_wav = os.path.join(out_dir, f"{prof.name.lower()}_esc_step.wav")
+
+    enc_res = encode_movie_v2_wav(
+        clip_path, clean_wav, prof, max_duration_sec=max_duration_sec, collect_truths=True
+    )
+    clean_safety = audit_wav_and_mp4_safety(clean_wav)
+
+    simulate_tape_wav(clean_wav, clean_tape_wav, prof, dropouts_enabled=False, seed=seed)
+    nominal_safety = audit_wav_and_mp4_safety(clean_tape_wav)
+
+    clean_refs_160: List[Any] = []
+    NBSCStreamDecoder.stream_decode_wav(
+        clean_tape_wav,
+        lambda fr: clean_refs_160.append(
+            np.frombuffer(fr.rgb_bytes, dtype=np.uint8).reshape((fr.height, fr.width, 3)).copy()
+        ),
+        enable_crt_v2=False,
+    )
+
+    n_cl = len(clean_refs_160)
+    tgt_fi = min(max(4, n_cl // 2), max(0, n_cl - 3))
+    mid_in_s = float(enc_res.get("fdm_start_sample", 0)) + (float(tgt_fi) + 0.50) * float(prof.codec_cfg.field_samples)
+    mid_t_s = round(mid_in_s / float(prof.codec_cfg.sr), 4)
+
+    def _eval_sim_cfg(sim_cfg: TapeSimConfig) -> Dict[str, Any]:
+        # Match clean-tape reference when speed_err escalates beyond nominal
+        ref_list = clean_refs_160
+        if abs(sim_cfg.speed_err - cs.speed_err) > 1e-5:
+            alt_ref_wav = os.path.join(out_dir, "_esc_spd_ref.wav")
+            spd_only = TapeSimConfig(
+                lp_hz=sim_cfg.lp_hz,
+                snr_db=cs.snr_db,
+                saturation_drive=cs.saturation_drive,
+                speed_err=sim_cfg.speed_err,
+                wow_depth=sim_cfg.wow_depth,
+                flutter_depth=sim_cfg.flutter_depth,
+                dropouts_enabled=False,
+                seed=seed,
+            )
+            simulate_tape_wav(clean_wav, alt_ref_wav, spd_only, dropouts_enabled=False, seed=seed)
+            ref_list = []
+            NBSCStreamDecoder.stream_decode_wav(
+                alt_ref_wav,
+                lambda fr: ref_list.append(
+                    np.frombuffer(fr.rgb_bytes, dtype=np.uint8).reshape((fr.height, fr.width, 3)).copy()
+                ),
+                enable_crt_v2=False,
+            )
+
+        sim_st = simulate_tape_wav(clean_wav, sim_wav, sim_cfg, seed=seed)
+        tel = TelemetryEngine()
+        for et in enc_res.get("encoder_truths", []):
+            tel.record_encoder_truth(os.path.basename(clip_path), "esc", et)
+        for dw in sim_st.get("dropout_windows", []):
+            tel.record_channel_dropout(
+                os.path.basename(clip_path),
+                "esc",
+                ChannelDropoutSpan(
+                    s0=int(dw["s0"]),
+                    s1=int(dw["s1"]),
+                    t_start_sec=float(dw["t_sec"]),
+                    duration_ms=float(dw["duration_ms"]),
+                    depth_db=float(dw["depth_db"]),
+                ),
+            )
+        _, dec_st = NBSCStreamDecoder.stream_decode_wav(
+            sim_wav,
+            lambda _fr: None,
+            enable_crt_v2=False,
+            v2_telemetry=tel,
+            v2_scene=os.path.basename(clip_path),
+            v2_run_tag="esc",
+            v2_clean_refs_160=ref_list,
+        )
+        tax = tel.summarize()["aggregate"]["taxonomy_unit_counts"]
+        crc = float(dec_st.get("header_crc_pass_pct", 0.0))
+        lol = int(dec_st.get("loss_of_lock_fields", 0))
+        faults = int(tax.get("UNCONCEALED_FAULT", 0))
+        passed = (crc == 100.0) and (faults == 0) and (lol == 0)
+        return {"passed": passed, "crc_pct": crc, "faults": faults, "lol": lol}
+
+    # Build escalation ladders per axis
+    lp_step = 600.0 if prof.profile_id == 0 else (800.0 if prof.profile_id == 1 else 1000.0)
+    snr_vals = [float(cs.snr_db) - 3.0 * k for k in range(12) if float(cs.snr_db) - 3.0 * k >= 20.0]
+    lp_vals = [float(cs.lp_hz) - lp_step * k for k in range(12) if float(cs.lp_hz) - lp_step * k >= 0.55 * float(cs.lp_hz)]
+    spd_mults = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0]
+    drop_ms_vals = [10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 55.0]
+
+    def _run_axis(axis_name: str, rungs: List[Any], build_cfg: Callable[[Any], TapeSimConfig]) -> Dict[str, Any]:
+        last_safe = None
+        cliff = None
+        history: List[Dict[str, Any]] = []
+        for val in rungs:
+            ev = _eval_sim_cfg(build_cfg(val))
+            entry = {"value": round(float(val), 2), **ev}
+            history.append(entry)
+            if ev["passed"]:
+                last_safe = entry
+            else:
+                cliff = entry
+                break
+        return {
+            "axis": axis_name,
+            "nominal": round(float(rungs[0]), 2),
+            "last_safe": last_safe,
+            "regression_cliff": cliff,
+            "history": history,
+        }
+
+    axes = {
+        "snr_db": _run_axis(
+            "snr_db",
+            snr_vals,
+            lambda v: TapeSimConfig(
+                lp_hz=cs.lp_hz, snr_db=v, saturation_drive=cs.saturation_drive,
+                speed_err=cs.speed_err, wow_depth=cs.wow_depth, flutter_depth=cs.flutter_depth,
+                dropouts_enabled=False, seed=seed,
+            ),
+        ),
+        "lp_hz": _run_axis(
+            "lp_hz",
+            lp_vals,
+            lambda v: TapeSimConfig(
+                lp_hz=v, snr_db=cs.snr_db, saturation_drive=cs.saturation_drive,
+                speed_err=cs.speed_err, wow_depth=cs.wow_depth, flutter_depth=cs.flutter_depth,
+                dropouts_enabled=False, seed=seed,
+            ),
+        ),
+        "speed_wow_mult": _run_axis(
+            "speed_wow_mult",
+            spd_mults,
+            lambda m: TapeSimConfig(
+                lp_hz=cs.lp_hz, snr_db=cs.snr_db, saturation_drive=cs.saturation_drive,
+                speed_err=cs.speed_err * m, wow_depth=cs.wow_depth * m, flutter_depth=cs.flutter_depth * m,
+                dropouts_enabled=False, seed=seed,
+            ),
+        ),
+        "dropout_ms": _run_axis(
+            "dropout_ms",
+            drop_ms_vals,
+            lambda dms: TapeSimConfig(
+                lp_hz=cs.lp_hz, snr_db=cs.snr_db, saturation_drive=cs.saturation_drive,
+                speed_err=cs.speed_err, wow_depth=cs.wow_depth, flutter_depth=cs.flutter_depth,
+                dropouts_enabled=True, dropout_duration_ms=dms, dropout_times_sec=(mid_t_s,), seed=seed,
+            ),
+        ),
+    }
+
+    summary = {
+        "profile": prof.name,
+        "clip": clip_path,
+        "clean_wav_safety": clean_safety,
+        "nominal_sim_safety": nominal_safety,
+        "axes": axes,
+    }
+    with open(os.path.join(out_dir, "escalation_summary.json"), "w", encoding="utf-8") as fp:
+        json.dump(summary, fp, indent=2)
+    return summary
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hidden NBSC+ Movie Mode v2 Qualification Lab CLI")
     parser.add_argument("clip", help="Input media path")
@@ -570,7 +871,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dropouts", action="store_true", help="Inject 15 ms ferric oxide dropouts")
     parser.add_argument("--splice", nargs=2, type=float, metavar=("T0", "T1"), help="Inject dead-gap splice (sec)")
     parser.add_argument("--pi-stress", type=float, default=0.0, help="Simulated slowdown factor under 111 ms budget")
+    parser.add_argument("--escalate", action="store_true", help="Run escalation stress-boundary sweep")
     args = parser.parse_args(argv)
+
+    if args.escalate:
+        rep_e = run_escalation_boundary_sweep(args.clip, args.profile, args.out_dir)
+        print(json.dumps(rep_e, indent=2))
+        return 0
 
     th_cfg = (
         AutoThrottleConfig(budget_ms=111.0, simulated_slowdown_factor=float(args.pi_stress))

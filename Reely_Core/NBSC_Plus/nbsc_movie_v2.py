@@ -676,10 +676,16 @@ def encode_movie_v2_stream(
                     written_samples += len(fb)
 
             if force:
-                for fb in fdm_enc.flush():
-                    pcm = np_m.clip(np_m.round(fb * 32767.0), -32767, 32767).astype("<i2")
+                fl_list = [fb for fb in fdm_enc.flush() if len(fb) > 0]
+                if fl_list:
+                    fl_all = np_m.concatenate(fl_list) if len(fl_list) > 1 else fl_list[0].copy()
+                    tail_fade = min(len(fl_all), max(16, int(round(0.005 * c.sr))))
+                    if tail_fade > 1:
+                        idx_tf = np_m.arange(tail_fade, dtype=np_m.float64)
+                        fl_all[-tail_fade:] *= 0.5 * (1.0 + np_m.cos(math.pi * idx_tf / float(tail_fade - 1)))
+                    pcm = np_m.clip(np_m.round(fl_all * 32767.0), -32767, 32767).astype("<i2")
                     wf.writeframes(pcm.tobytes())
-                    written_samples += len(fb)
+                    written_samples += len(fl_all)
 
         def _emit_item(it: Dict[str, Any]) -> None:
             nonlocal frames_encoded
@@ -1320,7 +1326,7 @@ class NBSCMovieV2StreamDecoder:
             "intentional_drops": tuple(self._dec_decision.intentional_drops),
             "crt_tiles_skipped": 0,
         }
-        self._cur_c = int(vs_c + int(round(self._est_period)))
+        self._cur_c = int(vs_c)
         self._expected_fi = (fi + 1) % max(1, c.interlace)
         self._trim_rx_history(vs_c)
         return NBSCVideoFrame(
@@ -1576,8 +1582,9 @@ class NBSCMovieV2StreamDecoder:
         n_valid_slots = sum(1 for d in slot_drop if not d)
         if n_valid_slots < max(4, int(0.25 * c.lines_per_field)):
             tail_s = max(0, int(vs_c - self._rx_origin))
-            tail_rms = float(np.sqrt(np.mean(self._rx_buf[tail_s:] ** 2))) if tail_s < len(self._rx_buf) else 0.0
-            if self._eof and (tail_rms < 0.08 or (rx_end - vs_c) < int(0.85 * self._est_period)):
+            tail_e = min(len(self._rx_buf), tail_s + int(0.90 * self._est_period))
+            tail_rms = float(np.sqrt(np.mean(self._rx_buf[tail_s:tail_e] ** 2))) if tail_e > tail_s else 0.0
+            if self._eof and (tail_rms < 0.18 or (rx_end - vs_c) < int(1.25 * self._est_period)):
                 return None
             return self._emit_held_field(vs_c, fi, hdr_ok=hdr_ok)
 
@@ -1881,6 +1888,11 @@ class NBSCMovieV2StreamDecoder:
                 speed_comp_factor=self._speed_comp_factor,
             )
 
+        if relock_cut:
+            self._aud_pos = (
+                float(max(0, int(vs_c) - self._vs_len_s // 2))
+                + (0.02 * float(self.sr)) / self.speed_init
+            )
         pcm = self._slice_frame_audio_pcm()
         rgb_out = rgb_480 if self._enable_crt else rgb_160
         out_h, out_w = rgb_out.shape[:2]
@@ -1978,8 +1990,14 @@ class NBSCMovieV2StreamDecoder:
             pred = float(self._cur_c) + self._est_period
             relock_cut = False
             if self._missed_fields >= 1:
-                lo = max(self._rx_origin + self._vs_len_s // 2, int(pred - 1.45 * self._est_period))
-                hi = min(rx_end - self._need_payload, int(pred + 0.65 * self._est_period))
+                lo = max(
+                    self._rx_origin + self._vs_len_s // 2,
+                    self._cur_c + int(0.55 * self._est_period),
+                )
+                hi = min(
+                    rx_end - self._need_payload,
+                    self._cur_c + int(1.65 * self._est_period),
+                )
                 if hi <= lo + 4:
                     break
                 f_cands = tuple(range(max(1, c.interlace)))
@@ -2038,12 +2056,10 @@ class NBSCMovieV2StreamDecoder:
 
             # Detect clean encoder trailing silence frame at EOF before running field decode
             if self._eof:
-                chk_s = max(0, vs_c - self._rx_origin)
-                chk_e = min(len(self._rx_buf), chk_s + int(self._est_period))
+                chk_s = max(0, vs_c - self._rx_origin + int(0.15 * self._est_period))
+                chk_e = min(len(self._rx_buf), vs_c - self._rx_origin + int(0.85 * self._est_period))
                 if chk_e > chk_s + 32:
-                    if float(np.sqrt(np.mean(self._rx_buf[chk_s:chk_e] ** 2))) < 0.08 and (
-                        rx_end - vs_c <= int(1.45 * self._est_period)
-                    ):
+                    if float(np.sqrt(np.mean(self._rx_buf[chk_s:chk_e] ** 2))) < 0.16:
                         break
 
             fr = self._decode_one_field(vs_c, fi, relock_cut=relock_cut)

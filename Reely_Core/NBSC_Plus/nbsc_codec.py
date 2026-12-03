@@ -4048,7 +4048,7 @@ class NBSCVideoCodec:
                     "-s", f"{stream_out_w}x{stream_out_h}",
                     "-r", f"{fr.fps:.6f}",
                     "-i", "-",
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-bf", "0",
                     "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                     tmp_vid_mp4,
                 ]
@@ -4168,7 +4168,6 @@ class NBSCVideoCodec:
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "copy",
                     "-c:a", "aac", "-b:a", "128k",
-                    "-shortest",
                     "-movflags", "+faststart",
                     out_abs,
                 ]
