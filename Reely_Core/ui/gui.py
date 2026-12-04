@@ -266,6 +266,7 @@ from Reely_Core.core.paths import (
     GUI_SETTINGS_FILE as SETTINGS_FILE,
     assets_dir_for,
     core_workspace_dirs_for,
+    gui_settings_path_for,
     settings_dir_for,
     workspace_dirs_for,
 )
@@ -575,6 +576,7 @@ class SettingsManager:
         "live_nbsc_buffer_mode": "auto",
         "live_nbsc_volume": 80,
         "live_nbsc_muted": False,
+        "live_nbsc_v2_crt": True,
         "override_empirical_limits": False,
         "nbsc_v2_save_encoding_graphs": False,
         "suppress_packet_install_prompt": False,
@@ -586,17 +588,24 @@ class SettingsManager:
 
     _cached_cfg: Optional[Dict[str, Any]] = None
     _cached_mtime: float = -1.0
+    _cached_key: Optional[Tuple[str, int, int]] = None
 
     @classmethod
-    def load(cls) -> Dict[str, Any]:
-        """Loads settings from `logs/gui_settings.json` with mtime caching, merging with defaults."""
-        if os.path.isfile(SETTINGS_FILE):
+    def load(cls, settings_path: Optional[str] = None) -> Dict[str, Any]:
+        """Loads settings from `gui_settings.json` with mtime_ns+size caching, merging with defaults."""
+        path = str(settings_path or SETTINGS_FILE)
+        if os.path.isfile(path):
             try:
-                mtime = os.path.getmtime(SETTINGS_FILE)
-                if cls._cached_cfg is not None and mtime == cls._cached_mtime:
+                st = os.stat(path)
+                cache_key = (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size))
+                if (
+                    cls._cached_cfg is not None
+                    and cls._cached_mtime >= 0.0
+                    and cls._cached_key == cache_key
+                ):
                     return dict(cls._cached_cfg)
                 cfg: Dict[str, Any] = dict(cls.DEFAULTS)
-                with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
                     for k, default_val in cls.DEFAULTS.items():
@@ -614,30 +623,36 @@ class SettingsManager:
                                     cfg[k] = max(0, min(200, int(data[k])))
                                 else:
                                     cfg[k] = int(data[k])
+                            elif isinstance(default_val, str):
+                                cfg[k] = str(data[k]) if isinstance(data[k], str) else default_val
                             else:
                                 cfg[k] = data[k]
                 cls._cached_cfg = dict(cfg)
-                cls._cached_mtime = mtime
+                cls._cached_mtime = float(st.st_mtime)
+                cls._cached_key = cache_key
                 return cfg
             except Exception:
                 pass
         return dict(cls.DEFAULTS)
 
     @classmethod
-    def save(cls, settings: Dict[str, Any]) -> None:
-        """Atomically persists settings to `logs/gui_settings.json` and updates cache."""
+    def save(cls, settings: Dict[str, Any], settings_path: Optional[str] = None) -> None:
+        """Atomically persists settings to `gui_settings.json` and updates cache."""
+        path = str(settings_path or SETTINGS_FILE)
         try:
-            s_dir = os.path.dirname(SETTINGS_FILE)
+            s_dir = os.path.dirname(os.path.abspath(path))
             os.makedirs(s_dir, exist_ok=True)
             tmp_path = os.path.join(s_dir, f".gui_settings_{os.getpid()}.tmp")
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(settings, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, SETTINGS_FILE)
+            os.replace(tmp_path, path)
             cls._cached_cfg = dict(settings)
-            if os.path.isfile(SETTINGS_FILE):
-                cls._cached_mtime = os.path.getmtime(SETTINGS_FILE)
+            if os.path.isfile(path):
+                st = os.stat(path)
+                cls._cached_mtime = float(st.st_mtime)
+                cls._cached_key = (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size))
         except Exception:
             pass
 
@@ -774,8 +789,9 @@ class PreflightAuditor:
         Returns:
             Tuple of `(remaining_issues, resolution_log_text)`.
         """
+        req_settings_path = gui_settings_path_for(root_dir)
         if settings is None:
-            settings = SettingsManager.load()
+            settings = SettingsManager.load(settings_path=req_settings_path)
 
         actions_taken: List[str] = ["--- Environment Recovery & Requirement Resolution ---"]
 
@@ -798,10 +814,10 @@ class PreflightAuditor:
                 sim_cleared = True
                 actions_taken.append(f"[FIXED] Cleared Developer Mode simulation flag: '{sim_key}'")
         if sim_cleared:
-            SettingsManager.save(settings)
+            SettingsManager.save(settings, settings_path=req_settings_path)
 
         # 3. Validate or repair Reely_Core/User_data/Settings and affiliate/gui_settings.json
-        SettingsManager.save(settings)
+        SettingsManager.save(settings, settings_path=req_settings_path)
         actions_taken.append("[OK] Verified configuration integrity in 'Reely_Core/User_data/Settings and affiliate/gui_settings.json'.")
 
         # 4. Re-audit environment
@@ -1043,6 +1059,8 @@ class CassetteGUIBridge:
             self.settings[key] = max(0, min(100, int(value)))
         elif key == "live_nbsc_buffer_mode":
             self.settings[key] = str(value or "auto")
+        elif key == "last_active_view":
+            self.settings[key] = str(value or "")
         else:
             self.settings[key] = bool(value)
         SettingsManager.save(self.settings)

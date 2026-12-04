@@ -33,10 +33,10 @@ class CRTReconConfig:
 
     usm_sigma: float = 1.05
     usm_amount: float = 0.24
-    usm_noise_thr: float = 0.014
+    usm_noise_thr: float = 0.022
 
     phosphor_taps: Tuple[float, float, float] = (0.075, 0.85, 0.075)
-    scanline_depth: float = 0.025
+    scanline_depth: float = 0.0
 
 
 def _lanczos_kernel(np_mod: Any, x: Any, a: int = 3) -> Any:
@@ -145,12 +145,15 @@ def reconstruct_crt_patch(
 
     if enable_sharpening and cfg.usm_amount > 0.0:
         y = 0.299 * up[:, :, 0] + 0.587 * up[:, :, 1] + 0.114 * up[:, :, 2]
-        yb = sp_ndimage.gaussian_filter1d(y, sigma=cfg.usm_sigma, axis=0, mode="nearest")
-        yb = sp_ndimage.gaussian_filter1d(yb, sigma=cfg.usm_sigma, axis=1, mode="nearest")
-        detail = y - yb
-        thr = float(cfg.usm_noise_thr)
-        gated = np_mod.sign(detail) * np_mod.maximum(0.0, np_mod.abs(detail) - thr)
-        boost = (float(cfg.usm_amount) * gated)[:, :, None]
+        yb_h = sp_ndimage.gaussian_filter1d(y, sigma=cfg.usm_sigma, axis=1, mode="nearest")
+        yb_v = sp_ndimage.gaussian_filter1d(y, sigma=cfg.usm_sigma, axis=0, mode="nearest")
+        detail_h = y - yb_h
+        detail_v = y - yb_v
+        thr_v = float(cfg.usm_noise_thr)
+        thr_h = min(0.014, thr_v)
+        gated_h = np_mod.sign(detail_h) * np_mod.maximum(0.0, np_mod.abs(detail_h) - thr_h)
+        gated_v = np_mod.sign(detail_v) * np_mod.maximum(0.0, np_mod.abs(detail_v) - thr_v)
+        boost = (float(cfg.usm_amount) * (gated_h + 0.25 * gated_v))[:, :, None]
         up = np_mod.clip(up + boost, 0.0, 1.0)
 
     t0, t1, t2 = cfg.phosphor_taps
