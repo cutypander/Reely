@@ -35,7 +35,7 @@ class CRTReconConfig:
     usm_amount: float = 0.24
     usm_noise_thr: float = 0.022
 
-    phosphor_taps: Tuple[float, float, float] = (0.075, 0.85, 0.075)
+    phosphor_taps: Tuple[float, float, float] = (0.0, 1.0, 0.0)
     scanline_depth: float = 0.0
 
 
@@ -68,8 +68,8 @@ def apply_low_luma_chroma_coring(
     rgb_in: Any,
     cfg: Optional[CRTReconConfig] = None,
 ) -> Any:
-    """Suppress dark-row chroma grain without softening saturated UI or tape colors."""
-    np_mod, _, _ = _load_nbsc_dsp_backends()
+    """Suppress dark-row high-frequency chroma grain while preserving dark regional colors and UI edges."""
+    np_mod, _, sp_ndimage = _load_nbsc_dsp_backends()
     c = cfg or CRTReconConfig()
     arr = np_mod.asarray(rgb_in)
     if arr.dtype == np_mod.uint8:
@@ -85,19 +85,33 @@ def apply_low_luma_chroma_coring(
     cb = -0.168736 * r_ch - 0.331264 * g_ch + 0.500 * b_ch
     cr = 0.500 * r_ch - 0.418688 * g_ch - 0.081312 * b_ch
 
+    # Preserve coherent regional color (dark indigo shadows, crimson blood) and denoise 3x3 HF chroma speckles
+    cb_lp = sp_ndimage.uniform_filter(cb, size=3, mode="nearest")
+    cr_lp = sp_ndimage.uniform_filter(cr, size=3, mode="nearest")
+    cb_hf = cb - cb_lp
+    cr_hf = cr - cr_lp
+
     denom = max(float(c.dark_y_hi - c.dark_y_lo), 1e-6)
     w_dark = np_mod.clip((c.dark_y_hi - y) / denom, 0.0, 1.0)
 
-    c_mag = np_mod.hypot(cb, cr)
+    hf_mag = np_mod.hypot(cb_hf, cr_hf)
     thr = max(float(c.dark_chroma_core_thr), 1e-6)
-    t_gate = np_mod.clip((thr * 1.45 - c_mag) / (thr * 0.65), 0.0, 1.0)
+    t_gate = np_mod.clip((thr * 1.45 - hf_mag) / (thr * 0.65), 0.0, 1.0)
     smooth_gate = t_gate * t_gate * (3.0 - 2.0 * t_gate)
 
     atten = w_dark * smooth_gate * (1.0 - float(c.dark_chroma_desat_floor))
-    scale_c = (1.0 - atten).astype(np_mod.float32)
+    hf_keep = (1.0 - atten).astype(np_mod.float32)
 
-    cb_c = cb * scale_c
-    cr_c = cr * scale_c
+    lp_mag = np_mod.hypot(cb_lp, cr_lp)
+    w_black = np_mod.clip((0.095 - y) / 0.055, 0.0, 1.0)
+    g_black = np_mod.where(
+        (w_black > 0.0) & (lp_mag < 0.016),
+        np_mod.clip((lp_mag - 0.009 * w_black) / 0.007, 0.15, 1.0),
+        1.0,
+    )
+
+    cb_c = (cb_lp * g_black + cb_hf * hf_keep).astype(np_mod.float32)
+    cr_c = (cr_lp * g_black + cr_hf * hf_keep).astype(np_mod.float32)
 
     r_out = y + 1.402 * cr_c
     g_out = y - 0.344136 * cb_c - 0.714136 * cr_c
@@ -146,14 +160,10 @@ def reconstruct_crt_patch(
     if enable_sharpening and cfg.usm_amount > 0.0:
         y = 0.299 * up[:, :, 0] + 0.587 * up[:, :, 1] + 0.114 * up[:, :, 2]
         yb_h = sp_ndimage.gaussian_filter1d(y, sigma=cfg.usm_sigma, axis=1, mode="nearest")
-        yb_v = sp_ndimage.gaussian_filter1d(y, sigma=cfg.usm_sigma, axis=0, mode="nearest")
         detail_h = y - yb_h
-        detail_v = y - yb_v
-        thr_v = float(cfg.usm_noise_thr)
-        thr_h = min(0.014, thr_v)
+        thr_h = min(0.014, float(cfg.usm_noise_thr))
         gated_h = np_mod.sign(detail_h) * np_mod.maximum(0.0, np_mod.abs(detail_h) - thr_h)
-        gated_v = np_mod.sign(detail_v) * np_mod.maximum(0.0, np_mod.abs(detail_v) - thr_v)
-        boost = (float(cfg.usm_amount) * (gated_h + 0.25 * gated_v))[:, :, None]
+        boost = (float(cfg.usm_amount) * gated_h)[:, :, None]
         up = np_mod.clip(up + boost, 0.0, 1.0)
 
     t0, t1, t2 = cfg.phosphor_taps
@@ -163,18 +173,21 @@ def reconstruct_crt_patch(
     x1 = x0 + core_w_out
 
     up_y = up[y0:y1, :, :]
-    left_pad = up_y[:, max(x0 - 1, 0) : x1 - 1, :]
-    if x0 == 0:
-        left_pad = np_mod.concatenate([up_y[:, :1, :], left_pad], axis=1)
-    right_pad = up_y[:, x0 + 1 : min(x1 + 1, wo), :]
-    if x1 == wo:
-        right_pad = np_mod.concatenate([right_pad, up_y[:, -1:, :]], axis=1)
+    if abs(float(t0)) > 1e-6 or abs(float(t2)) > 1e-6:
+        left_pad = up_y[:, max(x0 - 1, 0) : x1 - 1, :]
+        if x0 == 0:
+            left_pad = np_mod.concatenate([up_y[:, :1, :], left_pad], axis=1)
+        right_pad = up_y[:, x0 + 1 : min(x1 + 1, wo), :]
+        if x1 == wo:
+            right_pad = np_mod.concatenate([right_pad, up_y[:, -1:, :]], axis=1)
 
-    core = (
-        float(t0) * left_pad
-        + float(t1) * up_y[:, x0:x1, :]
-        + float(t2) * right_pad
-    )
+        core = (
+            float(t0) * left_pad
+            + float(t1) * up_y[:, x0:x1, :]
+            + float(t2) * right_pad
+        )
+    else:
+        core = float(t1) * up_y[:, x0:x1, :]
 
     d = float(cfg.scanline_depth)
     if d > 0.0 and cfg.out_scale >= 2:

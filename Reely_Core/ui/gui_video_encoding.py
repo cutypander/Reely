@@ -125,10 +125,10 @@ def _format_movie_v2_physics_summary(tape_type: str) -> Dict[str, Any]:
             "height": 120,
             "output_width": 160,
             "dar_height": 120,
-            "encoded_fps": 4.974,
-            "bw_sustained_fps": 4.974,
+            "encoded_fps": 4.853,
+            "bw_sustained_fps": 4.853,
             "channels": 1,
-            "summary": "Movie Mode v2: 160x120 -> 480x360 CRT @ 4.974 FPS | Mono FDM Lookahead Audio",
+            "summary": "Movie Mode v2: 160x120 -> 480x360 CRT @ 4.853 FPS | Mono FDM Lookahead Audio",
         }
 
 
@@ -811,6 +811,8 @@ def build_gtk4_video_encoding_page(
     # Honest Live Physics Readout + Non-Blocking Trade-Off / Bandwidth Warnings
     physics_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
     physics_box.add_css_class("dev-panel")
+    physics_box.set_margin_top(5)
+    physics_box.set_margin_bottom(5)
     physics_lbl = Gtk.Label(label="", xalign=0)
     physics_lbl.add_css_class("telemetry-mono")
     physics_lbl.set_wrap(True)
@@ -869,7 +871,7 @@ def build_gtk4_video_encoding_page(
     movie_mode_v2_chk = Gtk.CheckButton(label="Movie Mode v2")
     movie_mode_v2_chk.set_active(init_movie_v2)
     movie_mode_v2_chk.set_tooltip_text(
-        "Movie Mode v2 (160x120 -> 480x360 CRT @ 4.97/7.68/9.13 fps): lookahead FDM audio, 1500/2300 Hz V-Sync, Hamming+CRC pre-frame headers & DOC."
+        "Movie Mode v2 (160x120 -> 480x360 CRT @ 4.85/7.45/8.88 fps): lookahead FDM audio, 1500/2300 Hz V-Sync, Hamming+CRC pre-frame headers & DOC."
     )
     movie_flags_row.append(movie_mode_v2_chk)
 
@@ -898,16 +900,16 @@ def build_gtk4_video_encoding_page(
     _configure_capped_dropdown(movie_res_dd, 360, max_chars=46)
     movie_res_dd.set_sensitive(bool(movie_mode_chk.get_active()))
     movie_res_row.append(_make_adv_field("Movie Resolution", movie_res_dd))
-    adv_box.append(movie_res_row)
 
-    adv_dd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     nbsc_sim_keys = list(TAPE_SIM_PROFILES)
     nbsc_sim_dd = Gtk.DropDown(model=Gtk.StringList.new(nbsc_sim_keys))
     init_sim = str(saved_prefs.get("tape_sim_profile", "clean"))
     nbsc_sim_dd.set_selected(nbsc_sim_keys.index(init_sim) if init_sim in nbsc_sim_keys else 0)
-    _configure_capped_dropdown(nbsc_sim_dd, 155, max_chars=18)
-    adv_dd_row.append(_make_adv_field("Tape Sim", nbsc_sim_dd))
+    _configure_capped_dropdown(nbsc_sim_dd, 195, max_chars=22)
+    movie_res_row.append(_make_adv_field("Tape Sim", nbsc_sim_dd))
+    adv_box.append(movie_res_row)
 
+    adv_dd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     nbsc_mode_keys = list(ENCODING_MODE_KEYS)
     nbsc_mode_dd = Gtk.DropDown(
         model=Gtk.StringList.new([ENCODING_MODE_MAP[k] for k in nbsc_mode_keys])
@@ -919,7 +921,7 @@ def build_gtk4_video_encoding_page(
         else (init_prof.encoding_target_mode if init_prof.encoding_target_mode in nbsc_mode_keys else init_tier.default_encoding_mode)
     )
     nbsc_mode_dd.set_selected(nbsc_mode_keys.index(init_enc_mode))
-    _configure_capped_dropdown(nbsc_mode_dd, 240, max_chars=26)
+    _configure_capped_dropdown(nbsc_mode_dd, 375, max_chars=48)
     adv_dd_row.append(_make_adv_field("Encoding Target", nbsc_mode_dd))
 
     vbi_keys = tuple(item[0] for item in VBI_AUDIO_OPTIONS)
@@ -930,7 +932,7 @@ def build_gtk4_video_encoding_page(
     else:
         vbi_dd.set_selected(vbi_keys.index(state["vbi_key"]) if state["vbi_key"] in vbi_keys else 0)
         vbi_dd.set_sensitive(init_audio_mode == "vbi_video_first")
-    _configure_capped_dropdown(vbi_dd, 265, max_chars=32)
+    _configure_capped_dropdown(vbi_dd, 385, max_chars=52)
     vbi_field_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
     vbi_field_box.set_valign(Gtk.Align.START)
     vbi_lbl_gtk = Gtk.Label(
@@ -2627,7 +2629,7 @@ def build_tk_video_encoding_page(
         padx=10,
         pady=7,
     )
-    physics_box.pack(fill="x", pady=(4, 14))
+    physics_box.pack(fill="x", pady=(9, 14))
     physics_var = tk.StringVar(value="")
     _tk_sub_lbl(
         physics_box,
@@ -2719,7 +2721,7 @@ def build_tk_video_encoding_page(
     row_sync.pack(fill="x", pady=(2, 8))
     _tk_sub_lbl(row_sync, text="Tape Sim:").pack(side="left", padx=(0, 6))
     sim_var = tk.StringVar(value=str(saved_prefs.get("tape_sim_profile", "clean")))
-    sim_combo = ttk.Combobox(row_sync, textvariable=sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=18)
+    sim_combo = ttk.Combobox(row_sync, textvariable=sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=20)
     sim_combo.pack(side="left", padx=(0, 14))
     _tk_sub_lbl(row_sync, text="Target:").pack(side="left", padx=(0, 6))
     mode_var = tk.StringVar(
@@ -2764,7 +2766,7 @@ def build_tk_video_encoding_page(
             if init_mov_tk
             else ("readonly" if state["audio_mode"] == "vbi_video_first" else "disabled")
         ),
-        width=36,
+        width=44,
     )
     if init_mov_tk:
         vbi_combo.current(MOVIE_AUDIO_ORDER.index(state["movie_audio_mode"]))

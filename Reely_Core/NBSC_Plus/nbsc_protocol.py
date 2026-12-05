@@ -91,6 +91,12 @@ MOVIE_V2_PROFILE_GEOM: Dict[int, Tuple[int, int, int, int, int, int]] = {
     2: (5260, 72, 260, 82, 58, 8),      # TYPE_IV_METAL  (9.125475 fps)
 }
 
+MOVIE_V2_PROFILE_GEOM_96: Dict[int, Tuple[int, int, int, int, int, int]] = {
+    0: (9890, 96, 664, 152, 120, 12),   # TYPE_I_FERRIC  96-tile (4.853387 fps)
+    1: (6440, 80, 532, 97, 72, 9),      # TYPE_II_CHROME 96-tile (7.453416 fps)
+    2: (5404, 72, 404, 82, 58, 8),      # TYPE_IV_METAL  96-tile (8.882309 fps)
+}
+
 
 def pack_movie_v2_n_tiles(profile_id: int, weave_pattern: int = 0) -> int:
     """Pack `(profile_id 0..2, weave_pattern 0..3)` into 4-bit `n_tiles` (`1..15`)."""
@@ -854,6 +860,16 @@ class NBSCStreamHeader:
         return unpack_movie_v2_n_tiles(self.n_tiles)[1] if self.is_movie_mode_v2 else 0
 
     @property
+    def movie_v2_bitmap_tiles(self) -> int:
+        if not self.is_movie_mode_v2:
+            return 0
+        return 96 if int(self.spp_y) == 2 else 48
+
+    @property
+    def movie_v2_grid_dims(self) -> Tuple[int, int]:
+        return (8, 12) if self.movie_v2_bitmap_tiles == 96 else (8, 6)
+
+    @property
     def movie_fdm_code(self) -> int:
         vm = int(self.vbi_mod_mode)
         return vm if vm in MOVIE_AUDIO_CODE_META else MOVIE_AUDIO_4K_GUARDED
@@ -1061,8 +1077,9 @@ class NBSCStreamHeader:
 
     def derived_geometry(self, sample_rate: int = SAMPLE_RATE) -> NBSCGeometry:
         if self.is_movie_mode_v2:
-            field_samps, _vs_s, hdr_s, nom_l, act_y, act_c = MOVIE_V2_PROFILE_GEOM.get(
-                self.movie_v2_profile_id, MOVIE_V2_PROFILE_GEOM[0]
+            geom_tbl = MOVIE_V2_PROFILE_GEOM_96 if self.movie_v2_bitmap_tiles == 96 else MOVIE_V2_PROFILE_GEOM
+            field_samps, _vs_s, hdr_s, nom_l, act_y, act_c = geom_tbl.get(
+                self.movie_v2_profile_id, geom_tbl[0]
             )
             lines_per_field_ch = max(1, self.height // max(1, self.interlace))
             return NBSCGeometry(
@@ -1147,7 +1164,8 @@ class NBSCStreamHeader:
         while pre-patch Vault WAVs retain their exact historical `nom_payload_span` / `sr/fps` slot.
         """
         if self.is_movie_mode_v2:
-            return int(MOVIE_V2_PROFILE_GEOM.get(self.movie_v2_profile_id, MOVIE_V2_PROFILE_GEOM[0])[0])
+            geom_tbl = MOVIE_V2_PROFILE_GEOM_96 if self.movie_v2_bitmap_tiles == 96 else MOVIE_V2_PROFILE_GEOM
+            return int(geom_tbl.get(self.movie_v2_profile_id, geom_tbl[0])[0])
         geom = self.derived_geometry(sample_rate=sample_rate)
         if self.has_audio:
             return max(geom.nom_payload_span, int(round(float(sample_rate) / max(0.25, float(self.fps)))))

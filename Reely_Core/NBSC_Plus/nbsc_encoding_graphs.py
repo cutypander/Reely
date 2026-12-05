@@ -131,7 +131,7 @@ def save_managed_encoding_graph(
     timestamp_str: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Save paired `.jsonl` + 4-track `1400x920` `.png` timeline graphs into `Encoding Graphs`
+    Save paired `.jsonl` + 4-track `1800x1000` `.png` timeline graphs into `Encoding Graphs`
     and apply managed paired auto-trimming.
     """
     if not timeline_rows:

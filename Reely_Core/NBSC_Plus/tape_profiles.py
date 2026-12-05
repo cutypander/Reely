@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Tuple
 
 from .crt_recon import CRTReconConfig
@@ -47,11 +47,17 @@ class SketchyPackingConfig:
     channel_lp_hz: float = 10800.0
     interleave_stride: int = 19
     grid_cols: int = 8
-    grid_rows: int = 6
+    grid_rows: int = 12
     scrub_bands: int = 6
     weave_mode: int = 0
     static_tile_mean_thr: float = 0.015
     static_tile_p90_thr: float = 0.045
+    still_tile_mean_thr: float = 0.019
+    still_tile_p90_thr: float = 0.052
+    mv_search_radius: int = 3
+    mv_conf_thr: float = 0.22
+    mv_min_sad: float = 0.008
+    freeze_lookahead_frames: int = 2
     scene_cut_mad_thr: float = 0.14
     doc_span_ratio: float = 0.76
     doc_burst_edge_dilate: bool = True
@@ -62,12 +68,28 @@ class SketchyPackingConfig:
         return self.height // self.interlace
 
     @property
+    def n_tiles(self) -> int:
+        return int(self.grid_rows) * int(self.grid_cols)
+
+    @property
+    def bitmap_bytes(self) -> int:
+        return (self.n_tiles + 7) // 8
+
+    @property
+    def hdr_packet_bytes(self) -> int:
+        return 4 + self.bitmap_bytes
+
+    @property
+    def hdr_bits(self) -> int:
+        return 8 * self.hdr_packet_bytes
+
+    @property
     def nom_line(self) -> int:
         return self.hs + 2 * self.porch + self.act_y + self.act_c
 
     @property
     def hdr_samples(self) -> int:
-        return 2 * self.hdr_guard + 80 * self.hdr_spb
+        return 2 * self.hdr_guard + self.hdr_bits * self.hdr_spb
 
     @property
     def field_samples(self) -> int:
@@ -136,7 +158,7 @@ TYPE_I_FERRIC = TapeProfile(
         doc_burst_edge_dilate=True,
         doc_edge_neighbor_ratio=0.90,
     ),
-    crt_cfg=CRTReconConfig(),
+    crt_cfg=CRTReconConfig(grid_cols=8, grid_rows=12),
 )
 
 TYPE_II_CHROME = TapeProfile(
@@ -175,7 +197,7 @@ TYPE_II_CHROME = TapeProfile(
         doc_burst_edge_dilate=True,
         doc_edge_neighbor_ratio=0.90,
     ),
-    crt_cfg=CRTReconConfig(),
+    crt_cfg=CRTReconConfig(grid_cols=8, grid_rows=12),
 )
 
 TYPE_IV_METAL = TapeProfile(
@@ -214,7 +236,7 @@ TYPE_IV_METAL = TapeProfile(
         doc_burst_edge_dilate=True,
         doc_edge_neighbor_ratio=0.90,
     ),
-    crt_cfg=CRTReconConfig(),
+    crt_cfg=CRTReconConfig(grid_cols=8, grid_rows=12),
 )
 
 PROFILE_ORDER: Tuple[str, ...] = (
@@ -262,3 +284,16 @@ def get_tape_profile_by_id(profile_id: int) -> TapeProfile:
     if name is None:
         raise KeyError(f"Unknown TapeProfile id: {profile_id!r}")
     return TAPE_PROFILES[name]
+
+
+def profile_with_grid(profile: TapeProfile, grid_cols: int, grid_rows: int) -> TapeProfile:
+    """Return `profile` adjusted to `(grid_cols, grid_rows)` for backward-compatible 48/96-tile decode."""
+    gc = int(grid_cols)
+    gr = int(grid_rows)
+    if profile.codec_cfg.grid_cols == gc and profile.codec_cfg.grid_rows == gr:
+        return profile
+    return replace(
+        profile,
+        codec_cfg=replace(profile.codec_cfg, grid_cols=gc, grid_rows=gr),
+        crt_cfg=replace(profile.crt_cfg, grid_cols=gc, grid_rows=gr),
+    )

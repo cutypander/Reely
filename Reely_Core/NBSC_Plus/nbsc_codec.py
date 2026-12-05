@@ -1949,7 +1949,7 @@ class NBSCVideoCodec:
             hdr_v2 = res_v2.get("stream_header", {})
             w_v2 = int(hdr_v2.get("width", 160))
             h_v2 = int(hdr_v2.get("height", 120))
-            fps_v2 = float(res_v2.get("fps", 4.974))
+            fps_v2 = float(res_v2.get("fps", 4.853))
             written_v2 = int(res_v2.get("written_samples", 0))
             dur_v2 = round(float(written_v2) / float(cls.SAMPLE_RATE), 3)
             out_v2: Dict[str, Any] = {

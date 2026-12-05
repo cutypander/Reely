@@ -178,3 +178,11 @@ Reely_Core/User_data/**/*.log
 !Reely_Core/User_data/**/.gitkeep
 !Reely_Core/User_data/**/ABOUT_LOGS.txt
 .reely_version
+
+# Reely Movie Mode v2 encoding timeline graphs & JSONL telemetry
+Reely_Core/Data_Archival/Encoding Graphs/*
+Reely_Core/Data_Archival/Encoding Graphs/**/*
+!Reely_Core/Data_Archival/Encoding Graphs/**/
+!Reely_Core/Data_Archival/Encoding Graphs/**/.gitkeep
+!Reely_Core/Data_Archival/Encoding Graphs/.gitkeep
+

@@ -528,10 +528,12 @@ def render_telemetry_hud(rgb_frame: Any, meta: Dict[str, Any]) -> Any:
     ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ov)
 
-    # Cyan border around frozen tiles (bitmap == 0)
-    bm = list(meta.get("bitmap_48", ()))
-    if len(bm) == 48:
-        cols, rows = 8, 6
+    # Cyan border around frozen tiles (bitmap == 0) + optional amber velocity arrows
+    bm = list(meta.get("bitmap", meta.get("bitmap_48", ())))
+    n_bm = len(bm)
+    cols = max(1, int(meta.get("grid_cols", 8)))
+    rows = max(1, int(meta.get("grid_rows", 12 if n_bm == 96 else 6)))
+    if n_bm == rows * cols:
         for ty in range(rows):
             y0 = (ty * h) // rows
             y1 = max(y0 + 1, ((ty + 1) * h) // rows - 1)
@@ -540,6 +542,29 @@ def render_telemetry_hud(rgb_frame: Any, meta: Dict[str, Any]) -> Any:
                     x0 = (tx * w) // cols
                     x1 = max(x0 + 1, ((tx + 1) * w) // cols - 1)
                     draw.rectangle([x0, y0, x1, y1], outline=(34, 211, 238, 120), width=1)
+
+    mvs = meta.get("motion_vectors")
+    if mvs is not None and len(mvs) == rows:
+        sx_scale = max(1.0, float(w) / 160.0)
+        sy_scale = max(1.0, float(h) / 120.0)
+        for ty in range(rows):
+            y0 = (ty * h) // rows
+            y1 = max(y0 + 1, ((ty + 1) * h) // rows)
+            cy = (y0 + y1) // 2
+            row_mv = mvs[ty]
+            if len(row_mv) != cols:
+                continue
+            for tx in range(cols):
+                vx_v = float(row_mv[tx][0])
+                vy_v = float(row_mv[tx][1])
+                if (vx_v * vx_v + vy_v * vy_v) >= 1.0:
+                    x0 = (tx * w) // cols
+                    x1 = max(x0 + 1, ((tx + 1) * w) // cols)
+                    cx = (x0 + x1) // 2
+                    ex = int(round(cx + vx_v * sx_scale * 1.4))
+                    ey = int(round(cy + vy_v * sy_scale * 1.4))
+                    draw.line([cx, cy, ex, ey], fill=(250, 204, 21, 230), width=2)
+                    draw.ellipse([ex - 2, ey - 2, ex + 2, ey + 2], fill=(251, 146, 60, 240))
 
     # Amber highlight on concealed dropout rows, red on loss-of-lock
     scale_y = float(h) / 120.0
@@ -1114,7 +1139,7 @@ def run_vsync_ab_benchmark(
         lead = 300
         bb_chunks = [np.zeros(lead, dtype=np.float64)]
         sync_p = np.concatenate([np.full(c.hs // 2, -0.92), np.full(c.hs - (c.hs // 2), +0.92)])
-        hdr_noise_template = 0.65 * np.sign(rng.standard_normal(80 * c.hdr_spb))
+        hdr_noise_template = 0.65 * np.sign(rng.standard_normal(c.hdr_bits * c.hdr_spb))
         line_body_len = c.nom_line - c.hs
 
         true_centers_in: List[int] = []
@@ -1440,7 +1465,13 @@ def summarize_timeline_dirty_row_projection(
     }
 
 
-def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
+def render_timeline_graph(
+    jsonl_path: str,
+    out_png_path: str,
+    *,
+    width: int = 1800,
+    height: int = 1000,
+) -> Dict[str, Any]:
     """Render a stacked 4-track ms-accurate PIL PNG graph from `events_timeline.jsonl`."""
     _np, _, _ = _load_nbsc_dsp_backends()
     from PIL import Image, ImageDraw
@@ -1450,9 +1481,8 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
         raise ValueError(f"Empty or missing timeline JSONL: {jsonl_path}")
 
     proj = summarize_timeline_dirty_row_projection(jsonl_path)
-    W, H = 1400, 920
-    ML, MR, MT, MB = 92, 28, 46, 36
-    PW = W - ML - MR
+    W = max(1200, int(width))
+    H = max(720, int(height))
     bg = (14, 15, 20)
     panel_bg = (22, 24, 32)
     grid_c = (44, 48, 62)
@@ -1466,6 +1496,55 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
     t1_max = max(t0_min + 100.0, float(rows[-1].get("t_end_ms", t0_min + 1000.0)))
     span_ms = max(100.0, t1_max - t0_min)
 
+    cc_prof = get_tape_profile(str(proj.get("profile", "type_i"))).codec_cfg
+    base_fps_val = float(proj["baseline_fps"] or cc_prof.fps)
+    max_fc = max(3600.0, float(cc_prof.audio_lp_hz))
+    first_r = rows[0]
+    first_bm_hex = str(first_r.get("bitmap_hex") or first_r.get("bitmap_48_hex") or "")
+    if "n_tiles" in first_r:
+        n_tiles_disp = max(1, int(first_r["n_tiles"]))
+    elif len(first_bm_hex) >= 24:
+        n_tiles_disp = 96
+    else:
+        n_tiles_disp = 48
+    bm_bytes_len = max(1, (n_tiles_disp + 7) // 8)
+    t3_track_title = f"3. Motion & {n_tiles_disp}-Tile Strip"
+    t3_tile_lbl = f"{n_tiles_disp} Tiles"
+
+    def _measure_text_w(text_s: str) -> float:
+        if hasattr(draw, "textlength"):
+            return float(draw.textlength(text_s))
+        if hasattr(draw, "textbbox"):
+            box = draw.textbbox((0, 0), text_s)
+            return float(box[2] - box[0])
+        return float(len(text_s) * 7)
+
+    gutter_labels = (
+        "1. FPS & Cadence",
+        f"Nom {base_fps_val:.2f} fps",
+        "Inst (Cyan)",
+        f"Proj {proj['projected_mean_fps']:.2f} fps",
+        "2. Weave / Mode",
+        "Cut/Full = Red",
+        "Part+W = Amber",
+        "Part/Prog = Blue",
+        "Hold = Emerald",
+        t3_track_title,
+        "MAD (Yellow)",
+        "P90 (Orange)",
+        "Frozen % (Gray)",
+        t3_tile_lbl,
+        "(Cyan = Active)",
+        "4. Audio LP & Health",
+        f"AudLP <= {max_fc:.0f} Hz",
+        "Latency ms (Purple)",
+        "CRC / DOC Health",
+    )
+    max_label_w = max(_measure_text_w(lbl) for lbl in gutter_labels)
+    ML = max(188, int(math.ceil(max_label_w)) + 26)
+    MR, MT, MB = 36, 48, 40
+    PW = W - ML - MR
+
     def _tx(t_ms: float) -> int:
         u = max(0.0, min(1.0, (float(t_ms) - t0_min) / span_ms))
         return int(round(ML + u * float(PW)))
@@ -1476,18 +1555,30 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
         f"Dirty-Row Projection: {proj['projected_mean_fps']:.2f} vs {proj['baseline_fps']:.2f} FPS, "
         f"-{proj['line_savings_pct']:.1f}% lines)"
     )
-    draw.text((ML, 14), title, fill=txt_c)
+    draw.text((ML, 16), title, fill=txt_c)
 
     # 4 vertical tracks sharing the synchronized ms x-axis
+    gap = 18
+    bottom_y = H - MB - 18
+    avail_h = max(320, bottom_y - MT - 3 * gap)
+    h1 = int(round(0.23 * avail_h))
+    h2 = int(round(0.19 * avail_h))
+    h3 = int(round(0.35 * avail_h))
+    h4 = avail_h - h1 - h2 - h3
+    y_t1_0, y_t1_1 = MT, MT + h1
+    y_t2_0, y_t2_1 = y_t1_1 + gap, y_t1_1 + gap + h2
+    y_t3_0, y_t3_1 = y_t2_1 + gap, y_t2_1 + gap + h3
+    y_t4_0, y_t4_1 = y_t3_1 + gap, y_t3_1 + gap + h4
+
     tracks = [
-        ("1. FPS & Cadence", MT, MT + 175),
-        ("2. Weave / Mode", MT + 195, MT + 345),
-        ("3. Motion & 48-Tile Strip", MT + 365, MT + 625),
-        ("4. Audio LP & Health", MT + 645, H - MB - 16),
+        ("1. FPS & Cadence", y_t1_0, y_t1_1),
+        ("2. Weave / Mode", y_t2_0, y_t2_1),
+        (t3_track_title, y_t3_0, y_t3_1),
+        ("4. Audio LP & Health", y_t4_0, y_t4_1),
     ]
     for label_t, y0, y1 in tracks:
         draw.rectangle([ML, y0, W - MR, y1], fill=panel_bg, outline=grid_c, width=1)
-        draw.text((10, y0 + 6), label_t, fill=txt_c)
+        draw.text((12, y0 + 8), label_t, fill=txt_c)
 
     # Vertical grid ticks in seconds
     tot_s = span_ms / 1000.0
@@ -1497,19 +1588,18 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
         gx = _tx(t0_min + t_tick * 1000.0)
         for _lbl, y0, y1 in tracks:
             draw.line([gx, y0, gx, y1], fill=grid_c, width=1)
-        draw.text((max(ML, gx - 10), H - MB - 10), f"{t_tick:.0f}s", fill=muted_c)
+        draw.text((max(ML, gx - 10), bottom_y + 8), f"{t_tick:.0f}s", fill=muted_c)
         t_tick += step_s
 
     # Track 1: Instantaneous FPS (cyan), projected dirty-row FPS (green dashed/line), baseline FPS
     t1_y0, t1_y1 = tracks[0][1] + 10, tracks[0][2] - 12
     max_fps_y = max(14.0, proj["projected_p90_fps"] * 1.15)
-    base_fps_val = float(proj["baseline_fps"] or 4.974)
     by = int(round(t1_y1 - min(1.0, base_fps_val / max_fps_y) * float(t1_y1 - t1_y0)))
     draw.line([ML, by, W - MR, by], fill=(120, 130, 160), width=1)
-    draw.text((12, t1_y0 + 14), f"Nom {base_fps_val:.2f}", fill=muted_c)
-    draw.text((12, t1_y0 + 28), f"Proj {proj['projected_mean_fps']:.2f}", fill=(74, 222, 128))
+    draw.text((12, tracks[0][1] + 28), f"Nom {base_fps_val:.2f} fps", fill=muted_c)
+    draw.text((12, tracks[0][1] + 44), "Inst (Cyan)", fill=(34, 211, 238))
+    draw.text((12, tracks[0][1] + 60), f"Proj {proj['projected_mean_fps']:.2f} fps", fill=(74, 222, 128))
 
-    cc_prof = get_tape_profile(str(proj.get("profile", "type_i"))).codec_cfg
     fixed_s = int(rows[0].get("fixed_overhead_samples", int(cc_prof.vs_samples) + int(cc_prof.hdr_samples) + int(cc_prof.hs)))
     nom_line_s = int(rows[0].get("nom_line_samples", int(cc_prof.nom_line)))
     base_lines_n = int(cc_prof.lines_per_field)
@@ -1532,11 +1622,11 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
         draw.line(pts_fps, fill=(34, 211, 238), width=2)
 
     # Track 2: Weave & Mode Ribbon + Scene Cuts
-    t2_y0, t2_y1 = tracks[1][1] + 22, tracks[1][2] - 28
-    draw.text((12, t2_y0), "Cut/Full=Red", fill=(248, 113, 113))
-    draw.text((12, t2_y0 + 14), "Part+W=Amber", fill=(251, 191, 36))
-    draw.text((12, t2_y0 + 28), "Part/Prog=Blue", fill=(96, 165, 250))
-    draw.text((12, t2_y0 + 42), "Hold=Emerald", fill=(52, 211, 153))
+    t2_y0, t2_y1 = tracks[1][1] + 22, tracks[1][2] - 24
+    draw.text((12, tracks[1][1] + 28), "Cut/Full = Red", fill=(248, 113, 113))
+    draw.text((12, tracks[1][1] + 44), "Part+W = Amber", fill=(251, 191, 36))
+    draw.text((12, tracks[1][1] + 60), "Part/Prog = Blue", fill=(96, 165, 250))
+    draw.text((12, tracks[1][1] + 76), "Hold = Emerald", fill=(52, 211, 153))
     for r in rows:
         x0 = _tx(float(r["t_start_ms"]))
         x1 = max(x0 + 1, _tx(float(r["t_end_ms"])))
@@ -1554,40 +1644,41 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
         if r.get("scene_cut"):
             draw.line([x0, tracks[1][1], x0, tracks[1][2]], fill=(255, 255, 255), width=2)
 
-    # Track 3: Motion (frame_mad / p90_tile_mad) + 48-Row Tile Bitmap Strip
-    t3_top = tracks[2][1] + 8
-    t3_mid = tracks[2][1] + 108
-    t3_strip0 = tracks[2][1] + 116
+    # Track 3: Motion (frame_mad / p90_tile_mad) + Dynamic 96/48-Row Tile Bitmap Strip
+    t3_top = tracks[2][1] + 10
+    t3_mid = tracks[2][1] + int(round(0.41 * h3))
+    t3_strip0 = t3_mid + 10
     t3_strip1 = tracks[2][2] - 8
-    draw.text((12, t3_top + 12), "MAD (Yel)", fill=(250, 204, 21))
-    draw.text((12, t3_top + 26), "P90 (Org)", fill=(251, 146, 60))
-    draw.text((12, t3_strip0 + 28), "48 Tiles", fill=muted_c)
-    draw.text((12, t3_strip0 + 42), "(Active)", fill=(56, 189, 248))
+    draw.text((12, tracks[2][1] + 28), "MAD (Yellow)", fill=(250, 204, 21))
+    draw.text((12, tracks[2][1] + 44), "P90 (Orange)", fill=(251, 146, 60))
+    draw.text((12, tracks[2][1] + 60), "Frozen % (Gray)", fill=(148, 163, 184))
+    draw.text((12, t3_strip0 + 24), t3_tile_lbl, fill=muted_c)
+    draw.text((12, t3_strip0 + 40), "(Cyan = Active)", fill=(56, 189, 248))
 
     pts_mad: List[Tuple[int, int]] = []
     pts_p90: List[Tuple[int, int]] = []
     pts_frz: List[Tuple[int, int]] = []
-    strip_h = max(48, t3_strip1 - t3_strip0)
+    strip_h = max(n_tiles_disp, t3_strip1 - t3_strip0)
     for r in rows:
         x0 = _tx(float(r["t_start_ms"]))
         x1 = max(x0 + 1, _tx(float(r["t_end_ms"])))
         cx = (x0 + x1) // 2
         mad_v = min(1.0, float(r.get("frame_mad", 0.0)) / 0.30)
         p90_v = min(1.0, float(r.get("p90_tile_mad", 0.0)) / 0.45)
-        frz_v = min(1.0, float(r.get("frozen_tiles", 0)) / 48.0)
+        frz_v = min(1.0, float(r.get("frozen_tiles", 0)) / float(n_tiles_disp))
         pts_mad.append((cx, int(round(t3_mid - mad_v * float(t3_mid - t3_top)))))
         pts_p90.append((cx, int(round(t3_mid - p90_v * float(t3_mid - t3_top)))))
         pts_frz.append((cx, int(round(t3_mid - frz_v * float(t3_mid - t3_top)))))
 
-        bm_hex = str(r.get("bitmap_48_hex", "ffffffffffff"))
+        bm_hex = str(r.get("bitmap_hex") or r.get("bitmap_48_hex") or ("ff" * bm_bytes_len))
         try:
             bm_b = bytes.fromhex(bm_hex)
         except Exception:
-            bm_b = b"\xff" * 6
-        for t_i in range(48):
-            bit_on = bool(bm_b[t_i // 8] & (1 << (7 - (t_i % 8)))) if len(bm_b) >= 6 else True
-            sy0 = t3_strip0 + (t_i * strip_h) // 48
-            sy1 = max(sy0 + 1, t3_strip0 + ((t_i + 1) * strip_h) // 48)
+            bm_b = b"\xff" * bm_bytes_len
+        for t_i in range(n_tiles_disp):
+            bit_on = bool(bm_b[t_i // 8] & (1 << (7 - (t_i % 8)))) if len(bm_b) >= bm_bytes_len else True
+            sy0 = t3_strip0 + (t_i * strip_h) // n_tiles_disp
+            sy1 = max(sy0 + 1, t3_strip0 + ((t_i + 1) * strip_h) // n_tiles_disp)
             scol = (56, 189, 248) if bit_on else (28, 34, 46)
             draw.rectangle([x0, sy0, x1, sy1], fill=scol)
 
@@ -1599,12 +1690,11 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
         draw.line(pts_mad, fill=(250, 204, 21), width=2)
 
     # Track 4: Audio LP Cutoff (green), Latency ms (purple), CRC/DOC/LOL markers
-    t4_y0, t4_y1 = tracks[3][1] + 10, tracks[3][2] - 28
+    t4_y0, t4_y1 = tracks[3][1] + 12, tracks[3][2] - 30
     t4_crc0, t4_crc1 = tracks[3][2] - 22, tracks[3][2] - 6
-    max_fc = max(3600.0, float(cc_prof.audio_lp_hz))
-    draw.text((12, t4_y0 + 6), f"AudLP<={max_fc:.0f}", fill=(74, 222, 128))
-    draw.text((12, t4_y0 + 20), "Lat ms(Pur)", fill=(192, 132, 252))
-    draw.text((12, t4_crc0), "CRC/DOC", fill=muted_c)
+    draw.text((12, tracks[3][1] + 28), f"AudLP <= {max_fc:.0f} Hz", fill=(74, 222, 128))
+    draw.text((12, tracks[3][1] + 44), "Latency ms (Purple)", fill=(192, 132, 252))
+    draw.text((12, t4_crc0 + 2), "CRC / DOC Health", fill=muted_c)
 
     pts_aud: List[Tuple[int, int]] = []
     pts_lat: List[Tuple[int, int]] = []
@@ -1638,6 +1728,8 @@ def render_timeline_graph(jsonl_path: str, out_png_path: str) -> Dict[str, Any]:
     return {
         "ok": True,
         "png_path": out_png_path,
+        "width": W,
+        "height": H,
         "fields": len(rows),
         "duration_ms": round(t1_max - t0_min, 2),
         "dirty_row_projection": proj,
