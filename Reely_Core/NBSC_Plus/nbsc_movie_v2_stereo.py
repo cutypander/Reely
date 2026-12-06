@@ -49,6 +49,7 @@ from .nbsc_movie_v2 import (
     equalize_and_core_frozen_cb_hr,
     pack_preframe_header_bytes,
     restore_baseband_mtf_numpy,
+    smooth_split8_center_seam,
 )
 from .nbsc_movie_v2_transport import (
     MODESWAP_PAUSE_SAMPLES_DEFAULT,
@@ -155,7 +156,8 @@ def _encode_stereo_channel_field(
     yx_dst = np_mod.linspace(0.0, float(cfg.tx_w - 1), cfg.act_y) if cfg.act_y > 0 else None
     c_len_in = (2 * cfg.cw_half) if chroma_mode == "chroma16" else cfg.cw_half
     cx_src = np_mod.arange(c_len_in, dtype=np_mod.float64) if cfg.act_c > 0 else None
-    cx_dst = np_mod.linspace(0.0, float(c_len_in - 1), cfg.act_c) if cfg.act_c > 0 else None
+    eff_c_out = (cfg.act_c - 1) if cfg.act_c >= 6 else cfg.act_c
+    cx_dst = np_mod.linspace(0.0, float(c_len_in - 1), max(2, eff_c_out)) if cfg.act_c > 0 else None
 
     for slot_t, line_k in enumerate(perm):
         r_abs = int(tx_rows[line_k])
@@ -165,6 +167,8 @@ def _encode_stereo_channel_field(
         if cfg.act_y > 0 and chroma_mode != "chroma16":
             y_s = np_mod.interp(yx_dst, yx_src, Y_tx[r_abs])
             parts.append(pol * (y_s * 1.10 - 0.55))
+        if cfg.act_c > 0 and chroma_mode == "luma_only":
+            parts.append(np_mod.zeros(cfg.act_c, dtype=np_mod.float64))
         if cfg.act_c > 0 and chroma_mode != "luma_only":
             c_pol = 1.0 if ((r_abs // 8) % 2 == 1) else -1.0
             if chroma_mode == "chroma16":
@@ -180,8 +184,13 @@ def _encode_stereo_channel_field(
                 else:
                     c_vec = Cr_16[r_abs, cfg.cw_half :]
             c_s = np_mod.interp(cx_dst, cx_src, c_vec)
-            c_wave = c_pol * (c_s * 1.10 - 0.55)
-            c_wave[-1] = 0.0
+            if cfg.act_c >= 6:
+                c_wave = np_mod.empty(cfg.act_c, dtype=np_mod.float64)
+                c_wave[:-1] = c_pol * (c_s * 1.10 - 0.55)
+                c_wave[-1] = c_wave[-2]
+            else:
+                c_wave = c_pol * (c_s * 1.10 - 0.55)
+                c_wave[-1] = 0.0
             parts.append(c_wave)
     parts.append(sync_p)
     return np_mod.concatenate(parts)
@@ -227,7 +236,7 @@ def encode_movie_v2_stereo_stream(
 
     # Pass 1: throwaway peak scan in bounded O(1) RAM
     fdm_gain_aud = _scan_peak_audio_gain(np_m, sp_signal, c, audio_pass1_iter)
-    pp_aud_gain = min(3.0, fdm_gain_aud * (0.50 / 0.28))
+    pp_aud_gain = min(3.0 * (0.50 / 0.28), fdm_gain_aud * (0.50 / 0.28))
 
     # Pass 2 audio conditioner (keep headroom below FDM pilot if dynamic swaps can occur)
     la_max_hz = (
@@ -298,6 +307,7 @@ def encode_movie_v2_stereo_stream(
     cfg_bb_luma = stereo_baseband_cfg(c, luma_only=True)
     cfg_chr = stereo_split_chroma_cfg(c)
     sos_bp = sp_signal.butter(4, [35.0, float(c.channel_lp_hz)], btype="bandpass", fs=float(c.sr), output="sos")
+    sos_bb_lp = sp_signal.butter(4, float(c.channel_lp_hz), btype="lowpass", fs=float(c.sr), output="sos")
     bb_gain = 0.86
 
     tmpl_c = _make_sync_templates(np_m, c)
@@ -325,10 +335,15 @@ def encode_movie_v2_stereo_stream(
     ols_fdm_v: Optional[_OverlapSaveBlockFilter] = None
     fdm_enc: Optional[_MovieFDMEncoderStream] = None
 
+    def _bp_filter_slot(w: Any) -> Any:
+        if len(w) >= 32:
+            return sp_signal.sosfiltfilt(sos_bb_lp, w)
+        return w
+
     def _init_active_pipelines(mode_id: int) -> None:
         nonlocal ols_bb_l, ols_bb_r, ols_fdm_v, fdm_enc
-        ols_bb_l = _make_bp_ols() if mode_id in (TRANSPORT_STEREO_PINGPONG, TRANSPORT_STEREO_SPLIT_YC) else None
-        ols_bb_r = _make_bp_ols() if mode_id in (TRANSPORT_STEREO_PINGPONG, TRANSPORT_STEREO_PARALLEL_LR) else None
+        ols_bb_l = _make_bp_ols() if mode_id == TRANSPORT_STEREO_SPLIT_YC else None
+        ols_bb_r = _make_bp_ols() if mode_id == TRANSPORT_STEREO_PARALLEL_LR else None
         ols_fdm_v = _make_bp_ols() if mode_id != TRANSPORT_STEREO_PINGPONG else None
         fdm_enc = _make_fdm_enc() if mode_id != TRANSPORT_STEREO_PINGPONG else None
 
@@ -348,6 +363,8 @@ def encode_movie_v2_stereo_stream(
     emitted_vid_samples = 0
     tx_lines_sum = 0
     frames_encoded = 0
+    video_fields_emitted = 0
+    field_parity_cnt = 0
     pp_slot_idx = 0
     burst_active = False
     fi_3_counter = 0
@@ -470,6 +487,9 @@ def encode_movie_v2_stereo_stream(
             if is_eof:
                 guard_len = int(c.field_samples)
                 z_g = np_m.zeros(guard_len, dtype=np_m.float64)
+                if active_mid == TRANSPORT_STEREO_PINGPONG:
+                    q_l.push_one(z_g)
+                    q_r.push_one(z_g)
                 if ols_bb_l is not None:
                     q_l.push_blocks(ols_bb_l.push(z_g))
                 if ols_bb_r is not None:
@@ -490,7 +510,7 @@ def encode_movie_v2_stereo_stream(
             _drain_stereo(force=True, eof_fade=is_eof)
 
         def _emit_item(it: Dict[str, Any]) -> None:
-            nonlocal frames_encoded, prev_src_idx, emitted_vid_samples, tx_lines_sum, eff_fps_ewma
+            nonlocal frames_encoded, video_fields_emitted, field_parity_cnt, prev_src_idx, emitted_vid_samples, tx_lines_sum, eff_fps_ewma
             nonlocal active_mid, active_spec, pp_slot_idx, burst_active, fi_3_counter
             if collect_truths:
                 encoder_truths.append(it["truth"])
@@ -540,7 +560,7 @@ def encode_movie_v2_stereo_stream(
                 if from_m == TRANSPORT_STEREO_PINGPONG:
                     v_ch = pp_slot_idx % 2
                     a_slot = np_m.clip(_pop_audio_samples(sw_len) * pp_aud_gain, -0.68, 0.68)
-                    taper = min(12, sw_len // 4)
+                    taper = min(6, sw_len // 8)
                     if taper >= 2:
                         t_ramp = 0.5 * (
                             1.0 - np_m.cos(math.pi * np_m.arange(taper, dtype=np_m.float64) / float(taper - 1))
@@ -548,14 +568,15 @@ def encode_movie_v2_stereo_stream(
                         a_slot[:taper] *= t_ramp
                         a_slot[-taper:] *= t_ramp[::-1]
                     z_v = np_m.zeros(sw_len, dtype=np_m.float64)
+                    sw_filt = _bp_filter_slot(swap_arr)
                     if v_ch == 0:
-                        q_l.push_blocks(ols_bb_l.push(swap_arr))  # type: ignore[union-attr]
-                        q_r.push_blocks(ols_bb_r.push(z_v))  # type: ignore[union-attr]
+                        q_l.push_one(sw_filt)
+                        q_r.push_one(z_v)
                         q_pp_aud_l.push_one(z_v)
                         q_pp_aud_r.push_one(a_slot)
                     else:
-                        q_l.push_blocks(ols_bb_l.push(z_v))  # type: ignore[union-attr]
-                        q_r.push_blocks(ols_bb_r.push(swap_arr))  # type: ignore[union-attr]
+                        q_l.push_one(z_v)
+                        q_r.push_one(sw_filt)
                         q_pp_aud_l.push_one(a_slot)
                         q_pp_aud_r.push_one(z_v)
                 elif from_m == TRANSPORT_STEREO_SPLIT_YC:
@@ -607,11 +628,12 @@ def encode_movie_v2_stereo_stream(
                 pp_slot_idx = 0
                 burst_active = False
                 fi_3_counter = 0
+                field_parity_cnt = 0
                 band_warm_fields[:] = [0] * c.grid_rows
                 it = dict(it)
-                it["scene_cut"] = True
-                it["frame_idx"] = int(it["frame_idx"]) & ~1
+                it["bitmap"] = [1] * c.n_tiles
 
+            cur_f_par = field_parity_cnt % max(1, c.interlace)
             if active_spec.variable_length:
                 plan = select_field_transport_plan(
                     it["bitmap"],
@@ -626,7 +648,7 @@ def encode_movie_v2_stereo_stream(
                     bool(it.get("in_post_cut_cooldown", False)),
                     active_spec,
                     burst_active,
-                    int(it["frame_idx"]) % max(1, c.interlace),
+                    cur_f_par,
                     fi_3_counter,
                     height=c.height,
                 )
@@ -641,7 +663,7 @@ def encode_movie_v2_stereo_stream(
             else:
                 istep = int(c.interlace)
                 bmask = (1 << c.grid_rows) - 1
-                f_par = int(it["frame_idx"]) % max(1, c.interlace)
+                f_par = cur_f_par
                 tx_rows = list(range(f_par, c.height, c.interlace))
                 bfi = 0
                 n_tx = len(tx_rows)
@@ -690,8 +712,9 @@ def encode_movie_v2_stereo_stream(
                 )
                 if len(w_v) < slot_len:
                     w_v = np_m.concatenate([w_v, np_m.zeros(slot_len - len(w_v), dtype=np_m.float64)])
+                w_v_f = _bp_filter_slot(w_v[:slot_len])
                 a_slot = np_m.clip(_pop_audio_samples(slot_len) * pp_aud_gain, -0.68, 0.68)
-                taper = min(12, slot_len // 4)
+                taper = min(6, slot_len // 8)
                 if taper >= 2:
                     t_ramp = 0.5 * (
                         1.0 - np_m.cos(math.pi * np_m.arange(taper, dtype=np_m.float64) / float(taper - 1))
@@ -700,13 +723,13 @@ def encode_movie_v2_stereo_stream(
                     a_slot[-taper:] *= t_ramp[::-1]
                 z_v = np_m.zeros(slot_len, dtype=np_m.float64)
                 if v_ch == 0:
-                    q_l.push_blocks(ols_bb_l.push(w_v[:slot_len]))  # type: ignore[union-attr]
-                    q_r.push_blocks(ols_bb_r.push(z_v))  # type: ignore[union-attr]
+                    q_l.push_one(w_v_f)
+                    q_r.push_one(z_v)
                     q_pp_aud_l.push_one(z_v)
                     q_pp_aud_r.push_one(a_slot)
                 else:
-                    q_l.push_blocks(ols_bb_l.push(z_v))  # type: ignore[union-attr]
-                    q_r.push_blocks(ols_bb_r.push(w_v[:slot_len]))  # type: ignore[union-attr]
+                    q_l.push_one(z_v)
+                    q_r.push_one(w_v_f)
                     q_pp_aud_l.push_one(a_slot)
                     q_pp_aud_r.push_one(z_v)
             elif active_mid == TRANSPORT_STEREO_SPLIT_YC:
@@ -807,11 +830,14 @@ def encode_movie_v2_stereo_stream(
             s0_rel = emitted_vid_samples
             emitted_vid_samples += slot_len
             tx_lines_sum += n_tx
+            video_fields_emitted += 1
+            field_parity_cnt += 1
             inst_fps_cur = float(c.sr) / float(max(1, slot_len))
             eff_fps_ewma = 0.70 * eff_fps_ewma + 0.30 * inst_fps_cur
             if _vclock is not None:
                 _vclock["emitted_samples"] = emitted_vid_samples
                 _vclock["fields"] = frames_encoded + 1
+                _vclock["video_fields"] = video_fields_emitted
                 _vclock["eff_fps"] = eff_fps_ewma
 
             _drain_stereo(force=False, eof_fade=False)
@@ -960,7 +986,8 @@ class _ChannelSignalState:
             return
         np = self._np
         out_len = (2 * self.cfg.cw_half) if chroma16 else self.cfg.cw_half
-        self.cx_dec_src = np.linspace(0.0, float(out_len - 1), self.cfg.act_c)
+        eff_c = (self.cfg.act_c - 1) if self.cfg.act_c >= 6 else self.cfg.act_c
+        self.cx_dec_src = np.linspace(0.0, float(out_len - 1), max(2, eff_c))
         self.cx_dec_dst = np.arange(out_len, dtype=np.float64)
 
     def _wiener_eq_block(self, ext: Any) -> Any:
@@ -1113,6 +1140,9 @@ class NBSCMovieV2StereoStreamDecoder:
         self._aud_buf_r = np.empty(0, dtype=np.float64)
         self._aud_origin: int = 0
         self._aud_pos: float = 0.0
+        self._pp_prev_end: float = 0.0
+        self._pp_prev_slope: float = 0.0
+        self._xtalk_hann_cache: Dict[int, Tuple[Any, float]] = {}
 
         self._build_active_mode_state(self.mid, rx_origin=0)
 
@@ -1191,16 +1221,17 @@ class NBSCMovieV2StereoStreamDecoder:
         self._fdm_demod = None
         self._pp_aud_l_ols = None
         self._pp_aud_r_ols = None
+        self._pp_aud_sos = None
         if self.mid == TRANSPORT_STEREO_PINGPONG:
             self._ch_l = _ChannelSignalState(0, self._cfg_bb, np_mod=np, speed_init=self.speed_init, sr=self.sr, bb_gain=0.86)
             self._ch_r = _ChannelSignalState(1, self._cfg_bb, np_mod=np, speed_init=self.speed_init, sr=self.sr, bb_gain=0.86)
             self._ch_l.configure_chroma_interp(False)
             self._ch_r.configure_chroma_interp(False)
             aud_lp = min(6500.0, 0.55 * float(c.channel_lp_hz)) * self.speed_init
-            sos_a = sp_signal.butter(4, [35.0, min(0.46 * self.sr, aud_lp)], btype="bandpass", fs=float(self.sr), output="sos")
-            self._pp_aud_l_ols = _OverlapSaveBlockFilter(np, lambda s: sp_signal.sosfiltfilt(sos_a, s), core_size=8192, halo_size=2048)
-            self._pp_aud_r_ols = _OverlapSaveBlockFilter(np, lambda s: sp_signal.sosfiltfilt(sos_a, s), core_size=8192, halo_size=2048)
-            self._pp_aud_gain = 0.50 / 0.28
+            self._pp_aud_sos = sp_signal.butter(
+                4, min(0.46 * self.sr, aud_lp), btype="lowpass", fs=float(self.sr), output="sos"
+            )
+            self._pp_out_scale = 2.8 * (0.28 / 0.50)
         elif self.mid == TRANSPORT_STEREO_SPLIT_YC:
             self._ch_l = _ChannelSignalState(0, self._cfg_bb, np_mod=np, speed_init=self.speed_init, sr=self.sr, bb_gain=0.86)
             self._ch_r = _ChannelSignalState(1, self._cfg_chr, np_mod=np, speed_init=self.speed_init, sr=self.sr, bb_gain=1.0)
@@ -1235,6 +1266,9 @@ class NBSCMovieV2StereoStreamDecoder:
         self._aud_buf_l = np.empty(0, dtype=np.float64)
         self._aud_buf_r = np.empty(0, dtype=np.float64)
         self._xtalk_alpha = 0.0
+        self._xtalk_z = 0.0j
+        self._xtalk_p = 0.0
+        self._xtalk_n = 0
         self._xtalk_sample_pos = max(0, int(rx_origin) - self._start_abs)
 
         self._full_slot_samples = stereo_slot_samples(self.mid, c, c.lines_per_field)
@@ -1244,6 +1278,80 @@ class NBSCMovieV2StereoStreamDecoder:
         self._est_period = float(self._full_slot_samples) / self.speed_init
         self._need_payload = int(0.88 * float(self._min_slot_samples) / self.speed_init)
 
+    def _extract_pingpong_slot_audio(
+        self,
+        n_out: int,
+        active_vid_ch: int,
+        *,
+        slot_start_abs: Optional[int] = None,
+        max_end_abs: Optional[int] = None,
+    ) -> bytes:
+        """Per-slot bandpass extraction with margin excision & C1 Hermite continuity (zero V-Sync/H-Sync smear)."""
+        np = self._np
+        sp_signal = self._sp_signal
+        eff_spd = max(0.75, min(1.30, float(self.speed_ratio)))
+        step_in = float(n_out) / eff_spd
+        s_anchor = float(slot_start_abs) if slot_start_abs is not None else float(self._aud_pos)
+        self._aud_pos = s_anchor + step_in
+        if n_out <= 0:
+            return b""
+
+        raw_aud = self._raw_r if (active_vid_ch == 0) else self._raw_l
+        n_raw = len(raw_aud)
+        raw_end = self._raw_origin + n_raw
+        if n_raw < 4 or float(raw_end) - s_anchor < 2.0:
+            self._pp_prev_end = 0.0
+            self._pp_prev_slope = 0.0
+            return b"\x00\x00" * n_out
+
+        src_pos = s_anchor + np.arange(n_out, dtype=np.float64) / eff_spd
+        hi_lim = float(raw_end - 1) if max_end_abs is None else min(float(raw_end - 1), float(max(self._raw_origin, max_end_abs - 1)))
+        rel = np.clip(src_pos - float(self._raw_origin), 0.0, max(0.0, hi_lim - float(self._raw_origin)))
+        raw_resamp = np.interp(rel, np.arange(n_raw, dtype=np.float64), raw_aud)
+        over = src_pos > float(raw_end - 1)
+        if np.any(over):
+            raw_resamp = np.where(over, 0.0, raw_resamp)
+
+        m_head = min(20, max(0, (n_out - 48) // 4))
+        m_tail = min(16, max(0, (n_out - 48) // 4))
+        n_mid = n_out - m_head - m_tail
+        seg = np.empty(n_out, dtype=np.float64)
+        if n_mid >= 36 and self._pp_aud_sos is not None:
+            mid = sp_signal.sosfiltfilt(self._pp_aud_sos, raw_resamp[m_head : n_out - m_tail]) * float(self._pp_out_scale)
+            abs_m = np.abs(mid)
+            sat = abs_m > 0.85
+            if np.any(sat):
+                mid = np.where(sat, np.sign(mid) * (0.85 + 0.12 * np.tanh((abs_m - 0.85) / 0.12)), mid)
+            seg[m_head : n_out - m_tail] = mid
+            if m_head > 0:
+                p0 = float(self._pp_prev_end)
+                m0 = float(self._pp_prev_slope) * float(m_head + 1)
+                p1 = float(mid[0])
+                m1 = float(mid[1] - mid[0]) * float(m_head + 1)
+                u = (np.arange(m_head, dtype=np.float64) + 1.0) / float(m_head + 1)
+                u2 = u * u
+                u3 = u2 * u
+                h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+                h10 = u3 - 2.0 * u2 + u
+                h01 = -2.0 * u3 + 3.0 * u2
+                h11 = u3 - u2
+                seg[:m_head] = np.clip(h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1, -0.97, 0.97)
+            if m_tail > 0:
+                slope_e = float(mid[-1] - mid[-2])
+                k = np.arange(1, m_tail + 1, dtype=np.float64)
+                tail_v = float(mid[-1]) + slope_e * k * np.exp(-k / max(1.0, 0.6 * float(m_tail)))
+                seg[n_out - m_tail :] = np.clip(tail_v, -0.97, 0.97)
+        else:
+            seg[:] = np.clip(raw_resamp * float(self._pp_out_scale), -0.97, 0.97)
+
+        if n_out >= 2:
+            self._pp_prev_end = float(seg[-1])
+            self._pp_prev_slope = float(seg[-1] - seg[-2])
+        elif n_out == 1:
+            self._pp_prev_end = float(seg[-1])
+            self._pp_prev_slope = 0.0
+        return np.clip(np.round(seg * 32767.0), -32767, 32767).astype("<i2").tobytes()
+
     def _slice_clean_preswap_audio(
         self,
         from_mode: int,
@@ -1251,11 +1359,16 @@ class NBSCMovieV2StereoStreamDecoder:
         t_after_abs: int,
         *,
         active_vid_ch: int = 0,
+        slot_start_abs: Optional[int] = None,
     ) -> bytes:
         """Extract exact pre-swap audio up to `t_after_abs` without post-swap V-Sync bleed."""
         np = self._np
-        sp_signal = self._sp_signal
         c = self.cfg
+        if int(from_mode) == TRANSPORT_STEREO_PINGPONG:
+            return self._extract_pingpong_slot_audio(
+                n_out, active_vid_ch, slot_start_abs=slot_start_abs, max_end_abs=t_after_abs
+            )
+
         eff_spd = max(0.75, min(1.30, float(self.speed_ratio)))
         step_in = float(n_out) / eff_spd
         w_lo_abs = max(self._raw_origin, int(self._aud_pos) - 2048)
@@ -1264,35 +1377,27 @@ class NBSCMovieV2StereoStreamDecoder:
         s0 = w_lo_abs - self._raw_origin
         s1 = w_hi_abs - self._raw_origin
         if s1 - s0 < 64:
-            return self._slice_audio_pcm(n_out, active_vid_ch=active_vid_ch)
+            return self._slice_audio_pcm(n_out, active_vid_ch=active_vid_ch, slot_start_abs=slot_start_abs)
 
-        if int(from_mode) == TRANSPORT_STEREO_PINGPONG:
-            aud_raw = (self._raw_r[s0:s1] if active_vid_ch == 0 else self._raw_l[s0:s1]).astype(np.float64)
-            aud_lp = min(6500.0, 0.55 * float(c.channel_lp_hz)) * self.speed_init
-            sos_a = sp_signal.butter(
-                4, [35.0, min(0.46 * self.sr, aud_lp)], btype="bandpass", fs=float(self.sr), output="sos"
-            )
-            aud_seg = sp_signal.sosfiltfilt(sos_a, aud_raw) / max(0.5, 0.50 / 0.28)
-        else:
-            from .nbsc_live import _MovieFDMDemodStream
+        from .nbsc_live import _MovieFDMDemodStream
 
-            fdm_raw = (self._raw_r[s0:s1] if int(from_mode) == TRANSPORT_STEREO_SPLIT_YC else self._raw_l[s0:s1]).astype(
-                np.float64
-            )
-            tmp_demod = _MovieFDMDemodStream(
-                pilot_hz=c.pilot_hz, audio_lp_hz=c.audio_lp_hz, speed_hint=self.speed_init, sr=self.sr, np_mod=np
-            )
-            _, a1 = tmp_demod.process_np(fdm_raw)
-            _, a2 = tmp_demod.flush_np()
-            aud_seg = (
-                np.concatenate([np.asarray(a1, dtype=np.float64), np.asarray(a2, dtype=np.float64)])
-                if (len(a1) > 0 or len(a2) > 0)
-                else np.zeros(len(fdm_raw), dtype=np.float64)
-            )
-            taper = min(48, len(aud_seg) // 4)
-            if taper >= 2:
-                ramp = 0.5 * (1.0 + np.cos(math.pi * np.arange(taper, dtype=np.float64) / float(taper - 1)))
-                aud_seg[-taper:] *= ramp
+        fdm_raw = (self._raw_r[s0:s1] if int(from_mode) == TRANSPORT_STEREO_SPLIT_YC else self._raw_l[s0:s1]).astype(
+            np.float64
+        )
+        tmp_demod = _MovieFDMDemodStream(
+            pilot_hz=c.pilot_hz, audio_lp_hz=c.audio_lp_hz, speed_hint=self.speed_init, sr=self.sr, np_mod=np
+        )
+        _, a1 = tmp_demod.process_np(fdm_raw)
+        _, a2 = tmp_demod.flush_np()
+        aud_seg = (
+            np.concatenate([np.asarray(a1, dtype=np.float64), np.asarray(a2, dtype=np.float64)])
+            if (len(a1) > 0 or len(a2) > 0)
+            else np.zeros(len(fdm_raw), dtype=np.float64)
+        )
+        taper = min(48, len(aud_seg) // 4)
+        if taper >= 2:
+            ramp = 0.5 * (1.0 + np.cos(math.pi * np.arange(taper, dtype=np.float64) / float(taper - 1)))
+            aud_seg[-taper:] *= ramp
 
         src_pos = self._aud_pos + np.arange(n_out, dtype=np.float64) / eff_spd
         rel = np.clip(src_pos - float(w_lo_abs), 0.0, float(max(0, len(aud_seg) - 1)))
@@ -1300,6 +1405,9 @@ class NBSCMovieV2StereoStreamDecoder:
         over = src_pos > float(w_lo_abs + len(aud_seg) - 1)
         if np.any(over):
             seg = np.where(over, 0.0, seg)
+        if len(seg) >= 2:
+            self._pp_prev_end = float(seg[-1])
+            self._pp_prev_slope = float(seg[-1] - seg[-2])
         self._aud_pos += step_in
         return np.clip(np.round(seg * 32767.0), -32767, 32767).astype("<i2").tobytes()
 
@@ -1349,35 +1457,15 @@ class NBSCMovieV2StereoStreamDecoder:
             self._perm_cache[key] = p
         return p
 
-    def _slice_audio_pcm(self, n_out: int, *, active_vid_ch: int = 0) -> bytes:
+    def _slice_audio_pcm(
+        self, n_out: int, *, active_vid_ch: int = 0, slot_start_abs: Optional[int] = None
+    ) -> bytes:
         np = self._np
+        if self.mid == TRANSPORT_STEREO_PINGPONG:
+            return self._extract_pingpong_slot_audio(n_out, active_vid_ch, slot_start_abs=slot_start_abs)
+
         eff_spd = max(0.75, min(1.30, float(self.speed_ratio)))
         step_in = float(n_out) / eff_spd
-        if self.mid == TRANSPORT_STEREO_PINGPONG:
-            aud_buf = self._aud_buf_r if (active_vid_ch == 0) else self._aud_buf_l
-            aud_orig = self._aud_origin
-            buf_len = len(aud_buf)
-            aud_end = aud_orig + buf_len
-            if buf_len >= 2 and float(aud_end) - self._aud_pos >= 2.0:
-                src_pos = self._aud_pos + np.arange(n_out, dtype=np.float64) / eff_spd
-                rel = np.clip(src_pos - float(aud_orig), 0.0, float(buf_len - 1))
-                xp = np.arange(buf_len, dtype=np.float64)
-                seg = np.interp(rel, xp, aud_buf) / max(0.5, self._pp_aud_gain)
-                over = src_pos > float(aud_end - 1)
-                if np.any(over):
-                    seg = np.where(over, 0.0, seg)
-                pcm = np.clip(np.round(seg * 32767.0), -32767, 32767).astype("<i2").tobytes()
-            else:
-                pcm = b"\x00\x00" * n_out
-            self._aud_pos += step_in
-            keep_a = max(self._aud_origin, int(self._aud_pos) - 2048)
-            del_a = keep_a - self._aud_origin
-            if del_a >= 4096 and del_a <= len(self._aud_buf_l) and del_a <= len(self._aud_buf_r):
-                self._aud_buf_l = self._aud_buf_l[del_a:].copy()
-                self._aud_buf_r = self._aud_buf_r[del_a:].copy()
-                self._aud_origin = keep_a
-            return pcm
-
         aud_end = self._aud_origin + len(self._aud_buf)
         avail = float(aud_end) - self._aud_pos
         if len(self._aud_buf) >= 2 and avail >= 2.0:
@@ -1388,8 +1476,13 @@ class NBSCMovieV2StereoStreamDecoder:
             over = src_pos > float(aud_end - 1)
             if np.any(over):
                 seg = np.where(over, 0.0, seg)
+            if len(seg) >= 2:
+                self._pp_prev_end = float(seg[-1])
+                self._pp_prev_slope = float(seg[-1] - seg[-2])
             pcm = np.clip(np.round(seg * 32767.0), -32767, 32767).astype("<i2").tobytes()
         else:
+            self._pp_prev_end = 0.0
+            self._pp_prev_slope = 0.0
             pcm = b"\x00\x00" * n_out
         self._aud_pos += step_in
         keep_a = max(self._aud_origin, int(self._aud_pos) - 2048)
@@ -1442,7 +1535,9 @@ class NBSCMovieV2StereoStreamDecoder:
         v_ch_held = (self._pp_slot_idx % 2) if self.mid == TRANSPORT_STEREO_PINGPONG else 0
         if self.mid == TRANSPORT_STEREO_PINGPONG:
             self._pp_slot_idx += 1
-        pcm = self._slice_audio_pcm(n_exp, active_vid_ch=v_ch_held)
+        ch_held = self._ch_l if (v_ch_held == 0 or self.mid != TRANSPORT_STEREO_PINGPONG) else self._ch_r
+        s_held = max(0, int(vs_c) - ch_held.vs_len_s // 2) if self.mid == TRANSPORT_STEREO_PINGPONG else None
+        pcm = self._slice_audio_pcm(n_exp, active_vid_ch=v_ch_held, slot_start_abs=s_held)
         eff_fps = float(self.sr) / float(max(1, n_exp))
         meta = {
             "frame_idx": int(f_idx),
@@ -1572,6 +1667,7 @@ class NBSCMovieV2StereoStreamDecoder:
 
         hdr_dec = None
         hdr_ok = False
+        slot_start_exact = float(int(vs_c) - ch.vs_len_s // 2)
         if has_header:
             _extend(min(6, self._min_tx_lines) + 1)
             if len(tracked) >= 7:
@@ -1587,6 +1683,7 @@ class NBSCMovieV2StereoStreamDecoder:
             sr_pf = float(cc.nom_line) / str_pf
             l0_start = tracked[0] - (cc.hs / 2.0) / sr_pf
             hdr_s0 = l0_start - float(hdr_s_eff) / sr_pf
+            slot_start_exact = float(f_lo) + hdr_s0 - float(cc.vs_samples) / sr_pf
             h_idx = np.clip(hdr_s0 + np.arange(hdr_s_eff, dtype=np.float64) / sr_pf, 0.0, float(n_f - 1))
             h_wave = cubic_interp_1d_numpy(field_seg, h_idx)
             hdr_dec, hdr_ok = decode_sketchy_header_wave(
@@ -1602,6 +1699,7 @@ class NBSCMovieV2StereoStreamDecoder:
             "extend_fn": _extend,
             "hdr_dec": hdr_dec,
             "hdr_ok": bool(hdr_ok),
+            "slot_start_exact": slot_start_exact,
         }
 
     def _decode_channel_lines(
@@ -1694,7 +1792,7 @@ class NBSCMovieV2StereoStreamDecoder:
             if taps_use and taps_use[0] > 0.005 and abs(raw_sp) >= 0.14:
                 lc, vb_c, vw_c = dering_scanline_multitap_numpy(
                     lt, cc.hs, cc.porch, cc.act_y, cc.act_c, vb0, vw0, taps_use,
-                    do_luma=do_luma, do_chroma=do_chroma, pal_end_zero=do_chroma,
+                    do_luma=do_luma, do_chroma=do_chroma, pal_end_zero=False,
                 )
             else:
                 lc, vb_c, vw_c = lt, vb0, vw0
@@ -1812,13 +1910,8 @@ class NBSCMovieV2StereoStreamDecoder:
                     if c_same_pol
                     else np.clip((vw_eff - c_act) / sp_eff, 0.0, 1.0)
                 )
-                c_vec = np.interp(ch.cx_dec_dst, ch.cx_dec_src, c_s)
-                if chroma_mode == "chroma16":
-                    if len(c_vec) >= 4:
-                        c_vec[-1] = c_vec[-2]
-                elif len(c_vec) >= 6:
-                    c_vec[-2] = c_vec[-3]
-                    c_vec[-1] = c_vec[-3]
+                c_active = c_s[:-1] if cc.act_c >= 6 else c_s
+                c_vec = np.interp(ch.cx_dec_dst, ch.cx_dec_src, c_active)
                 if chroma_mode == "chroma16":
                     if (r_abs // 2) % 2 == 0:
                         self._Cb_16[r_abs, :] = c_vec
@@ -1966,13 +2059,16 @@ class NBSCMovieV2StereoStreamDecoder:
             self._missed_fields = 0
             self._last_hdr_ok = True
             self._last_bitmap = list(sw_dec["bitmap"])
+            s_slot_sw = max(0, int(vs_c) - ch_pri.vs_len_s // 2)
             t_after_abs = int(
                 round(
-                    float(max(0, int(vs_c) - ch_pri.vs_len_s // 2))
+                    float(s_slot_sw)
                     + float(sw_slot) / max(0.75, min(1.30, self.speed_ratio))
                 )
             )
-            pcm = self._slice_clean_preswap_audio(from_m, sw_slot, t_after_abs, active_vid_ch=v_ch)
+            pcm = self._slice_clean_preswap_audio(
+                from_m, sw_slot, t_after_abs, active_vid_ch=v_ch, slot_start_abs=s_slot_sw
+            )
             self._reconfigure_active_mode(to_m, t_after_abs)
             self._mode_swaps.append({
                 "frame_idx": int(self.frames_decoded),
@@ -2044,7 +2140,7 @@ class NBSCMovieV2StereoStreamDecoder:
         else:
             hdr_dec, hdr_ok = prep_pri["hdr_dec"], bool(prep_pri["hdr_ok"])
 
-        force_cut = self._force_scene_cut
+        swap_refresh = self._force_scene_cut
         self._force_scene_cut = False
 
         self.crc_checks += 1
@@ -2052,7 +2148,7 @@ class NBSCMovieV2StereoStreamDecoder:
             self.crc_passes += 1
             self._last_bitmap = list(hdr_dec["bitmap"])
             cb_phase = int(hdr_dec["cb_phase"])
-            scene_cut = bool(hdr_dec["scene_cut"]) or relock_cut or force_cut
+            scene_cut = bool(hdr_dec["scene_cut"]) or relock_cut
             frame_mode = int(hdr_dec["frame_mode"])
             weave_flag = int(hdr_dec.get("weave_flag", 0))
             scrub_slot = int(hdr_dec["scrub_slot"])
@@ -2068,7 +2164,7 @@ class NBSCMovieV2StereoStreamDecoder:
                 tx_rows = compute_tx_row_list(c.height, c.grid_rows, field_p_eff, interlace_step, band_tx_mask)
         else:
             cb_phase = (f_seq // max(1, c.interlace)) & 1
-            scene_cut = (f_seq == 0) or relock_cut or force_cut
+            scene_cut = (f_seq == 0) or relock_cut
             frame_mode = 2 if not scene_cut else 0
             weave_flag = 0 if (scene_cut or self.weave_pattern == MOVIE_V2_WEAVE_PROGRESSIVE) else 1
             scrub_slot = f_seq % max(1, c.scrub_bands)
@@ -2089,11 +2185,17 @@ class NBSCMovieV2StereoStreamDecoder:
         mv_bool = mv_grid > 0.5
         if scene_cut:
             self._row_cb_mask.fill(0)
+            self._row_has_data.fill(False)
+            self._Y_base_tx.fill(0.0)
+            self._Y_cb_hr.fill(0.0)
             self._cached_valid_row.fill(False)
             self._row_fresh_age.fill(99)
             self._chroma_valid[:, :] = False
             self._Cb_16.fill(0.5)
             self._Cr_16.fill(0.5)
+        elif swap_refresh:
+            mv_bool[:] = True
+            band_tx_mask = (1 << c.grid_rows) - 1
 
         tile_h = c.height // c.grid_rows
         tile_warm_48 = np.zeros((c.grid_rows, c.grid_cols), dtype=bool)
@@ -2106,7 +2208,7 @@ class NBSCMovieV2StereoStreamDecoder:
                     and np.all(self._row_has_data[r0:r1])
                 )
         row_band_frozen_warm = np.zeros(c.height, dtype=bool)
-        if self._early_exit and not scene_cut:
+        if self._early_exit and (not scene_cut) and (not swap_refresh):
             for ty in range(c.grid_rows):
                 if (not np.any(mv_bool[ty, :])) and np.all(tile_warm_48[ty, :]):
                     row_band_frozen_warm[ty * tile_h : (ty + 1) * tile_h] = True
@@ -2174,10 +2276,13 @@ class NBSCMovieV2StereoStreamDecoder:
                 )
             if y_l_rows and y_r_rows:
                 lr_diffs: List[Any] = []
+                lr_pairs: List[Tuple[Any, Any]] = []
                 for rl_k, (_, yl_v) in y_l_rows.items():
                     for d_off in (-2, 2, -4, 4):
                         yr_hit = y_r_rows.get(rl_k + d_off)
                         if yr_hit is not None:
+                            if abs(d_off) == 2:
+                                lr_pairs.append((yl_v, yr_hit[1]))
                             d_lr = yl_v - yr_hit[1]
                             calm_lr = np.abs(d_lr) < 0.08
                             if np.any(calm_lr):
@@ -2191,6 +2296,30 @@ class NBSCMovieV2StereoStreamDecoder:
                             y_l_rows[rl_k] = (pl_b, np.clip(yl_v - 0.5 * lr_bias, 0.0, 1.0))
                         for rr_k, (pr_b, yr_v) in y_r_rows.items():
                             y_r_rows[rr_k] = (pr_b, np.clip(yr_v + 0.5 * lr_bias, 0.0, 1.0))
+                if len(lr_pairs) >= 6:
+                    xp_lr = np.arange(c.tx_w, dtype=np.float64)
+                    dxs_lr = np.linspace(-0.5, 0.5, 21)
+                    errs_lr = np.zeros(len(dxs_lr), dtype=np.float64)
+                    for yl_p, yr_p in lr_pairs:
+                        yl_in = yl_p[4:-4]
+                        for ki, dx_c in enumerate(dxs_lr):
+                            errs_lr[ki] += float(np.mean((yl_in - np.interp(xp_lr[4:-4] + dx_c, xp_lr, yr_p)) ** 2))
+                    dx_best = float(dxs_lr[int(np.argmin(errs_lr))])
+                    if abs(dx_best) >= 0.08 and errs_lr[int(np.argmin(errs_lr))] < errs_lr[10]:
+                        for rl_k, (pl_b, yl_v) in list(y_l_rows.items()):
+                            y_l_rows[rl_k] = (pl_b, np.clip(np.interp(xp_lr - dx_best, xp_lr, yl_v), 0.0, 1.0))
+            if y_l_rows:
+                # Match Ch L FDM horizontal MTF toward Ch R baseband without boosting flat noise
+                for rl_k, (pl_b, yl_v) in list(y_l_rows.items()):
+                    if len(yl_v) >= 6:
+                        lap_l = 0.5 * (yl_v[:-2] + yl_v[2:]) - yl_v[1:-1]
+                        yl_s = yl_v.copy()
+                        yl_s[1:-1] = np.clip(
+                            yl_v[1:-1] - 0.16 * np.where(np.abs(lap_l) > 0.012, lap_l, 0.0),
+                            0.0,
+                            1.0,
+                        )
+                        y_l_rows[rl_k] = (pl_b, yl_s)
             fresh_y80_by_row.update(y_l_rows)
             fresh_y80_by_row.update(y_r_rows)
             if (nv_l + nv_r) < max(3, int(0.25 * n_tx)):
@@ -2206,14 +2335,20 @@ class NBSCMovieV2StereoStreamDecoder:
                 for r in range(c.height):
                     ty_r = int(self._r_grid_map[r])
                     if (not ((band_tx_mask >> ty_r) & 1)) and self._row_has_data[r] and (not fresh_row[r]) and (r not in dropped_rows):
-                        self._Y_base_tx[r] = self._Y_cb_hr[r, cb_phase::2]
-                        self._cached_valid_row[r] = True
+                        has_phase = (self._row_cb_mask[r, self._c_grid_tx_map] & (1 << cb_phase)) != 0
+                        if np.any(has_phase):
+                            self._Y_base_tx[r] = np.where(has_phase, self._Y_cb_hr[r, cb_phase::2], self._Y_base_tx[r])
+                            if np.all(has_phase):
+                                self._cached_valid_row[r] = True
 
         if self._early_exit and not scene_cut:
             for r in range(c.height):
                 if (not fresh_row[r]) and (not self._cached_valid_row[r]) and (r not in dropped_rows) and row_band_frozen_warm[r]:
-                    self._Y_base_tx[r] = self._Y_cb_hr[r, cb_phase::2]
-                    self._cached_valid_row[r] = True
+                    has_phase = (self._row_cb_mask[r, self._c_grid_tx_map] & (1 << cb_phase)) != 0
+                    if np.any(has_phase):
+                        self._Y_base_tx[r] = np.where(has_phase, self._Y_cb_hr[r, cb_phase::2], self._Y_base_tx[r])
+                        if np.all(has_phase):
+                            self._cached_valid_row[r] = True
 
         self._row_fresh_age += 1
         for r in range(c.height):
@@ -2235,13 +2370,18 @@ class NBSCMovieV2StereoStreamDecoder:
         for r in range(c.height):
             if fresh_row[r]:
                 y_r = self._Y_base_tx[r]
-                mv_c = mv_row_cols[r]
+                mv_c = mv_row_cols[r] | scene_cut
+                if scene_cut:
+                    self._row_cb_mask[r, :] = 3
                 self._Y_cb_hr[r, 0::2] = np.where(mv_c | (cb_phase == 0), y_r, self._Y_cb_hr[r, 0::2])
                 self._Y_cb_hr[r, 1::2] = np.where(mv_c | (cb_phase == 1), y_r, self._Y_cb_hr[r, 1::2])
                 self._cb_age[r, 0::2] = np.where(mv_c | (cb_phase == 0), 0, self._cb_age[r, 0::2])
                 self._cb_age[r, 1::2] = np.where(mv_c | (cb_phase == 1), 0, self._cb_age[r, 1::2])
             elif self._cached_valid_row[r]:
-                self._cb_age[r] = np.minimum(self._cb_age[r], 2)
+                has_p0 = (self._row_cb_mask[r, self._c_grid_tx_map] & 1) != 0
+                has_p1 = (self._row_cb_mask[r, self._c_grid_tx_map] & 2) != 0
+                self._cb_age[r, 0::2] = np.where(has_p0, np.minimum(self._cb_age[r, 0::2], 2), self._cb_age[r, 0::2])
+                self._cb_age[r, 1::2] = np.where(has_p1, np.minimum(self._cb_age[r, 1::2], 2), self._cb_age[r, 1::2])
 
         valid_for_spat = fresh_row | self._cached_valid_row
         dropped_set = set(dropped_rows)
@@ -2337,6 +2477,9 @@ class NBSCMovieV2StereoStreamDecoder:
 
         cb_grid = apply_vertical_scanline_coring(np, cb_grid, thr=0.022, thr_p4=0.022)
         cr_grid = apply_vertical_scanline_coring(np, cr_grid, thr=0.022, thr_p4=0.022)
+        if self.mid != TRANSPORT_STEREO_SPLIT_YC:
+            cb_grid = smooth_split8_center_seam(np, cb_grid, c.cw_half)
+            cr_grid = smooth_split8_center_seam(np, cr_grid, c.cw_half)
 
         Cb_disp = np.empty((c.height, c.disp_w), dtype=np.float64)
         Cr_disp = np.empty((c.height, c.disp_w), dtype=np.float64)
@@ -2379,11 +2522,21 @@ class NBSCMovieV2StereoStreamDecoder:
         self._crt_ms_sum += crt_ms
         self._total_ms_sum += tot_ms
 
+        s_slot_aud = (
+            int(round(float(prep_pri["slot_start_exact"])))
+            if (self.mid == TRANSPORT_STEREO_PINGPONG and prep_pri is not None and prep_pri.get("hdr_ok") and ("slot_start_exact" in prep_pri))
+            else max(0, int(vs_c) - ch_pri.vs_len_s // 2)
+        )
         if relock_cut:
             lead_off = 0.0 if self.mid == TRANSPORT_STEREO_PINGPONG else (0.02 * float(self.sr)) / self.speed_init
-            vs_l_ref = self._ch_l.vs_len_s if v_ch == 0 else self._ch_r.vs_len_s
-            self._aud_pos = float(max(0, int(vs_c) - vs_l_ref // 2)) + lead_off
-        pcm = self._slice_audio_pcm(slot_len, active_vid_ch=v_ch)
+            self._aud_pos = float(s_slot_aud) + lead_off
+            self._pp_prev_end = 0.0
+            self._pp_prev_slope = 0.0
+        pcm = self._slice_audio_pcm(
+            slot_len,
+            active_vid_ch=v_ch,
+            slot_start_abs=(s_slot_aud if self.mid == TRANSPORT_STEREO_PINGPONG else None),
+        )
         eff_fps = float(self.sr) / float(max(1, slot_len))
         rgb_out = rgb_480 if self._enable_crt else rgb_160
         out_h, out_w = rgb_out.shape[:2]
@@ -2637,18 +2790,34 @@ class NBSCMovieV2StereoStreamDecoder:
         f_p = float(self.cfg.pilot_hz) * self.speed_init
         t_p = (self._xtalk_sample_pos + np.arange(n_b, dtype=np.float64)) / float(self.sr)
         self._xtalk_sample_pos += n_b
-        exp_p = np.exp(-1j * 2.0 * math.pi * f_p * t_p)
-        p_fdm = np.mean(fdm_sig * exp_p)
-        if abs(p_fdm) > 0.02:
-            p_bb = np.mean(bb_sig * exp_p)
-            c_rat = (p_bb * np.conj(p_fdm)) / float(abs(p_fdm) ** 2)
-            re_r, im_r = float(np.real(c_rat)), abs(float(np.imag(c_rat)))
-            if 0.008 <= re_r <= 0.14 and im_r <= 0.55 * re_r:
-                self._xtalk_alpha = re_r if self._xtalk_alpha == 0.0 else (0.75 * self._xtalk_alpha + 0.25 * re_r)
-            else:
-                self._xtalk_alpha = 0.85 * self._xtalk_alpha if self._xtalk_alpha >= 0.005 else 0.0
+        if n_b >= 64:
+            hw = self._xtalk_hann_cache.get(n_b)
+            if hw is None:
+                w = np.hanning(n_b)
+                hw = (w, max(1.0, float(np.sum(w))))
+                self._xtalk_hann_cache[n_b] = hw
+            w, w_sum = hw
+            exp_p = np.exp(-1j * 2.0 * math.pi * f_p * t_p) * w
+            p_fdm = np.sum(fdm_sig * exp_p) / w_sum
+            if abs(p_fdm) > 0.02:
+                p_bb = np.sum(bb_sig * exp_p) / w_sum
+                c_rat = (p_bb * np.conj(p_fdm)) / float(abs(p_fdm) ** 2)
+                c_mag = abs(c_rat)
+                if c_mag > 0.25:
+                    c_rat = c_rat * (0.25 / c_mag)
+                self._xtalk_n += 1
+                eta = 0.08 if self._xtalk_n > 8 else (1.0 / float(self._xtalk_n))
+                self._xtalk_z = (1.0 - eta) * self._xtalk_z + eta * c_rat
+                self._xtalk_p = (1.0 - eta) * self._xtalk_p + eta * float(abs(c_rat) ** 2)
+                coh = abs(self._xtalk_z) / math.sqrt(max(1e-12, self._xtalk_p))
+                re_z = float(np.real(self._xtalk_z))
+                im_z = abs(float(np.imag(self._xtalk_z)))
+                if self._xtalk_n >= 6 and coh >= 0.45 and 0.012 <= re_z <= 0.12 and im_z <= 0.40 * re_z:
+                    self._xtalk_alpha = re_z
+                else:
+                    self._xtalk_alpha = 0.80 * self._xtalk_alpha if self._xtalk_alpha >= 0.008 else 0.0
         a_xt = self._xtalk_alpha
-        if a_xt >= 0.008:
+        if a_xt >= 0.012:
             inv_d = 1.0 / (1.0 - a_xt * a_xt)
             return inv_d * (fdm_sig - a_xt * bb_sig), inv_d * (bb_sig - a_xt * fdm_sig)
         return fdm_sig, bb_sig
@@ -2658,14 +2827,6 @@ class NBSCMovieV2StereoStreamDecoder:
         if self.mid == TRANSPORT_STEREO_PINGPONG:
             self._ch_l.push_samples(al)
             self._ch_r.push_samples(ar)
-            bl = self._pp_aud_l_ols.push(al)  # type: ignore[union-attr]
-            if bl:
-                blk = np.concatenate(bl) if len(bl) > 1 else bl[0]
-                self._aud_buf_l = np.concatenate([self._aud_buf_l, blk]) if len(self._aud_buf_l) > 0 else blk.copy()
-            br = self._pp_aud_r_ols.push(ar)  # type: ignore[union-attr]
-            if br:
-                blk = np.concatenate(br) if len(br) > 1 else br[0]
-                self._aud_buf_r = np.concatenate([self._aud_buf_r, blk]) if len(self._aud_buf_r) > 0 else blk.copy()
         elif self.mid == TRANSPORT_STEREO_SPLIT_YC:
             ar_c, al_c = self._cancel_pilot_xtalk(ar, al)
             self._ch_l.push_samples(al_c)
@@ -2692,14 +2853,7 @@ class NBSCMovieV2StereoStreamDecoder:
     def _flush_active_demod(self) -> None:
         np = self._np
         if self.mid == TRANSPORT_STEREO_PINGPONG:
-            bl = self._pp_aud_l_ols.flush()  # type: ignore[union-attr]
-            if bl:
-                blk = np.concatenate(bl) if len(bl) > 1 else bl[0]
-                self._aud_buf_l = np.concatenate([self._aud_buf_l, blk]) if len(self._aud_buf_l) > 0 else blk.copy()
-            br = self._pp_aud_r_ols.flush()  # type: ignore[union-attr]
-            if br:
-                blk = np.concatenate(br) if len(br) > 1 else br[0]
-                self._aud_buf_r = np.concatenate([self._aud_buf_r, blk]) if len(self._aud_buf_r) > 0 else blk.copy()
+            pass
         else:
             v_tail, a_tail = self._fdm_demod.flush_np()  # type: ignore[union-attr]
             if len(a_tail) > 0:

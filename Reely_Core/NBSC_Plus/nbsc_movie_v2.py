@@ -79,6 +79,7 @@ from .nbsc_movie_v2_transport import (
     resolve_auto_transport,
     safe_interleave_stride,
     select_field_transport_plan,
+    stereo_slot_samples,
 )
 from .telemetry import DecoderFrameState, EncoderFrameTruth, TelemetryEngine
 
@@ -719,6 +720,8 @@ class SketchyActivityAnalyzer:
 
                 p90_cur = float(np.percentile(p_cur, 90.0))
                 p90_ref = float(np.percentile(p_ref, 90.0))
+                p98_cur = float(np.percentile(p_cur, 98.0))
+                p98_ref = float(np.percentile(p_ref, 98.0))
 
                 dc_c = d_chr_cur[y0:y1, x0:x1]
                 dc_r = d_chr_ref[y0:y1, x0:x1]
@@ -730,14 +733,26 @@ class SketchyActivityAnalyzer:
                 )
                 mv_wake = bool(has_vel[ty, tx] or pred_wake[ty, tx])
 
-                is_cur_moving = chr_cur_mv or mv_wake or (m_cur > c.still_tile_mean_thr) or (p90_cur > c.still_tile_p90_thr)
-                is_ref_drifted = chr_ref_mv or (m_ref > c.still_tile_mean_thr) or (p90_ref > c.still_tile_p90_thr)
+                is_cur_moving = (
+                    chr_cur_mv
+                    or mv_wake
+                    or (m_cur > c.still_tile_mean_thr)
+                    or (p90_cur > c.still_tile_p90_thr)
+                    or (p98_cur > 0.14)
+                )
+                is_ref_drifted = (
+                    chr_ref_mv
+                    or (m_ref > c.still_tile_mean_thr)
+                    or (p90_ref > c.still_tile_p90_thr)
+                    or (p98_ref > 0.14)
+                )
 
                 if lookahead:
                     p_la = mot_la[y0:y1, x0:x1]
                     m_la = float(np.mean(p_la))
                     p90_la = float(np.percentile(p_la, 90.0))
-                    is_la_moving = (m_la > c.still_tile_mean_thr) or (p90_la > c.still_tile_p90_thr)
+                    p98_la = float(np.percentile(p_la, 98.0))
+                    is_la_moving = (m_la > c.still_tile_mean_thr) or (p90_la > c.still_tile_p90_thr) or (p98_la > 0.14)
                 else:
                     is_la_moving = False
 
@@ -995,8 +1010,13 @@ def _encode_field_waveform(
         else:
             c_8 = Cr_16[r_abs, cfg.cw_half :]
         c_s = np_mod.interp(cx_dst, cx_src, c_8)
-        c_wave = c_pol * (c_s * 1.10 - 0.55)
-        c_wave[-1] = 0.0
+        if cfg.act_c >= 6:
+            c_wave = np_mod.empty(cfg.act_c, dtype=np_mod.float64)
+            c_wave[:-1] = c_pol * (c_s * 1.10 - 0.55)
+            c_wave[-1] = c_wave[-2]
+        else:
+            c_wave = c_pol * (c_s * 1.10 - 0.55)
+            c_wave[-1] = 0.0
 
         parts.extend([
             sync_p,
@@ -1139,7 +1159,7 @@ def encode_movie_v2_stream(
     yx_src = np_m.arange(c.tx_w, dtype=np_m.float64)
     yx_dst = np_m.linspace(0.0, float(c.tx_w - 1), c.act_y)
     cx_src = np_m.arange(c.cw_half, dtype=np_m.float64)
-    cx_dst = np_m.linspace(0.0, float(c.cw_half - 1), c.act_c)
+    cx_dst = np_m.linspace(0.0, float(c.cw_half - 1), (c.act_c - 1) if c.act_c >= 6 else c.act_c)
     perm_base = build_interleave_perm(c.lines_per_field, c.interleave_stride)
     perm_cache: Dict[int, List[int]] = {c.lines_per_field: perm_base}
 
@@ -1152,6 +1172,8 @@ def encode_movie_v2_stream(
     emitted_vid_samples = 0
     tx_lines_sum = 0
     frames_encoded = 0
+    video_fields_emitted = 0
+    field_parity_cnt = 0
     band_warm_fields = [0] * c.grid_rows
     burst_active = False
     fi_3_counter = 0
@@ -1220,7 +1242,7 @@ def encode_movie_v2_stream(
                     written_samples += len(fl_all)
 
         def _emit_item(it: Dict[str, Any]) -> None:
-            nonlocal frames_encoded, prev_src_idx, emitted_vid_samples, tx_lines_sum
+            nonlocal frames_encoded, video_fields_emitted, field_parity_cnt, prev_src_idx, emitted_vid_samples, tx_lines_sum
             nonlocal burst_active, fi_3_counter, eff_fps_ewma, active_spec, next_swap_fi
             if collect_truths:
                 encoder_truths.append(it["truth"])
@@ -1294,11 +1316,12 @@ def encode_movie_v2_stream(
                 active_spec = new_spec
                 burst_active = False
                 fi_3_counter = 0
+                field_parity_cnt = 0
                 band_warm_fields[:] = [0] * c.grid_rows
                 it = dict(it)
-                it["scene_cut"] = True
-                it["frame_idx"] = int(it["frame_idx"]) & ~1  # align parity after swap
+                it["bitmap"] = [1] * c.n_tiles
 
+            cur_f_par = field_parity_cnt % max(1, c.interlace)
             if active_spec.variable_length:
                 plan = select_field_transport_plan(
                     it["bitmap"],
@@ -1313,7 +1336,7 @@ def encode_movie_v2_stream(
                     bool(it.get("in_post_cut_cooldown", False)),
                     active_spec,
                     burst_active,
-                    int(it["frame_idx"]) % max(1, c.interlace),
+                    cur_f_par,
                     fi_3_counter,
                     height=c.height,
                 )
@@ -1376,6 +1399,7 @@ def encode_movie_v2_stream(
                     yx_dst,
                     cx_src,
                     cx_dst,
+                    field_parity=cur_f_par,
                 )
 
             f_len = len(field_arr)
@@ -1384,9 +1408,12 @@ def encode_movie_v2_stream(
             tx_lines_sum += n_tx
             inst_fps_cur = float(c.sr) / float(max(1, f_len))
             eff_fps_ewma = 0.70 * eff_fps_ewma + 0.30 * inst_fps_cur
+            video_fields_emitted += 1
+            field_parity_cnt += 1
             if _vclock is not None:
                 _vclock["emitted_samples"] = emitted_vid_samples
                 _vclock["fields"] = frames_encoded + 1
+                _vclock["video_fields"] = video_fields_emitted
                 _vclock["eff_fps"] = eff_fps_ewma
 
             vid_q.push_blocks(vid_ols.push(field_arr))
@@ -1532,11 +1559,12 @@ def _iter_variable_fps_rgb_frames(
     prev_t = -1.0
     fi = 0
     while True:
-        fields_out = int(vclock.get("fields", 0))
+        fields_out = int(vclock.get("video_fields", vclock.get("fields", 0)))
+        init_fps = float(vclock.get("init_fps", base_fps))
         emitted_samps = int(vclock.get("emitted_samples", 0))
         eff_fps = max(float(base_fps), float(vclock.get("eff_fps", base_fps)))
         if fields_out == 0:
-            tgt_t = float(fi) / float(max(0.25, base_fps))
+            tgt_t = float(fi) / float(max(0.25, init_fps))
         else:
             lead = max(0, fi - fields_out)
             tgt_t = (float(emitted_samps) / float(sr)) + (float(lead) / eff_fps)
@@ -1675,7 +1703,18 @@ def encode_movie_v2_wav(
     pass1_iter = _iter_streaming_audio_pipe(np_m, ff, clip_path, c.sr, max_duration_sec=max_duration_sec)
     pass2_iter = _iter_streaming_audio_pipe(np_m, ff, clip_path, c.sr, max_duration_sec=max_duration_sec)
     if tspec.variable_length or auto_dir or bool(mode_swap_plan) or (director is not None):
-        vclock: Dict[str, Any] = {"emitted_samples": 0, "fields": 0, "eff_fps": c.fps}
+        init_fps = (
+            float(c.sr) / float(max(1, stereo_slot_samples(tspec.mode_id, c, c.lines_per_field)))
+            if tspec.channels == 2
+            else float(c.fps)
+        )
+        vclock: Dict[str, Any] = {
+            "emitted_samples": 0,
+            "fields": 0,
+            "video_fields": 0,
+            "init_fps": init_fps,
+            "eff_fps": init_fps,
+        }
         rgb_iter = _iter_variable_fps_rgb_frames(
             np_m,
             ff,
@@ -1891,6 +1930,27 @@ def apply_vertical_scanline_coring(
     t1 = np_mod.clip((thr_f - np_mod.abs(dv1)) / half_thr, 0.0, 1.0)
     out[-1, :] = y[-1, :] - 0.5 * t1 * dv1
     return np_mod.clip(out, 0.0, 1.0)
+
+
+def smooth_split8_center_seam(np_mod: Any, grid: Any, cw_half: int) -> Any:
+    """Feather the `cw_half - 1 | cw_half` split-half boundary against seam steps or 1-column edge droop."""
+    h, w = grid.shape
+    if cw_half < 3 or w < cw_half + 2 or h <= 0:
+        return grid
+    out = grid.copy()
+    l1 = grid[:, cw_half - 2]
+    lc = grid[:, cw_half - 1]
+    rc = grid[:, cw_half]
+    r1 = grid[:, cw_half + 1]
+    jump = np_mod.abs(rc - lc)
+    nb_grad = np_mod.maximum(np_mod.abs(lc - l1), np_mod.abs(rc - r1))
+    mid_nb = 0.5 * (l1 + rc)
+    droop_lc = (np_mod.abs(lc - mid_nb) > 0.004) & ((lc - l1) * (lc - rc) > 0.0) & (np_mod.abs(l1 - rc) < 0.025)
+    need = (jump > np_mod.maximum(0.008, 1.5 * nb_grad)) | droop_lc
+    if np_mod.any(need):
+        out[:, cw_half - 1] = np_mod.where(droop_lc, mid_nb, np_mod.where(need, 0.25 * l1 + 0.50 * lc + 0.25 * rc, lc))
+        out[:, cw_half] = np_mod.where(droop_lc, rc, np_mod.where(need, 0.25 * lc + 0.50 * rc + 0.25 * r1, rc))
+    return out
 
 
 def restore_baseband_mtf_numpy(
@@ -2134,7 +2194,7 @@ class NBSCMovieV2StreamDecoder:
         self._line_off_np = np.arange(c.nom_line, dtype=np.float64)
         self._yx_dec_src = np.linspace(0.0, float(c.tx_w - 1), c.act_y)
         self._yx_dec_dst = np.arange(c.tx_w, dtype=np.float64)
-        self._cx_dec_src = np.linspace(0.0, float(c.cw_half - 1), c.act_c)
+        self._cx_dec_src = np.linspace(0.0, float(c.cw_half - 1), max(2, (c.act_c - 1) if c.act_c >= 6 else c.act_c))
         self._cx_dec_dst = np.arange(c.cw_half, dtype=np.float64)
         self._c_xp = np.arange(2 * c.cw_half, dtype=np.float64)
         self._c_xi = np.linspace(0.0, float(2 * c.cw_half - 1), c.disp_w)
@@ -2668,6 +2728,9 @@ class NBSCMovieV2StreamDecoder:
         mv_bool = mv_grid > 0.5
         if scene_cut:
             self._row_cb_mask.fill(0)
+            self._row_has_data.fill(False)
+            self._Y_base_tx.fill(0.0)
+            self._Y_cb_hr.fill(0.0)
             self._cached_valid_row.fill(False)
             self._row_fresh_age.fill(99)
             self._chroma_valid[:, :] = False
@@ -2773,7 +2836,7 @@ class NBSCMovieV2StreamDecoder:
                     taps_use,
                     do_luma=True,
                     do_chroma=True,
-                    pal_end_zero=True,
+                    pal_end_zero=False,
                 )
             else:
                 lc, vb_c, vw_c = lt, vb0, vw0
@@ -2942,10 +3005,8 @@ class NBSCMovieV2StreamDecoder:
                 if c_same_pol
                 else np.clip((vw_eff - c_act) / sp_eff, 0.0, 1.0)
             )
-            c_8 = np.interp(self._cx_dec_dst, self._cx_dec_src, c_s)
-            if c.cw_half >= 6:
-                c_8[-2] = c_8[-3]
-                c_8[-1] = c_8[-3]
+            c_active = c_s[:-1] if c.act_c >= 6 else c_s
+            c_8 = np.interp(self._cx_dec_dst, self._cx_dec_src, c_active)
 
             c_mode = (r_abs // 2) % 4
             if c_mode == 0:
@@ -3030,14 +3091,20 @@ class NBSCMovieV2StreamDecoder:
                         and (not fresh_row[r])
                         and (r not in dropped_rows)
                     ):
-                        self._Y_base_tx[r] = self._Y_cb_hr[r, cb_phase::2]
-                        self._cached_valid_row[r] = True
+                        has_phase = (self._row_cb_mask[r, self._c_grid_tx_map] & (1 << cb_phase)) != 0
+                        if np.any(has_phase):
+                            self._Y_base_tx[r] = np.where(has_phase, self._Y_cb_hr[r, cb_phase::2], self._Y_base_tx[r])
+                            if np.all(has_phase):
+                                self._cached_valid_row[r] = True
 
         if self._early_exit and not scene_cut:
             for r in range(c.height):
                 if (not fresh_row[r]) and (not self._cached_valid_row[r]) and (r not in dropped_rows) and row_band_frozen_warm[r]:
-                    self._Y_base_tx[r] = self._Y_cb_hr[r, cb_phase::2]
-                    self._cached_valid_row[r] = True
+                    has_phase = (self._row_cb_mask[r, self._c_grid_tx_map] & (1 << cb_phase)) != 0
+                    if np.any(has_phase):
+                        self._Y_base_tx[r] = np.where(has_phase, self._Y_cb_hr[r, cb_phase::2], self._Y_base_tx[r])
+                        if np.all(has_phase):
+                            self._cached_valid_row[r] = True
 
         self._row_fresh_age += 1
         for r in range(c.height):
@@ -3059,13 +3126,18 @@ class NBSCMovieV2StreamDecoder:
         for r in range(c.height):
             if fresh_row[r]:
                 y_r = self._Y_base_tx[r]
-                mv_c = mv_row_cols[r]
+                mv_c = mv_row_cols[r] | scene_cut
+                if scene_cut:
+                    self._row_cb_mask[r, :] = 3
                 self._Y_cb_hr[r, 0::2] = np.where(mv_c | (cb_phase == 0), y_r, self._Y_cb_hr[r, 0::2])
                 self._Y_cb_hr[r, 1::2] = np.where(mv_c | (cb_phase == 1), y_r, self._Y_cb_hr[r, 1::2])
                 self._cb_age[r, 0::2] = np.where(mv_c | (cb_phase == 0), 0, self._cb_age[r, 0::2])
                 self._cb_age[r, 1::2] = np.where(mv_c | (cb_phase == 1), 0, self._cb_age[r, 1::2])
             elif self._cached_valid_row[r]:
-                self._cb_age[r] = np.minimum(self._cb_age[r], 2)
+                has_p0 = (self._row_cb_mask[r, self._c_grid_tx_map] & 1) != 0
+                has_p1 = (self._row_cb_mask[r, self._c_grid_tx_map] & 2) != 0
+                self._cb_age[r, 0::2] = np.where(has_p0, np.minimum(self._cb_age[r, 0::2], 2), self._cb_age[r, 0::2])
+                self._cb_age[r, 1::2] = np.where(has_p1, np.minimum(self._cb_age[r, 1::2], 2), self._cb_age[r, 1::2])
 
         valid_for_spat = fresh_row | self._cached_valid_row
         dropped_set = set(dropped_rows)
@@ -3233,6 +3305,8 @@ class NBSCMovieV2StreamDecoder:
 
         cb_grid = apply_vertical_scanline_coring(np, cb_grid, thr=0.022, thr_p4=0.022)
         cr_grid = apply_vertical_scanline_coring(np, cr_grid, thr=0.022, thr_p4=0.022)
+        cb_grid = smooth_split8_center_seam(np, cb_grid, c.cw_half)
+        cr_grid = smooth_split8_center_seam(np, cr_grid, c.cw_half)
 
         Cb_disp = np.empty((c.height, c.disp_w), dtype=np.float64)
         Cr_disp = np.empty((c.height, c.disp_w), dtype=np.float64)

@@ -1343,6 +1343,7 @@ class CassetteGUIBridge:
         nbsc_movie_res_mode: str = "auto",
         nbsc_movie_audio_mode: str = "fdm_4k_guarded",
         nbsc_movie_mode_v2: bool = False,
+        nbsc_movie_v2_transport: str = "mono_base",
     ) -> None:
         """
         Delegates 10-stage incremental video downscaling (-50px / -5 FPS per turn)
@@ -1396,6 +1397,7 @@ class CassetteGUIBridge:
                 nbsc_movie_res_mode=str(nbsc_movie_res_mode or "auto"),
                 nbsc_movie_audio_mode=str(nbsc_movie_audio_mode or "fdm_4k_guarded"),
                 nbsc_movie_mode_v2=bool(nbsc_movie_mode_v2),
+                nbsc_movie_v2_transport=str(nbsc_movie_v2_transport or "mono_base"),
             )
 
             nbsc_wav = VideoCrusher.last_nbsc_wav_path
@@ -1470,6 +1472,7 @@ class CassetteGUIBridge:
         movie_res_mode: str = "auto",
         movie_audio_mode: str = "fdm_4k_guarded",
         movie_mode_v2: bool = False,
+        movie_v2_transport: str = "mono_base",
     ) -> None:
         """Encode any video or still image to NBSC / NBSC+ analog cassette WAV."""
         if not video_path or not os.path.isfile(video_path):
@@ -1496,10 +1499,12 @@ class CassetteGUIBridge:
             init_ch = int(channels) if channels is not None else int(preset_obj.channels)
             is_movie = bool(movie_mode)
             is_movie_v2 = bool(movie_mode_v2)
+            eff_mv2_transport = str(movie_v2_transport or "mono_base").strip().lower()
             is_movie_any = bool(is_movie or is_movie_v2)
             eff_movie_ch2 = bool(is_movie and (not is_movie_v2) and movie_detail_ch2)
             eff_audio_mode = "vbi_video_first" if is_movie_any else audio_mode
-            eff_ch = 1 if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
+            mv2_ch = 2 if eff_mv2_transport.startswith("stereo_") else 1
+            eff_ch = mv2_ch if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
             init_stem = format_honest_nbsc_stem(
                 stem,
                 width=(init_w * 2) if (is_movie and not is_movie_v2) else init_w,
@@ -1559,6 +1564,7 @@ class CassetteGUIBridge:
                 movie_res_mode=str(movie_res_mode or "auto"),
                 movie_audio_mode=str(movie_audio_mode or "fdm_4k_guarded"),
                 movie_mode_v2=is_movie_v2,
+                movie_v2_transport=eff_mv2_transport,
                 collect_timeline=save_graphs,
             )
             real_w = int(meta.get("width", init_w))

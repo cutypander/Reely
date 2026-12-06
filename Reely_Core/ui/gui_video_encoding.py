@@ -96,8 +96,55 @@ except ImportError:
     def format_honest_preset_label(preset: Any, **_kw: Any) -> str:
         return getattr(preset, "short_label", str(preset))
 
-def _format_movie_v2_physics_summary(tape_type: str) -> Dict[str, Any]:
+MOVIE_V2_TRANSPORT_ORDER: Tuple[str, ...] = (
+    "mono_base",
+    "mono_dirty_row",
+    "mono_burst_3_1",
+    "stereo_pingpong",
+    "stereo_split_yc",
+    "stereo_parallel_lr",
+)
+MOVIE_V2_TRANSPORT_LABELS: Dict[str, str] = {
+    "mono_base": "Mono Base (Fixed 60L | Max Fidelity)",
+    "mono_dirty_row": "Mono Dirty-Row Skip (Variable FPS)",
+    "mono_burst_3_1": "Mono Dirty-Row + 3:1 Burst",
+    "stereo_pingpong": "Stereo Ping-Pong (Dual-Ch Max SNR)",
+    "stereo_split_yc": "Stereo Split-YC (Luma + 16px Chroma)",
+    "stereo_parallel_lr": "Stereo Parallel L+R (Max FPS)",
+}
+MOVIE_V2_TRANSPORT_DEFAULT: str = "mono_dirty_row"
+
+
+def normalize_movie_v2_transport(value: Any) -> str:
+    """Normalize a GUI Movie Mode v2 manual transport mode key."""
+    key = str(value or MOVIE_V2_TRANSPORT_DEFAULT).strip().lower()
+    if key in MOVIE_V2_TRANSPORT_ORDER:
+        return key
+    return MOVIE_V2_TRANSPORT_DEFAULT
+
+
+def resolve_gui_movie_v2_transport(selected_key: str, auto_director: bool = False) -> str:
+    """Resolve GUI transport dropdown + opt-in Auto-Director toggle to encoder transport_mode."""
+    key = normalize_movie_v2_transport(selected_key)
+    if bool(auto_director):
+        return "stereo_auto" if key.startswith("stereo_") else "mono_auto"
+    return key
+
+
+def _format_movie_v2_physics_summary(
+    tape_type: str,
+    movie_v2_transport: str = MOVIE_V2_TRANSPORT_DEFAULT,
+    auto_director: bool = False,
+) -> Dict[str, Any]:
     """Return honest physical stream metrics for Movie Mode v2 on a given tape tier."""
+    key = normalize_movie_v2_transport(movie_v2_transport)
+    eff_mode = resolve_gui_movie_v2_transport(key, auto_director=bool(auto_director))
+    ch = 2 if key.startswith("stereo_") else 1
+    mode_tag = (
+        f"Auto-Director [opt-in: {eff_mode}]"
+        if bool(auto_director)
+        else f"Manual Steady [{MOVIE_V2_TRANSPORT_LABELS.get(key, key)}]"
+    )
     try:
         from Reely_Core.NBSC_Plus.tape_profiles import get_tape_profile
 
@@ -105,9 +152,10 @@ def _format_movie_v2_physics_summary(tape_type: str) -> Dict[str, Any]:
         cc = prof.codec_cfg
         cs = prof.channel_spec
         fps = float(prof.native_fps)
+        fdm_desc = "Stereo Dual-Ch FDM" if ch == 2 else "Mono FDM"
         summary = (
-            f"Movie Mode v2 ({prof.name}): {cc.disp_w}x{cc.height} -> 480x360 CRT @ {fps:.3f} FPS | "
-            f"Mono FDM (Audio <= {cc.audio_lp_hz:.0f} Hz, Pilot {cc.pilot_hz:.0f} Hz, Ch LP {cs.lp_hz:.0f} Hz)"
+            f"Movie Mode v2 ({prof.name} | {mode_tag}): {cc.disp_w}x{cc.height} -> 480x360 CRT @ {fps:.3f} FPS base | "
+            f"{fdm_desc} (Audio <= {cc.audio_lp_hz:.0f} Hz, Pilot {cc.pilot_hz:.0f} Hz, Ch LP {cs.lp_hz:.0f} Hz)"
         )
         return {
             "width": int(cc.disp_w),
@@ -116,7 +164,7 @@ def _format_movie_v2_physics_summary(tape_type: str) -> Dict[str, Any]:
             "dar_height": int(cc.height),
             "encoded_fps": fps,
             "bw_sustained_fps": fps,
-            "channels": 1,
+            "channels": ch,
             "summary": summary,
         }
     except Exception:
@@ -127,8 +175,8 @@ def _format_movie_v2_physics_summary(tape_type: str) -> Dict[str, Any]:
             "dar_height": 120,
             "encoded_fps": 4.853,
             "bw_sustained_fps": 4.853,
-            "channels": 1,
-            "summary": "Movie Mode v2: 160x120 -> 480x360 CRT @ 4.853 FPS | Mono FDM Lookahead Audio",
+            "channels": ch,
+            "summary": f"Movie Mode v2 ({mode_tag}): 160x120 -> 480x360 CRT @ 4.853 FPS base",
         }
 
 
@@ -548,6 +596,8 @@ def build_gtk4_video_encoding_page(
 
     init_movie_mode = bool(saved_prefs.get("movie_mode", False))
     init_movie_v2 = bool(saved_prefs.get("movie_mode_v2", False)) and not init_movie_mode
+    init_mv2_transport = normalize_movie_v2_transport(saved_prefs.get("movie_v2_transport", MOVIE_V2_TRANSPORT_DEFAULT))
+    init_mv2_auto = bool(saved_prefs.get("movie_v2_auto_director", False))
     init_movie_ch2 = bool(init_movie_mode and saved_prefs.get("movie_detail_ch2", False))
     init_audio_mode = str(saved_prefs.get("audio_mode", "vbi_video_first"))
     init_vbi_key = str(saved_prefs.get("vbi_audio_key", init_tier.default_vbi_key))
@@ -581,6 +631,7 @@ def build_gtk4_video_encoding_page(
         "override": eff_init_override,
         "movie_res_mode": init_movie_res,
         "movie_audio_mode": init_movie_audio_mode,
+        "movie_v2_transport": init_mv2_transport,
         "vbi_dd_is_movie": init_movie_mode,
         "vbi_dd_labels": tuple(init_vbi_labels),
         "preset_dd_labels": tuple(init_preset_labels),
@@ -909,6 +960,28 @@ def build_gtk4_video_encoding_page(
     movie_res_row.append(_make_adv_field("Tape Sim", nbsc_sim_dd))
     adv_box.append(movie_res_row)
 
+    movie_v2_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    movie_v2_transport_dd = Gtk.DropDown(
+        model=Gtk.StringList.new([MOVIE_V2_TRANSPORT_LABELS[k] for k in MOVIE_V2_TRANSPORT_ORDER])
+    )
+    movie_v2_transport_dd.set_selected(
+        MOVIE_V2_TRANSPORT_ORDER.index(state["movie_v2_transport"])
+        if state["movie_v2_transport"] in MOVIE_V2_TRANSPORT_ORDER
+        else MOVIE_V2_TRANSPORT_ORDER.index(MOVIE_V2_TRANSPORT_DEFAULT)
+    )
+    _configure_capped_dropdown(movie_v2_transport_dd, 310, max_chars=38)
+    movie_v2_transport_dd.set_sensitive(bool(movie_mode_v2_chk.get_active()))
+    movie_v2_row.append(_make_adv_field("Movie v2 Mode", movie_v2_transport_dd))
+
+    movie_v2_auto_chk = Gtk.CheckButton(label="Auto-Director (Adaptive Swaps)")
+    movie_v2_auto_chk.set_active(bool(init_mv2_auto))
+    movie_v2_auto_chk.set_sensitive(bool(movie_mode_v2_chk.get_active()))
+    movie_v2_auto_chk.set_tooltip_text(
+        "Opt-in adaptive 0xA7 transport switcher (unchecked = steady manual transport selected above)."
+    )
+    movie_v2_row.append(movie_v2_auto_chk)
+    adv_box.append(movie_v2_row)
+
     adv_dd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     nbsc_mode_keys = list(ENCODING_MODE_KEYS)
     nbsc_mode_dd = Gtk.DropDown(
@@ -1199,6 +1272,8 @@ def build_gtk4_video_encoding_page(
                 "max_duration_sec": int(round(max_dur_spin.get_value())),
                 "movie_mode": bool(movie_mode_chk.get_active()),
                 "movie_mode_v2": bool(movie_mode_v2_chk.get_active()),
+                "movie_v2_transport": str(state["movie_v2_transport"]),
+                "movie_v2_auto_director": bool(movie_v2_auto_chk.get_active()),
                 "movie_detail_ch2": bool(movie_ch2_chk.get_active()),
                 "movie_res_mode": str(state["movie_res_mode"]),
                 "movie_restore_dar": bool(movie_restore_dar_chk.get_active()),
@@ -1576,8 +1651,11 @@ def build_gtk4_video_encoding_page(
             state["vbi_key"] = v_key
             is_mov_dar = bool(movie_restore_dar_chk.get_active())
             is_mov_custom = bool(state["movie_res_mode"] == "custom")
+            is_mov_v2 = bool(movie_mode_v2_chk.get_active())
             movie_ch2_chk.set_sensitive(is_mov_on)
             movie_res_dd.set_sensitive(is_mov_on)
+            movie_v2_transport_dd.set_sensitive(is_mov_v2)
+            movie_v2_auto_chk.set_sensitive(is_mov_v2)
             width_spin.set_sensitive((not is_mov_on) or is_mov_custom)
             height_spin.set_sensitive((not is_mov_on) or is_mov_custom)
 
@@ -1619,7 +1697,11 @@ def build_gtk4_video_encoding_page(
             advisory = list(eval_res["advisory_warnings"])
             is_mov_v2 = bool(movie_mode_v2_chk.get_active())
             if is_mov_v2:
-                mv2_phys = _format_movie_v2_physics_summary(tk_key)
+                mv2_phys = _format_movie_v2_physics_summary(
+                    tk_key,
+                    movie_v2_transport=state["movie_v2_transport"],
+                    auto_director=bool(movie_v2_auto_chk.get_active()),
+                )
                 phys = dict(phys)
                 phys.update(mv2_phys)
                 state["last_allowed"] = True
@@ -1788,6 +1870,7 @@ def build_gtk4_video_encoding_page(
         if state["movie_res_mode"] not in MOVIE_RES_ORDER:
             state["movie_res_mode"] = "auto"
         state["movie_audio_mode"] = normalize_movie_audio_mode(defs.get("movie_audio_mode", MOVIE_AUDIO_DEFAULT))
+        state["movie_v2_transport"] = normalize_movie_v2_transport(defs.get("movie_v2_transport", MOVIE_V2_TRANSPORT_DEFAULT))
         state["prev_movie_mode"] = bool(defs["movie_mode"])
         _sync_bridge_override(bridge, state["override"])
         state["syncing"] = True
@@ -1799,6 +1882,8 @@ def build_gtk4_video_encoding_page(
             override_chk.set_active(bool(state["override"]))
             movie_mode_chk.set_active(bool(defs["movie_mode"]))
             movie_mode_v2_chk.set_active(bool(defs.get("movie_mode_v2", False)))
+            movie_v2_transport_dd.set_selected(MOVIE_V2_TRANSPORT_ORDER.index(state["movie_v2_transport"]))
+            movie_v2_auto_chk.set_active(bool(defs.get("movie_v2_auto_director", False)))
             movie_ch2_chk.set_active(bool(defs["movie_detail_ch2"]))
             movie_restore_dar_chk.set_active(bool(defs.get("movie_restore_dar", True)))
             movie_res_dd.set_selected(MOVIE_RES_ORDER.index(state["movie_res_mode"]))
@@ -1946,6 +2031,20 @@ def build_gtk4_video_encoding_page(
         state["movie_res_mode"] = new_res
         _update_policy_ui(repopulate_models=False)
 
+    def _on_movie_v2_transport_dd(*_a: Any) -> None:
+        if state["syncing"]:
+            return
+        idx = int(movie_v2_transport_dd.get_selected())
+        new_t = (
+            MOVIE_V2_TRANSPORT_ORDER[idx]
+            if 0 <= idx < len(MOVIE_V2_TRANSPORT_ORDER)
+            else MOVIE_V2_TRANSPORT_DEFAULT
+        )
+        if new_t == state["movie_v2_transport"]:
+            return
+        state["movie_v2_transport"] = new_t
+        _update_policy_ui(repopulate_models=False)
+
     def _update_wav_tag_hint(*_a: Any) -> None:
         sel_w = _selected_wav()
         if not sel_w:
@@ -1994,6 +2093,8 @@ def build_gtk4_video_encoding_page(
     override_chk.connect("toggled", _on_override_chk_toggled)
     movie_mode_chk.connect("toggled", _on_movie_mode_toggled)
     movie_mode_v2_chk.connect("toggled", _on_movie_mode_v2_toggled)
+    movie_v2_transport_dd.connect("notify::selected", _on_movie_v2_transport_dd)
+    movie_v2_auto_chk.connect("toggled", _on_spin_changed)
     movie_ch2_chk.connect("toggled", _on_spin_changed)
     movie_restore_dar_chk.connect("toggled", _on_spin_changed)
     sig_ids["movie_res"] = movie_res_dd.connect("notify::selected", _on_movie_res_dd)
@@ -2077,6 +2178,10 @@ def build_gtk4_video_encoding_page(
             movie_res_mode=str(state["movie_res_mode"]),
             movie_audio_mode=str(state["movie_audio_mode"]),
             movie_mode_v2=is_mov_v2,
+            movie_v2_transport=resolve_gui_movie_v2_transport(
+                state["movie_v2_transport"],
+                auto_director=bool(movie_v2_auto_chk.get_active()),
+            ),
         )
 
     def _on_click_crush_nbsc(*_a: Any) -> None:
@@ -2117,6 +2222,10 @@ def build_gtk4_video_encoding_page(
             nbsc_movie_res_mode=str(state["movie_res_mode"]),
             nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
             nbsc_movie_mode_v2=is_mov_v2,
+            nbsc_movie_v2_transport=resolve_gui_movie_v2_transport(
+                state["movie_v2_transport"],
+                auto_director=bool(movie_v2_auto_chk.get_active()),
+            ),
         )
 
     btn_nbsc_encode.connect("clicked", _on_click_encode)
@@ -2297,6 +2406,8 @@ def build_gtk4_video_encoding_page(
             "max_duration_sec": _max_duration_opt(),
             "movie_mode": bool(movie_mode_chk.get_active()),
             "movie_mode_v2": bool(movie_mode_v2_chk.get_active()),
+            "movie_v2_transport": str(state["movie_v2_transport"]),
+            "movie_v2_auto_director": bool(movie_v2_auto_chk.get_active()),
             "movie_detail_ch2": bool(movie_ch2_chk.get_active()),
             "movie_res_mode": str(state["movie_res_mode"]),
             "movie_restore_dar": bool(movie_restore_dar_chk.get_active()),
@@ -2327,6 +2438,8 @@ def build_gtk4_video_encoding_page(
         "widgets": {
             "movie_mode_chk": movie_mode_chk,
             "movie_mode_v2_chk": movie_mode_v2_chk,
+            "movie_v2_transport_dd": movie_v2_transport_dd,
+            "movie_v2_auto_chk": movie_v2_auto_chk,
             "movie_ch2_chk": movie_ch2_chk,
             "vbi_dd": vbi_dd,
             "vbi_lbl": vbi_lbl_gtk,
@@ -2392,6 +2505,7 @@ def build_tk_video_encoding_page(
         "override": eff_init_override,
         "movie_res_mode": init_movie_res_tk,
         "movie_audio_mode": normalize_movie_audio_mode(saved_prefs.get("movie_audio_mode", MOVIE_AUDIO_DEFAULT)),
+        "movie_v2_transport": normalize_movie_v2_transport(saved_prefs.get("movie_v2_transport", MOVIE_V2_TRANSPORT_DEFAULT)),
         "vbi_dd_is_movie": False,
         "prev_movie_mode": bool(saved_prefs.get("movie_mode", False)),
         "last_physics": {},
@@ -2717,6 +2831,30 @@ def build_tk_video_encoding_page(
     )
     movie_res_combo.pack(side="left")
 
+    row_movie_v2 = tk.Frame(add_box, bg=SUB_BG)
+    row_movie_v2.pack(fill="x", pady=(2, 8))
+    _tk_sub_lbl(row_movie_v2, text="Movie v2 Mode:").pack(side="left", padx=(0, 8))
+    movie_v2_transport_var = tk.StringVar(
+        value=MOVIE_V2_TRANSPORT_LABELS[state["movie_v2_transport"]]
+    )
+    movie_v2_transport_combo = ttk.Combobox(
+        row_movie_v2,
+        textvariable=movie_v2_transport_var,
+        values=[MOVIE_V2_TRANSPORT_LABELS[k] for k in MOVIE_V2_TRANSPORT_ORDER],
+        state="readonly" if movie_mode_v2_var.get() else "disabled",
+        width=36,
+    )
+    movie_v2_transport_combo.pack(side="left", padx=(0, 12))
+    movie_v2_auto_var = tk.BooleanVar(value=bool(saved_prefs.get("movie_v2_auto_director", False)))
+    movie_v2_auto_chk_tk = ttk.Checkbutton(
+        row_movie_v2,
+        text="Auto-Director (Adaptive Swaps)",
+        style="Sub.TCheckbutton",
+        variable=movie_v2_auto_var,
+    )
+    movie_v2_auto_chk_tk.pack(side="left")
+    movie_v2_auto_chk_tk.configure(state="normal" if movie_mode_v2_var.get() else "disabled")
+
     row_sync = tk.Frame(add_box, bg=SUB_BG)
     row_sync.pack(fill="x", pady=(2, 8))
     _tk_sub_lbl(row_sync, text="Tape Sim:").pack(side="left", padx=(0, 6))
@@ -2909,6 +3047,8 @@ def build_tk_video_encoding_page(
                 "max_duration_sec": _safe_tk_int(max_dur_var, 0),
                 "movie_mode": bool(movie_mode_var.get()),
                 "movie_mode_v2": bool(movie_mode_v2_var.get()),
+                "movie_v2_transport": str(state["movie_v2_transport"]),
+                "movie_v2_auto_director": bool(movie_v2_auto_var.get()),
                 "movie_detail_ch2": bool(movie_ch2_var.get()),
                 "movie_res_mode": str(state["movie_res_mode"]),
                 "movie_restore_dar": bool(movie_restore_dar_var.get()),
@@ -3012,6 +3152,9 @@ def build_tk_video_encoding_page(
                 autocrop_chk_tk.configure(state="normal")
             movie_ch2_chk_tk.configure(state="normal" if is_mov_on else "disabled")
             movie_res_combo.configure(state="readonly" if is_mov_on else "disabled")
+            is_mov_v2_tk = bool(movie_mode_v2_var.get())
+            movie_v2_transport_combo.configure(state="readonly" if is_mov_v2_tk else "disabled")
+            movie_v2_auto_chk_tk.configure(state="normal" if is_mov_v2_tk else "disabled")
             width_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
             height_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
 
@@ -3058,7 +3201,13 @@ def build_tk_video_encoding_page(
             state["last_advisory"] = list(eval_res["advisory_warnings"])
             if bool(movie_mode_v2_var.get()):
                 phys = dict(phys)
-                phys.update(_format_movie_v2_physics_summary(tk_key))
+                phys.update(
+                    _format_movie_v2_physics_summary(
+                        tk_key,
+                        movie_v2_transport=state["movie_v2_transport"],
+                        auto_director=bool(movie_v2_auto_var.get()),
+                    )
+                )
                 state["last_physics"] = phys
                 physics_var.set(f"LIVE PHYSICS: {phys['summary']}")
                 advisory_var.set("")
@@ -3170,8 +3319,11 @@ def build_tk_video_encoding_page(
         if state["movie_res_mode"] not in MOVIE_RES_ORDER:
             state["movie_res_mode"] = "auto"
         state["movie_audio_mode"] = normalize_movie_audio_mode(defs.get("movie_audio_mode", MOVIE_AUDIO_DEFAULT))
+        state["movie_v2_transport"] = normalize_movie_v2_transport(defs.get("movie_v2_transport", MOVIE_V2_TRANSPORT_DEFAULT))
         state["prev_movie_mode"] = bool(defs["movie_mode"])
         movie_res_var.set(MOVIE_RES_LABELS[state["movie_res_mode"]])
+        movie_v2_transport_var.set(MOVIE_V2_TRANSPORT_LABELS[state["movie_v2_transport"]])
+        movie_v2_auto_var.set(bool(defs.get("movie_v2_auto_director", False)))
         movie_restore_dar_var.set(bool(defs.get("movie_restore_dar", True)))
         sim_var.set(defs["tape_sim_profile"])
         mode_var.set(defs["encoding_mode"])
@@ -3342,6 +3494,18 @@ def build_tk_video_encoding_page(
         vals = [MOVIE_RES_LABELS[k] for k in MOVIE_RES_ORDER]
         idx = _tk_combo_index(movie_res_combo, movie_res_var, vals)
         state["movie_res_mode"] = MOVIE_RES_ORDER[idx] if 0 <= idx < len(MOVIE_RES_ORDER) else "auto"
+        _update_policy_ui(repopulate=False)
+
+    def _on_tk_movie_v2_transport(_e: Any) -> None:
+        if state["syncing"]:
+            return
+        vals = [MOVIE_V2_TRANSPORT_LABELS[k] for k in MOVIE_V2_TRANSPORT_ORDER]
+        idx = _tk_combo_index(movie_v2_transport_combo, movie_v2_transport_var, vals)
+        state["movie_v2_transport"] = (
+            MOVIE_V2_TRANSPORT_ORDER[idx]
+            if 0 <= idx < len(MOVIE_V2_TRANSPORT_ORDER)
+            else MOVIE_V2_TRANSPORT_DEFAULT
+        )
         _update_policy_ui(repopulate=False)
 
     def _emit_io_log(msg: str) -> None:
@@ -3543,6 +3707,8 @@ def build_tk_video_encoding_page(
     autorot_var.trace_add("write", _on_tk_param_change)
     movie_mode_var.trace_add("write", _on_tk_movie_mode_changed)
     movie_mode_v2_var.trace_add("write", _on_tk_movie_mode_v2_changed)
+    movie_v2_auto_var.trace_add("write", _on_tk_param_change)
+    movie_v2_transport_combo.bind("<<ComboboxSelected>>", _on_tk_movie_v2_transport)
     movie_ch2_var.trace_add("write", _on_tk_param_repop)
     movie_restore_dar_var.trace_add("write", _on_tk_param_change)
     movie_res_combo.bind("<<ComboboxSelected>>", _on_tk_movie_res)
@@ -3601,6 +3767,10 @@ def build_tk_video_encoding_page(
             movie_res_mode=str(state["movie_res_mode"]),
             movie_audio_mode=str(state["movie_audio_mode"]),
             movie_mode_v2=bool(movie_mode_v2_var.get()),
+            movie_v2_transport=resolve_gui_movie_v2_transport(
+                state["movie_v2_transport"],
+                auto_director=bool(movie_v2_auto_var.get()),
+            ),
         )
 
     def _on_tk_crush_clicked() -> None:
@@ -3639,6 +3809,10 @@ def build_tk_video_encoding_page(
             nbsc_movie_res_mode=str(state["movie_res_mode"]),
             nbsc_movie_audio_mode=str(state["movie_audio_mode"]),
             nbsc_movie_mode_v2=bool(movie_mode_v2_var.get()),
+            nbsc_movie_v2_transport=resolve_gui_movie_v2_transport(
+                state["movie_v2_transport"],
+                auto_director=bool(movie_v2_auto_var.get()),
+            ),
         )
 
     def _on_tk_decode_clicked() -> None:
@@ -3733,6 +3907,8 @@ def build_tk_video_encoding_page(
             "autorot_var": autorot_var,
             "movie_mode_var": movie_mode_var,
             "movie_mode_v2_var": movie_mode_v2_var,
+            "movie_v2_transport_var": movie_v2_transport_var,
+            "movie_v2_auto_var": movie_v2_auto_var,
             "movie_ch2_var": movie_ch2_var,
             "movie_restore_dar_var": movie_restore_dar_var,
             "width_var": width_var,
@@ -3782,6 +3958,8 @@ def build_tk_video_encoding_page(
             "max_duration_sec": _tk_max_duration_opt(),
             "movie_mode": bool(movie_mode_var.get()),
             "movie_mode_v2": bool(movie_mode_v2_var.get()),
+            "movie_v2_transport": str(state["movie_v2_transport"]),
+            "movie_v2_auto_director": bool(movie_v2_auto_var.get()),
             "movie_detail_ch2": bool(movie_ch2_var.get()),
             "movie_res_mode": str(state["movie_res_mode"]),
             "movie_restore_dar": bool(movie_restore_dar_var.get()),

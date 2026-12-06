@@ -2208,15 +2208,16 @@ def apply_black_level_chroma_coring_numpy(
     """
     Soft black-level chroma coring (NumPy path).
     When luma `Y` is near black (`< 0.08`), softly attenuates tiny residual chroma
-    subcarrier leak (`<= 0.018` at `Y <= 0.02`) to eliminate faint edge rainbowing on
-    pitch-black frames while leaving true dark colors intact.
+    subcarrier leak (`<= 0.018` at `Y <= 0.02`) and zeroes residual chroma below
+    pitch-black (`Y <= 0.006`) while leaving true dark colors intact.
     """
     dark_w = np_mod.clip((0.08 - Y_norm) / 0.06, 0.0, 1.0)
     dead = 0.018 * dark_w
     safe_span = np_mod.maximum(1e-6, 1.2 * dead)
     g_cb = np_mod.where(dead > 0.0, np_mod.clip((np_mod.abs(cb_signed) - dead) / safe_span, 0.0, 1.0), 1.0)
     g_cr = np_mod.where(dead > 0.0, np_mod.clip((np_mod.abs(cr_signed) - dead) / safe_span, 0.0, 1.0), 1.0)
-    return cb_signed * g_cb, cr_signed * g_cr
+    floor_gate = np_mod.clip((Y_norm - 0.006) / 0.014, 0.0, 1.0)
+    return cb_signed * g_cb * floor_gate, cr_signed * g_cr * floor_gate
 
 
 def apply_black_level_chroma_coring_scalar(
@@ -3931,11 +3932,15 @@ def dering_scanline_multitap_inplace(
         d_yc = max(-max_step, min(max_step, (float(out[ye]) - float(out[ye - 1])) / denom))
         _apply_seam_step_taps_inplace(out, n_len, ye, d_yc, taps)
 
-    # 6: C[-1] -> next line H-sync low (-s_amp around dc)
+    # 6: C[-1] (or Y[-1] + neutral guard) -> next line H-sync low (-s_amp around dc)
     if do_chroma and act_c >= 6 and ye + act_c <= n_len:
         c_end_nom = dc if pal_end_zero else float(out[ye + act_c - 1])
         d_cs = max(-max_step, min(max_step, (dc - s_amp) - c_end_nom))
         _apply_seam_step_taps_inplace(out, n_len, ye + act_c, d_cs, taps, end_bound=ye + act_c)
+    elif do_luma and (not do_chroma) and act_y >= 6 and ye + act_c <= n_len:
+        y_end_nom = dc if (pal_end_zero or act_c > 0) else float(out[ye - 1])
+        d_ys = max(-max_step, min(max_step, (dc - s_amp) - y_end_nom))
+        _apply_seam_step_taps_inplace(out, n_len, ye + act_c, d_ys, taps, end_bound=ye + act_c)
 
     return vb, vw
 

@@ -468,6 +468,7 @@ class VideoCrusher:
         nbsc_movie_res_mode: str = "auto",
         nbsc_movie_audio_mode: str = "fdm_4k_guarded",
         nbsc_movie_mode_v2: bool = False,
+        nbsc_movie_v2_transport: str = "mono_base",
     ) -> Optional[str]:
         """
         Executes the 10-Stage Incremental Video Downscaling workflow:
@@ -494,10 +495,12 @@ class VideoCrusher:
             init_ch = int(nbsc_channels) if nbsc_channels is not None else int(p_obj.channels)
             is_movie = bool(nbsc_movie_mode)
             is_movie_v2 = bool(nbsc_movie_mode_v2)
+            eff_mv2_transport = str(nbsc_movie_v2_transport or "mono_base").strip().lower()
             is_movie_any = bool(is_movie or is_movie_v2)
             eff_movie_ch2 = bool(is_movie and (not is_movie_v2) and nbsc_movie_detail_ch2)
             eff_audio_mode = "vbi_video_first" if is_movie_any else nbsc_audio_mode
-            eff_ch = 1 if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
+            mv2_ch = 2 if eff_mv2_transport.startswith("stereo_") else 1
+            eff_ch = mv2_ch if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
             honest_base = format_honest_nbsc_stem(
                 stem_n,
                 width=(init_w * 2) if (is_movie and not is_movie_v2) else init_w,
@@ -539,6 +542,7 @@ class VideoCrusher:
                 "movie_res_mode": str(nbsc_movie_res_mode or "auto"),
                 "movie_audio_mode": str(nbsc_movie_audio_mode or "fdm_4k_guarded"),
                 "movie_mode_v2": is_movie_v2,
+                "movie_v2_transport": eff_mv2_transport,
             }
             if nbsc_tape_type is not None:
                 enc_kw.update(

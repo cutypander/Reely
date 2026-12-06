@@ -848,6 +848,8 @@ DEFAULT_NBSC_ENCODE_PREFS: Dict[str, Any] = {
     "movie_res_mode": "auto",
     "movie_restore_dar": True,
     "movie_audio_mode": "fdm_4k_guarded",
+    "movie_v2_transport": "mono_dirty_row",
+    "movie_v2_auto_director": False,
 }
 
 
@@ -963,6 +965,19 @@ def _sanitize_nbsc_prefs(raw: Dict[str, Any], fallback_tape_type: Optional[str] 
             ma = raw["movie_audio_mode"].strip().lower()
             if ma in ("fdm_4k", "fdm_4k_guarded", "fdm_5k"):
                 prefs["movie_audio_mode"] = ma
+        if "movie_v2_transport" in raw and isinstance(raw["movie_v2_transport"], str):
+            mvt = raw["movie_v2_transport"].strip().lower()
+            if mvt in (
+                "mono_base",
+                "mono_dirty_row",
+                "mono_burst_3_1",
+                "stereo_pingpong",
+                "stereo_split_yc",
+                "stereo_parallel_lr",
+            ):
+                prefs["movie_v2_transport"] = mvt
+        if "movie_v2_auto_director" in raw:
+            prefs["movie_v2_auto_director"] = bool(raw["movie_v2_auto_director"])
     except Exception:
         return default_nbsc_encode_prefs(fallback_tape_type)
     return prefs
