@@ -310,6 +310,8 @@ def simulate_tape_wav(
     dropout_times_sec: Optional[Tuple[float, ...]] = None,
     splice_gaps_sec: Sequence[Tuple[float, float]] = (),
     seed: int = 1337,
+    crosstalk_db: float = -28.0,
+    azimuth_skew_samples: float = 2.5,
     hook_logger: Optional[EventHookEmitter] = None,
     scene: str = "",
     run_tag: str = "",
@@ -335,8 +337,8 @@ def simulate_tape_wav(
         samp_w = wf_in.getsampwidth()
         sr = wf_in.getframerate()
         n_frames = wf_in.getnframes()
-        if n_ch != 1 or samp_w != 2 or sr != c.sr:
-            raise ValueError(f"Expected 48 kHz 16-bit mono WAV, got ch={n_ch} sw={samp_w} sr={sr}")
+        if n_ch not in (1, 2) or samp_w != 2 or sr != c.sr:
+            raise ValueError(f"Expected 48 kHz 16-bit mono/stereo WAV, got ch={n_ch} sw={samp_w} sr={sr}")
 
         sos_bp = sp_signal.butter(4, [float(c.hp_hz), float(c.lp_hz)], btype="bandpass", fs=float(sr), output="sos")
         has_eq_curve = bool(c.freq_response_db and len(c.freq_response_db) >= 2)
@@ -455,45 +457,121 @@ def simulate_tape_wav(
                 wf_out.writeframes(pcm.tobytes())
                 out_samples += len(y_rs)
 
-        with wave.open(out_wav, "wb") as wf_out:
-            wf_out.setnchannels(1)
-            wf_out.setsampwidth(2)
-            wf_out.setframerate(sr)
-            while True:
-                raw = wf_in.readframes(16384)
-                if not raw:
-                    break
-                x = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
-                if alc_knee > 0.0:
-                    # Smooth envelope-following ALC limiter (low THD compression)
-                    g_arr = np.ones_like(x)
-                    one_att = 1.0 - alc_att_a
-                    one_rel = 1.0 - alc_rel_a
-                    env_val = alc_env
-                    for i_a in range(len(x)):
-                        ax = abs(float(x[i_a]))
-                        if ax > env_val:
-                            env_val = alc_att_a * env_val + one_att * ax
+        if n_ch == 2:
+            xtalk_lin = 10.0 ** (float(crosstalk_db) / 20.0)
+            az_s = float(azimuth_skew_samples)
+            bp_l = _OverlapSaveBlockFilter(
+                np,
+                (lambda s: np.fft.irfft(np.fft.rfft(sp_signal.sosfiltfilt(sos_bp, s)) * np.power(10.0, np.interp(np.log10(np.maximum(20.0, np.fft.rfftfreq(len(s), d=1.0 / float(sr)))), eq_f_log, eq_db_vals, left=0.0, right=eq_db_vals[-1]) / 20.0), n=len(s)))
+                if has_eq_curve
+                else (lambda s: sp_signal.sosfiltfilt(sos_bp, s)),
+                core_size=16384,
+                halo_size=4096,
+            )
+            bp_r = _OverlapSaveBlockFilter(
+                np,
+                (lambda s: np.fft.irfft(np.fft.rfft(sp_signal.sosfiltfilt(sos_bp, s)) * np.power(10.0, np.interp(np.log10(np.maximum(20.0, np.fft.rfftfreq(len(s), d=1.0 / float(sr)))), eq_f_log, eq_db_vals, left=0.0, right=eq_db_vals[-1]) / 20.0), n=len(s)))
+                if has_eq_curve
+                else (lambda s: sp_signal.sosfiltfilt(sos_bp, s)),
+                core_size=16384,
+                halo_size=4096,
+            )
+            rs_l = _StreamingWowFlutterResampler(np, c)
+            rs_r = _StreamingWowFlutterResampler(np, c)
+            rng_r = np.random.default_rng(int(c.seed) + 7919)
+            az_pad = max(8, int(math.ceil(abs(az_s))) + 4)
+            az_hist = np.zeros(az_pad, dtype=np.float64)
+            pos_st = 0
+
+            def _emit_stereo_bp(b_l: Any, b_r: Any, wf_o: wave.Wave_write) -> None:
+                nonlocal pos_st, out_samples, az_hist
+                n = min(len(b_l), len(b_r))
+                if n <= 0:
+                    return
+                ext_r = np.concatenate([az_hist, b_r[:n]])
+                idx_r = az_pad + np.arange(n, dtype=np.float64) - az_s
+                r_az = np.interp(np.clip(idx_r, 0.0, float(len(ext_r) - 1)), np.arange(len(ext_r), dtype=np.float64), ext_r)
+                az_hist = ext_r[-az_pad:].copy()
+
+                l_xt = b_l[:n] + xtalk_lin * r_az
+                r_xt = r_az + xtalk_lin * b_l[:n]
+                l_d = _apply_windows(l_xt, pos_st, drop_wins, taper_s, np)
+                r_d = _apply_windows(r_xt, pos_st, drop_wins, taper_s, np)
+                n_l = rng.standard_normal(n) * noise_rms_target
+                n_r = rng_r.standard_normal(n) * noise_rms_target
+                l_n = _apply_windows(l_d + n_l, pos_st, splice_wins, taper_s, np)
+                r_n = _apply_windows(r_d + n_r, pos_st, splice_wins, taper_s, np)
+                pos_st += n
+                yl = rs_l.push(l_n)
+                yr = rs_r.push(r_n)
+                ny = min(len(yl), len(yr))
+                if ny > 0:
+                    pcm_st = np.clip(np.round(np.column_stack([yl[:ny], yr[:ny]]) * 32767.0), -32767, 32767).astype("<i2")
+                    wf_o.writeframes(pcm_st.tobytes())
+                    out_samples += ny
+
+            with wave.open(out_wav, "wb") as wf_out:
+                wf_out.setnchannels(2)
+                wf_out.setsampwidth(2)
+                wf_out.setframerate(sr)
+                while True:
+                    raw = wf_in.readframes(16384)
+                    if not raw:
+                        break
+                    st = np.frombuffer(raw, dtype="<i2").astype(np.float64).reshape((-1, 2)) / 32768.0
+                    xl = np.tanh(sat_drive * st[:, 0]) * sat_norm if sat_drive > 0.05 else st[:, 0]
+                    xr = np.tanh(sat_drive * st[:, 1]) * sat_norm if sat_drive > 0.05 else st[:, 1]
+                    for bl, br in zip(bp_l.push(xl), bp_r.push(xr)):
+                        _emit_stereo_bp(bl, br, wf_out)
+                for bl, br in zip(bp_l.flush(), bp_r.flush()):
+                    _emit_stereo_bp(bl, br, wf_out)
+                yl_t = rs_l.flush()
+                yr_t = rs_r.flush()
+                ny_t = min(len(yl_t), len(yr_t))
+                if ny_t > 0:
+                    pcm_st = np.clip(np.round(np.column_stack([yl_t[:ny_t], yr_t[:ny_t]]) * 32767.0), -32767, 32767).astype("<i2")
+                    wf_out.writeframes(pcm_st.tobytes())
+                    out_samples += ny_t
+        else:
+            with wave.open(out_wav, "wb") as wf_out:
+                wf_out.setnchannels(1)
+                wf_out.setsampwidth(2)
+                wf_out.setframerate(sr)
+                while True:
+                    raw = wf_in.readframes(16384)
+                    if not raw:
+                        break
+                    x = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+                    if alc_knee > 0.0:
+                        # Smooth envelope-following ALC limiter (low THD compression)
+                        g_arr = np.ones_like(x)
+                        one_att = 1.0 - alc_att_a
+                        one_rel = 1.0 - alc_rel_a
+                        env_val = alc_env
+                        for i_a in range(len(x)):
+                            ax = abs(float(x[i_a]))
+                            if ax > env_val:
+                                env_val = alc_att_a * env_val + one_att * ax
+                            else:
+                                env_val = alc_rel_a * env_val + one_rel * ax
+                            if env_val > alc_knee:
+                                g_arr[i_a] = alc_knee / max(1e-6, env_val)
+                        alc_env = env_val
+                        x = x * g_arr
+                    if sat_drive > 0.05:
+                        if abs(sat_asym_dc) > 1e-6:
+                            x = (np.tanh(sat_drive * (x + sat_asym_dc)) - sat_dc_off) * sat_norm
                         else:
-                            env_val = alc_rel_a * env_val + one_rel * ax
-                        if env_val > alc_knee:
-                            g_arr[i_a] = alc_knee / max(1e-6, env_val)
-                    alc_env = env_val
-                    x = x * g_arr
-                if sat_drive > 0.05:
-                    if abs(sat_asym_dc) > 1e-6:
-                        x = (np.tanh(sat_drive * (x + sat_asym_dc)) - sat_dc_off) * sat_norm
-                    else:
-                        x = np.tanh(sat_drive * x) * sat_norm
-                for blk in bp_filter.push(x):
+                            x = np.tanh(sat_drive * x) * sat_norm
+                    for blk in bp_filter.push(x):
+                        _process_bp_block(blk, wf_out)
+                for blk in bp_filter.flush():
                     _process_bp_block(blk, wf_out)
-            for blk in bp_filter.flush():
-                _process_bp_block(blk, wf_out)
-            y_tail = resampler.flush()
-            if len(y_tail) > 0:
-                pcm_t = np.clip(np.round(y_tail * 32767.0), -32767, 32767).astype("<i2")
-                wf_out.writeframes(pcm_t.tobytes())
-                out_samples += len(y_tail)
+                y_tail = resampler.flush()
+                if len(y_tail) > 0:
+                    pcm_t = np.clip(np.round(y_tail * 32767.0), -32767, 32767).astype("<i2")
+                    wf_out.writeframes(pcm_t.tobytes())
+                    out_samples += len(y_tail)
 
     return {
         "in_wav": in_wav,

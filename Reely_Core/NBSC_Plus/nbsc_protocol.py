@@ -870,6 +870,18 @@ class NBSCStreamHeader:
         return (8, 12) if self.movie_v2_bitmap_tiles == 96 else (8, 6)
 
     @property
+    def movie_v2_transport_mode(self) -> int:
+        return int(self.spp_c) if self.is_movie_mode_v2 else 0
+
+    @property
+    def movie_v2_is_variable_fps(self) -> bool:
+        return self.movie_v2_transport_mode in (2, 3, 4, 5, 6)
+
+    @property
+    def movie_v2_is_stereo(self) -> bool:
+        return self.movie_v2_transport_mode in (4, 5, 6)
+
+    @property
     def movie_fdm_code(self) -> int:
         vm = int(self.vbi_mod_mode)
         return vm if vm in MOVIE_AUDIO_CODE_META else MOVIE_AUDIO_4K_GUARDED
@@ -3902,11 +3914,15 @@ def dering_scanline_multitap_inplace(
     _apply_seam_step_taps_inplace(out, n_len, hs, vb - (dc + s_amp), taps)
     _apply_seam_step_taps_inplace(out, n_len, p_mid, sp, taps)
 
-    # 4: p_wht -> Y[0]
+    # 4: p_wht -> Y[0] (or p_wht -> C[0] when chroma-only act_y == 0)
     if do_luma and act_y >= 6 and ys + 3 < n_len:
         y0_true = (float(out[ys]) - e0 * vw) / max(0.45, 1.0 - e0)
         d_wy = max(-max_step, min(max_step, y0_true - vw))
         _apply_seam_step_taps_inplace(out, n_len, ys, d_wy, taps)
+    elif do_chroma and act_y == 0 and act_c >= 6 and ys + 3 < n_len:
+        c0_true = (float(out[ys]) - e0 * vw) / max(0.45, 1.0 - e0)
+        d_wc = max(-max_step, min(max_step, c0_true - vw))
+        _apply_seam_step_taps_inplace(out, n_len, ys, d_wc, taps)
 
     # 5: Y[-1] -> C[0]
     ye = ys + act_y

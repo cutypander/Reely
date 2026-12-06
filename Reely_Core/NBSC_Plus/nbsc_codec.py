@@ -42,7 +42,7 @@ import subprocess
 import tempfile
 import wave
 from collections import deque
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from Reely_Core.NBSC_Plus.nbsc_movie import (
     NBSCMovieAnalyzer,
@@ -1922,6 +1922,7 @@ class NBSCVideoCodec:
         movie_audio_mode: str = MOVIE_AUDIO_DEFAULT,
         movie_mode_v2: bool = False,
         movie_v2_weave: int = 0,
+        movie_v2_transport: Union[int, str] = "mono_base",
         collect_timeline: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -1942,6 +1943,7 @@ class NBSCVideoCodec:
                 output_wav_path,
                 profile_or_tier=eff_tier,
                 weave_pattern=int(movie_v2_weave),
+                transport_mode=movie_v2_transport,
                 worn_deck=(encoding_mode == "worn_deck" or eff_tier.lower() == "worn_portable"),
                 max_duration_sec=max_duration_sec,
                 collect_timeline=bool(collect_timeline),
@@ -1965,7 +1967,7 @@ class NBSCVideoCodec:
                 "requested_fps": fps_v2,
                 "fps_clamped": False,
                 "interlace": int(hdr_v2.get("interlace", 2)),
-                "channels": 1,
+                "channels": int(res_v2.get("channels", hdr_v2.get("channels", 1))),
                 "color": bool(color),
                 "bw_low_hz": 35.0,
                 "bw_high_hz": float(prof_v2.channel_spec.lp_hz),
@@ -1984,6 +1986,12 @@ class NBSCVideoCodec:
                 "profile_name": res_v2.get("profile_name"),
                 "profile_id": int(res_v2.get("profile_id", 0)),
                 "weave_pattern": int(res_v2.get("weave_pattern", 0)),
+                "movie_v2_transport_mode": int(res_v2.get("transport_mode", 1)),
+                "movie_v2_transport_name": str(res_v2.get("transport_name", "mono_base")),
+                "auto_director": bool(res_v2.get("auto_director", False)),
+                "mode_swaps": list(res_v2.get("mode_swaps", [])),
+                "variable_fps": bool(res_v2.get("variable_fps", False)),
+                "effective_fps": float(res_v2.get("effective_fps", res_v2.get("effective_mean_fps", fps_v2))),
                 "frames_encoded": int(res_v2.get("frames_encoded", 0)),
                 "written_samples": written_v2,
                 "duration_sec": dur_v2,
@@ -4060,20 +4068,28 @@ class NBSCVideoCodec:
         stream_out_w = 0
         stream_out_h = 0
         has_inline_audio = False
+        is_vfps_stream = False
+        vfps_cum_aud_samps = 0
+        vfps_written = 0
+        vfps_cfr = 60.0
 
         def _on_decoded_frame(fr: Any) -> None:
             nonlocal vid_proc, vid_err_fh, tmp_aud_wav, tmp_aud_wf
             nonlocal stream_out_w, stream_out_h, has_inline_audio
+            nonlocal is_vfps_stream, vfps_cum_aud_samps, vfps_written
 
+            meta_d = getattr(fr, "movie_v2_meta", None) or {}
             if vid_proc is None:
+                is_vfps_stream = bool(meta_d.get("variable_fps", False) or ("transport_mode" in meta_d))
                 stream_out_w = fr.width if fr.width % 2 == 0 else fr.width - 1
                 stream_out_h = fr.height if fr.height % 2 == 0 else fr.height - 1
                 vid_err_fh = open(tmp_vid_err, "wb")
+                v_fps_arg = f"{vfps_cfr:.6f}" if is_vfps_stream else f"{fr.fps:.6f}"
                 v_cmd = [
                     ffmpeg, "-nostdin", "-y", "-v", "error",
                     "-f", "rawvideo", "-pix_fmt", "rgb24",
                     "-s", f"{stream_out_w}x{stream_out_h}",
-                    "-r", f"{fr.fps:.6f}",
+                    "-r", v_fps_arg,
                     "-i", "-",
                     "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-bf", "0",
                     "-pix_fmt", "yuv420p", "-movflags", "+faststart",
@@ -4096,7 +4112,20 @@ class NBSCVideoCodec:
                     for r_i in range(stream_out_h)
                 )
             if vid_proc.stdin is not None:
-                vid_proc.stdin.write(rgb)
+                if is_vfps_stream:
+                    n_s = (len(fr.audio_pcm_48k) // 2) if fr.audio_pcm_48k else int(meta_d.get("field_samples_actual", 0))
+                    if n_s <= 0:
+                        n_s = max(1, int(round(float(cls.SAMPLE_RATE) / max(0.25, float(fr.fps)))))
+                    vfps_cum_aud_samps += int(n_s)
+                    target_cfr = int(round((float(vfps_cum_aud_samps) / float(cls.SAMPLE_RATE)) * vfps_cfr))
+                    if vfps_written == 0:
+                        target_cfr = max(1, target_cfr)
+                    n_rep = max(0, target_cfr - vfps_written)
+                    for _ in range(n_rep):
+                        vid_proc.stdin.write(rgb)
+                    vfps_written += n_rep
+                else:
+                    vid_proc.stdin.write(rgb)
 
             if fr.audio_pcm_48k:
                 if tmp_aud_wf is None:
@@ -4235,6 +4264,17 @@ class NBSCVideoCodec:
                 "vision_crc_pass_pct": float(stats.get("vision_crc_pass_pct", 0.0)),
                 "movie_mode": bool(getattr(hdr_obj, "movie_mode", False)),
                 "movie_mode_v2": bool(getattr(hdr_obj, "is_movie_mode_v2", False)),
+                "movie_v2_transport_mode": int(getattr(hdr_obj, "movie_v2_transport_mode", 1)),
+                "variable_fps": bool(stats.get("variable_fps", is_vfps_stream)),
+                "effective_fps": (
+                    round(
+                        float(n_frames_dec)
+                        / max(1e-3, float(vfps_cum_aud_samps) / float(cls.SAMPLE_RATE)),
+                        3,
+                    )
+                    if (is_vfps_stream and vfps_cum_aud_samps > 0)
+                    else round(float(hdr_obj.fps), 3)
+                ),
                 "is_movie_fdm": bool(getattr(hdr_obj, "is_movie_fdm", False)),
                 "movie_audio_mode": (
                     hdr_obj.movie_fdm_key

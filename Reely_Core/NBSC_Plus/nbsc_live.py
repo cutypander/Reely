@@ -2556,19 +2556,36 @@ class NBSCStreamDecoder:
                 if v2_throttle_cfg is not None
                 else (AutoThrottleConfig(budget_ms=prof.native_budget_ms) if live_mode else None)
             )
-            self._v2_decoder = NBSCMovieV2StreamDecoder(
-                header=header,
-                speed_init=speed_init,
-                start_abs=start_abs,
-                sample_rate=self.sample_rate,
-                enable_crt=bool(enable_crt_v2),
-                throttle_cfg=eff_throttle,
-                telemetry=v2_telemetry,
-                scene=v2_scene,
-                run_tag=v2_run_tag,
-                clean_refs_160=v2_clean_refs_160,
-                throttle_matched_refs_160=v2_throttle_matched_refs_160,
-            )
+            if getattr(header, "movie_v2_is_stereo", False):
+                from Reely_Core.NBSC_Plus.nbsc_movie_v2_stereo import NBSCMovieV2StereoStreamDecoder
+
+                self._v2_decoder = NBSCMovieV2StereoStreamDecoder(
+                    header=header,
+                    speed_init=speed_init,
+                    start_abs=start_abs,
+                    sample_rate=self.sample_rate,
+                    enable_crt=bool(enable_crt_v2),
+                    throttle_cfg=eff_throttle,
+                    telemetry=v2_telemetry,
+                    scene=v2_scene,
+                    run_tag=v2_run_tag,
+                    clean_refs_160=v2_clean_refs_160,
+                    throttle_matched_refs_160=v2_throttle_matched_refs_160,
+                )
+            else:
+                self._v2_decoder = NBSCMovieV2StreamDecoder(
+                    header=header,
+                    speed_init=speed_init,
+                    start_abs=start_abs,
+                    sample_rate=self.sample_rate,
+                    enable_crt=bool(enable_crt_v2),
+                    throttle_cfg=eff_throttle,
+                    telemetry=v2_telemetry,
+                    scene=v2_scene,
+                    run_tag=v2_run_tag,
+                    clean_refs_160=v2_clean_refs_160,
+                    throttle_matched_refs_160=v2_throttle_matched_refs_160,
+                )
             self.compositor: Any = None
             self.backend = "movie_v2_numpy"
             self._fdm_demod: Optional[_MovieFDMDemodStream] = None
@@ -2689,7 +2706,12 @@ class NBSCStreamDecoder:
     def feed_channels(self, ch_floats: Sequence[Sequence[float]]) -> List[NBSCVideoFrame]:
         t0 = time.monotonic()
         if self.is_movie_mode_v2 and self._v2_decoder is not None:
-            frames = self._v2_decoder.feed(ch_floats[0] if ch_floats else ())
+            if getattr(self._v2_decoder, "is_stereo", False):
+                ch_l = ch_floats[0] if ch_floats else ()
+                ch_r = ch_floats[1] if len(ch_floats) >= 2 else ch_l
+                frames = self._v2_decoder.feed_stereo(ch_l, ch_r)
+            else:
+                frames = self._v2_decoder.feed(ch_floats[0] if ch_floats else ())
             self._sync_v2_stats()
             return frames
         if self.is_movie_fdm and self._fdm_demod is not None:
