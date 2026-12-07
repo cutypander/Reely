@@ -25,7 +25,9 @@ import ctypes
 from dataclasses import dataclass
 import glob
 import os
+import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -82,11 +84,15 @@ CDS_MIXED: int = 105
 # Windows Win32 DeviceIoControl codes
 DRIVE_CDROM: int = 5
 GENERIC_READ: int = 0x80000000
+GENERIC_WRITE: int = 0x40000000
 FILE_SHARE_READ: int = 0x00000001
 FILE_SHARE_WRITE: int = 0x00000002
 OPEN_EXISTING: int = 3
 INVALID_HANDLE_VALUE: int = ctypes.c_void_p(-1).value or -1
+CREATE_NO_WINDOW: int = 0x08000000
 
+FSCTL_LOCK_VOLUME: int = 0x00090018
+FSCTL_DISMOUNT_VOLUME: int = 0x00090020
 IOCTL_STORAGE_CHECK_VERIFY: int = 0x002D4800
 IOCTL_STORAGE_MEDIA_REMOVAL: int = 0x002D4804
 IOCTL_STORAGE_EJECT_MEDIA: int = 0x002D4808
@@ -94,6 +100,17 @@ IOCTL_CDROM_READ_TOC: int = 0x00024000
 IOCTL_CDROM_RAW_READ: int = 0x0002403E
 IOCTL_CDROM_SET_SPEED: int = 0x00024060
 WIN_TRACK_MODE_CDDA: int = 2
+
+
+def _extract_win_drive_letter(device: str) -> str:
+    """Return validated uppercase ASCII drive letter (`A`..`Z`) from Windows drive path."""
+    s = str(device or "").strip()
+    if s.startswith("\\\\.\\") or s.startswith("\\\\?\\"):
+        s = s[4:]
+    if len(s) >= 2 and s[1] == ":" and ("A" <= s[0].upper() <= "Z"):
+        if len(s) == 2 or s[2] in ("\\", "/"):
+            return s[0].upper()
+    return ""
 
 
 # ---------------------------------------------------------------------
@@ -340,6 +357,103 @@ class OpticalBackend:
         raise NotImplementedError
 
 
+def _find_gvfsd_cdda_holders(device: str) -> List[int]:
+    """
+    Return sorted current-user PIDs of `gvfsd-cdda` processes holding an open
+    file descriptor on `device` (or its resolved realpath). Strictly scoped to
+    current UID and process name `gvfsd-cdda`.
+    """
+    dev_str = str(device or "").strip()
+    if not dev_str:
+        return []
+    try:
+        target_real = os.path.realpath(dev_str)
+    except OSError:
+        target_real = dev_str
+    targets = {t for t in (dev_str, target_real) if t}
+    if not targets:
+        return []
+
+    try:
+        my_uid: Optional[int] = os.getuid()
+    except AttributeError:
+        my_uid = None
+    my_pid = os.getpid()
+    holders: List[int] = []
+
+    try:
+        proc_entries = os.listdir("/proc")
+    except OSError:
+        return []
+
+    for entry in proc_entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        proc_dir = f"/proc/{pid}"
+        if my_uid is not None:
+            try:
+                if os.stat(proc_dir).st_uid != my_uid:
+                    continue
+            except OSError:
+                continue
+
+        proc_name = ""
+        try:
+            with open(f"{proc_dir}/comm", "r", encoding="utf-8", errors="replace") as f_comm:
+                proc_name = f_comm.read().strip()
+        except OSError:
+            proc_name = ""
+        if not proc_name:
+            try:
+                with open(f"{proc_dir}/cmdline", "rb") as f_cmd:
+                    first_arg = f_cmd.read().split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                    proc_name = os.path.basename(first_arg.strip())
+            except OSError:
+                proc_name = ""
+        if proc_name != "gvfsd-cdda":
+            continue
+
+        fd_dir = f"{proc_dir}/fd"
+        try:
+            fd_names = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd_name in fd_names:
+            try:
+                link_target = os.readlink(f"{fd_dir}/{fd_name}")
+            except OSError:
+                continue
+            if link_target in targets:
+                holders.append(pid)
+                break
+
+    holders.sort()
+    return holders
+
+
+def _release_gvfsd_cdda_holders(device: str, wait_sec: float = 1.0) -> bool:
+    """
+    Send `SIGTERM` to current-user `gvfsd-cdda` processes holding `device` and
+    wait briefly until they release their open file descriptors.
+    """
+    pids = _find_gvfsd_cdda_holders(device)
+    if not pids:
+        return False
+    sig_term = getattr(signal, "SIGTERM", 15)
+    for pid in pids:
+        try:
+            os.kill(pid, sig_term)
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+    while _find_gvfsd_cdda_holders(device) and time.monotonic() < deadline:
+        time.sleep(0.10)
+    return True
+
+
 def _map_linux_drive_status(code: int) -> Tuple[str, bool]:
     if code == CDS_DISC_OK:
         return "disc_ok", True
@@ -545,55 +659,275 @@ class LinuxOpticalBackend(OpticalBackend):
 
     def unlock_and_eject(self, device: str) -> Tuple[bool, str]:
         fcntl_mod = self._require_fcntl()
-        fd = -1
-        ioctl_err: Optional[OSError] = None
-        try:
-            fd = self.open_device(device)
-            try:
-                fcntl_mod.ioctl(fd, CDROM_LOCKDOOR, 0)
-            except OSError:
-                pass
-            try:
-                fcntl_mod.ioctl(fd, CDROMEJECT, 0)
-                return True, f"Ejected optical disc cleanly ({device})."
-            except OSError as exc:
-                ioctl_err = exc
-        except OSError as exc:
-            ioctl_err = exc
-        finally:
-            if fd >= 0:
-                self.close_device(fd)
+        last_err: Optional[str] = None
+        stage_notes: List[str] = []
 
-        # Fallback to `eject -s` for stubborn USB-to-SATA SCSI bridges
+        def _record_note(note: str) -> None:
+            nonlocal last_err
+            cleaned = str(note or "").strip()
+            if not cleaned:
+                return
+            last_err = cleaned
+            if cleaned not in stage_notes:
+                stage_notes.append(cleaned)
+
+        def _read_drive_status() -> int:
+            fd = -1
+            try:
+                fd = self.open_device(device)
+                return int(fcntl_mod.ioctl(fd, CDROM_DRIVE_STATUS, 0))
+            except OSError:
+                return CDS_NO_INFO
+            finally:
+                if fd >= 0:
+                    self.close_device(fd)
+
+        was_disc_ok = _read_drive_status() == CDS_DISC_OK
+
+        def _tray_opened_ok(wait_sec: float = 0.6) -> bool:
+            if not was_disc_ok:
+                return True
+            checks = 4
+            step_sleep = max(0.0, float(wait_sec)) / max(1, checks)
+            for idx in range(checks):
+                st = _read_drive_status()
+                if st != CDS_DISC_OK:
+                    return True
+                if idx + 1 < checks and step_sleep > 0.0:
+                    time.sleep(step_sleep)
+            return _read_drive_status() != CDS_DISC_OK
+
+        def _try_ioctl_eject() -> Optional[str]:
+            fd = -1
+            try:
+                fd = self.open_device(device)
+                try:
+                    fcntl_mod.ioctl(fd, CDROM_LOCKDOOR, 0)
+                except OSError:
+                    pass
+                fcntl_mod.ioctl(fd, CDROMEJECT, 0)
+                return None
+            except OSError as exc:
+                return str(exc)
+            finally:
+                if fd >= 0:
+                    self.close_device(fd)
+
+        # Stage 1: Direct kernel CDROMEJECT ioctl
+        err1 = _try_ioctl_eject()
+        if err1 is None and _tray_opened_ok():
+            return True, f"Ejected optical disc cleanly ({device})."
+        _record_note(err1 if err1 is not None else "Stage 1 tray still closed (CDS_DISC_OK)")
+
+        # Stage 2: Atomic desktop eject on GVFS `cdda://<dev>/` URI, or forced unmount + poll retry
+        try:
+            dev_name = os.path.basename(os.path.realpath(device))
+        except OSError:
+            dev_name = os.path.basename(str(device or ""))
+        safe_dev = dev_name if (dev_name and re.match(r"^[A-Za-z0-9._-]+$", dev_name)) else ""
+
+        u_ok = False
+        gio_bin = shutil.which("gio")
+        if gio_bin and safe_dev:
+            cdda_uri = f"cdda://{safe_dev}/"
+            try:
+                e_res = subprocess.run(
+                    [gio_bin, "mount", "-e", cdda_uri],
+                    capture_output=True,
+                    text=True,
+                    timeout=6.0,
+                )
+                if e_res.returncode == 0 and _tray_opened_ok():
+                    return True, f"Ejected optical disc via desktop volume manager ({device})."
+                if e_res.returncode == 0:
+                    _record_note("Stage 2 gio -e reported 0 but tray still closed (CDS_DISC_OK)")
+                else:
+                    e_err = (e_res.stderr or e_res.stdout or "").strip()
+                    if e_err:
+                        _record_note(e_err)
+            except Exception as exc:
+                _record_note(f"gio mount -e error: {exc}")
+
+            for u_cmd in (
+                [gio_bin, "mount", "-u", "-f", cdda_uri],
+                [gio_bin, "mount", "-u", cdda_uri],
+                [gio_bin, "mount", "-s", "cdda"],
+            ):
+                try:
+                    u_res = subprocess.run(u_cmd, capture_output=True, text=True, timeout=3.0)
+                    if u_res.returncode == 0:
+                        u_ok = True
+                        break
+                    u_err = (u_res.stderr or u_res.stdout or "").strip()
+                    if u_err:
+                        _record_note(u_err)
+                except Exception as exc:
+                    _record_note(f"gio unmount error: {exc}")
+
+            if u_ok:
+                wait_dl = time.monotonic() + 0.6
+                while _find_gvfsd_cdda_holders(device) and time.monotonic() < wait_dl:
+                    time.sleep(0.10)
+
+        # Fallback: release any lingering current-user `gvfsd-cdda` FD holder on `device`
+        released_gvfs = _release_gvfsd_cdda_holders(device, wait_sec=1.0)
+        if u_ok or released_gvfs:
+            for attempt in range(5):
+                err_retry = _try_ioctl_eject()
+                if err_retry is None and _tray_opened_ok():
+                    return True, f"Ejected optical disc after releasing GVFS audio mount ({device})."
+                _record_note(
+                    err_retry if err_retry is not None else "GVFS retry tray still closed (CDS_DISC_OK)"
+                )
+                if attempt < 4:
+                    time.sleep(0.20)
+
+        # Stage 3: Rootless UDisks2 D-Bus `Drive.Eject` (handles desktop-locked optical trays cleanly)
+        gdbus_bin = shutil.which("gdbus")
+        if gdbus_bin and safe_dev:
+            try:
+                g_prop = subprocess.run(
+                    [
+                        gdbus_bin,
+                        "call",
+                        "--system",
+                        "--dest",
+                        "org.freedesktop.UDisks2",
+                        "--object-path",
+                        f"/org/freedesktop/UDisks2/block_devices/{safe_dev}",
+                        "--method",
+                        "org.freedesktop.DBus.Properties.Get",
+                        "org.freedesktop.UDisks2.Block",
+                        "Drive",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if g_prop.returncode == 0:
+                    m_drv = re.search(
+                        r"'(/org/freedesktop/UDisks2/drives/[A-Za-z0-9_.-]+)'",
+                        g_prop.stdout or "",
+                    )
+                    if m_drv:
+                        drive_obj = m_drv.group(1)
+                        g_ej = subprocess.run(
+                            [
+                                gdbus_bin,
+                                "call",
+                                "--system",
+                                "--dest",
+                                "org.freedesktop.UDisks2",
+                                "--object-path",
+                                drive_obj,
+                                "--method",
+                                "org.freedesktop.UDisks2.Drive.Eject",
+                                "{}",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=6.0,
+                        )
+                        if g_ej.returncode == 0 and _tray_opened_ok():
+                            return True, f"Ejected optical disc via UDisks2 ({device})."
+                        if g_ej.returncode == 0:
+                            _record_note("UDisks2 reported 0 but tray still closed (CDS_DISC_OK)")
+                        else:
+                            g_err = (g_ej.stderr or g_ej.stdout or "").strip()
+                            if g_err:
+                                _record_note(g_err)
+            except Exception as exc:
+                _record_note(f"UDisks2 error: {exc}")
+
+        # Stage 4: udisksctl unmount + native `eject` (`-s` SCSI, auto-probe, and `-i off` unlock retry)
+        udisks_bin = shutil.which("udisksctl")
+        if udisks_bin:
+            try:
+                subprocess.run(
+                    [udisks_bin, "unmount", "-b", device],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+
         eject_bin = shutil.which("eject")
         if eject_bin:
             try:
-                res = subprocess.run(
+                res_s = subprocess.run(
                     [eject_bin, "-s", device],
                     capture_output=True,
                     text=True,
                     timeout=6.0,
                 )
-                if res.returncode == 0:
+                if res_s.returncode == 0 and _tray_opened_ok():
                     return True, f"Ejected optical disc via SCSI fallback ({device})."
-                err_txt = (res.stderr or res.stdout or "").strip()
-                return False, f"Eject failed on {device}: {err_txt or f'exit {res.returncode}'}"
+                if res_s.returncode == 0:
+                    _record_note("eject -s reported 0 but tray still closed (CDS_DISC_OK)")
+                res_a = subprocess.run(
+                    [eject_bin, device],
+                    capture_output=True,
+                    text=True,
+                    timeout=6.0,
+                )
+                if res_a.returncode == 0 and _tray_opened_ok():
+                    return True, f"Ejected optical disc via eject fallback ({device})."
+                if res_a.returncode == 0:
+                    _record_note("eject reported 0 but tray still closed (CDS_DISC_OK)")
+                # Best-effort manual-eject unlock (`eject -i off`) + retry only if `eject` itself failed
+                if res_a.returncode != 0 or was_disc_ok:
+                    try:
+                        subprocess.run(
+                            [eject_bin, "-i", "off", device],
+                            capture_output=True,
+                            text=True,
+                            timeout=3.0,
+                        )
+                    except Exception:
+                        pass
+                    res_retry = subprocess.run(
+                        [eject_bin, device],
+                        capture_output=True,
+                        text=True,
+                        timeout=6.0,
+                    )
+                    if res_retry.returncode == 0 and _tray_opened_ok():
+                        return True, f"Ejected optical disc via eject fallback ({device})."
+                err_txt = (res_a.stderr or res_a.stdout or res_s.stderr or res_s.stdout or "").strip()
+                if err_txt:
+                    _record_note(err_txt)
+                elif last_err is None:
+                    _record_note(f"exit {res_a.returncode}")
             except Exception as exc:
                 return False, f"Eject failed on {device}: {exc}"
 
-        return False, f"Eject failed on {device}: {ioctl_err}"
+        detail = last_err or "unknown error"
+        if len(stage_notes) > 1:
+            joined = "; ".join(stage_notes[-3:])
+            if detail not in joined:
+                detail = f"{detail} ({joined})"
+            else:
+                detail = joined
+        return False, f"Eject failed on {device}: {detail}"
 
 
 class WindowsOpticalBackend(OpticalBackend):
     """Windows CD-DA backend using `kernel32.DeviceIoControl` via `ctypes`."""
 
-    def __init__(self, kernel32: Optional[Any] = None) -> None:
+    def __init__(self, kernel32: Optional[Any] = None, winmm: Optional[Any] = None) -> None:
         if kernel32 is not None:
             self._k32 = kernel32
         elif hasattr(ctypes, "windll") and hasattr(ctypes.windll, "kernel32"):
             self._k32 = ctypes.windll.kernel32
         else:
             self._k32 = None
+        if winmm is not None:
+            self._winmm = winmm
+        elif hasattr(ctypes, "windll") and hasattr(ctypes.windll, "winmm"):
+            self._winmm = ctypes.windll.winmm
+        else:
+            self._winmm = None
 
     def _require_k32(self) -> Any:
         if self._k32 is None:
@@ -614,17 +948,14 @@ class WindowsOpticalBackend(OpticalBackend):
                 drives.append(self.probe_drive_status(dev))
         return drives
 
-    def open_device(self, device: str) -> Any:
+    def open_device(self, device: str, *, writable: bool = False) -> Any:
         k32 = self._require_k32()
-        handle = k32.CreateFileW(
-            device,
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            0,
-            None,
-        )
+        share = FILE_SHARE_READ | FILE_SHARE_WRITE
+        if writable:
+            handle = k32.CreateFileW(device, GENERIC_READ | GENERIC_WRITE, share, None, OPEN_EXISTING, 0, None)
+            if handle and int(handle) != INVALID_HANDLE_VALUE:
+                return handle
+        handle = k32.CreateFileW(device, GENERIC_READ, share, None, OPEN_EXISTING, 0, None)
         if not handle or int(handle) == INVALID_HANDLE_VALUE:
             raise OSError(f"Failed to open optical drive {device}")
         return handle
@@ -776,8 +1107,21 @@ class WindowsOpticalBackend(OpticalBackend):
 
     def unlock_and_eject(self, device: str) -> Tuple[bool, str]:
         handle = None
+        last_err: Optional[str] = None
+        # Stage 1: Kernel DeviceIoControl (lock + dismount + media unlock + eject)
         try:
-            handle = self.open_device(device)
+            handle = self.open_device(device, writable=True)
+            for attempt in range(3):
+                try:
+                    self._dev_ioctl(handle, FSCTL_LOCK_VOLUME)
+                    break
+                except OSError:
+                    if attempt < 2:
+                        time.sleep(0.08)
+            try:
+                self._dev_ioctl(handle, FSCTL_DISMOUNT_VOLUME)
+            except OSError:
+                pass
             unlock_flag = ctypes.c_ubyte(0)
             try:
                 self._dev_ioctl(handle, IOCTL_STORAGE_MEDIA_REMOVAL, ctypes.byref(unlock_flag), 1)
@@ -785,11 +1129,69 @@ class WindowsOpticalBackend(OpticalBackend):
                 pass
             self._dev_ioctl(handle, IOCTL_STORAGE_EJECT_MEDIA)
             return True, f"Ejected optical disc cleanly ({device})."
-        except OSError as exc:
-            return False, f"Eject failed on {device}: {exc}"
+        except Exception as exc:
+            last_err = str(exc)
         finally:
             if handle is not None:
                 self.close_device(handle)
+
+        # Stage 2: Non-admin Win32 MCI cdaudio door open
+        letter = _extract_win_drive_letter(device)
+        if letter and self._winmm is not None and hasattr(self._winmm, "mciSendStringW"):
+            alias = "reely_cd_eject"
+            opened = False
+            try:
+                rc_open = int(
+                    self._winmm.mciSendStringW(
+                        f"open {letter}: type cdaudio alias {alias} shareable", None, 0, 0
+                    )
+                )
+                if rc_open == 0:
+                    opened = True
+                    rc_eject = int(self._winmm.mciSendStringW(f"set {alias} door open", None, 0, 0))
+                    if rc_eject == 0:
+                        return True, f"Ejected optical disc via Windows MCI ({device})."
+                    last_err = f"mciSendStringW door open error {rc_eject}"
+                else:
+                    last_err = f"mciSendStringW open error {rc_open}"
+            except Exception as exc:
+                last_err = str(exc)
+            finally:
+                if opened:
+                    try:
+                        self._winmm.mciSendStringW(f"close {alias}", None, 0, 0)
+                    except Exception:
+                        pass
+
+        # Stage 3: Non-admin Windows Explorer Shell COM InvokeVerb('Eject')
+        if letter:
+            ps_bin = shutil.which("powershell") or shutil.which("powershell.exe")
+            if ps_bin:
+                try:
+                    ps_cmd = (
+                        f"(New-Object -ComObject Shell.Application).Namespace(17)"
+                        f".ParseName('{letter}:').InvokeVerb('Eject')"
+                    )
+                    run_kw: Dict[str, Any] = {
+                        "capture_output": True,
+                        "text": True,
+                        "timeout": 6.0,
+                    }
+                    if sys.platform == "win32":
+                        run_kw["creationflags"] = CREATE_NO_WINDOW
+                    res_ps = subprocess.run(
+                        [ps_bin, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                        **run_kw,
+                    )
+                    if res_ps.returncode == 0:
+                        return True, f"Ejected optical disc via Windows Shell ({device})."
+                    ps_err = (res_ps.stderr or res_ps.stdout or "").strip()
+                    if ps_err:
+                        last_err = ps_err
+                except Exception as exc:
+                    last_err = str(exc)
+
+        return False, f"Eject failed on {device}: {last_err}"
 
 
 def get_optical_backend(platform_name: Optional[str] = None) -> OpticalBackend:

@@ -267,6 +267,7 @@ class NBSCLiveController:
             live_buffer_mode=self.buffer_mode,
             calibration_compensation=comp,
             live_realtime=True,
+            nbsc_only=True,
             decode_callback=lambda res: self.log_cb(f"\n[CD-DA DCD FINISHED] {res.get('summary', '')}\n"),
         )
         with self._lock:
@@ -587,10 +588,21 @@ class NBSCLiveController:
             except Exception:
                 pass
         if tmp_dir is not None:
-            try:
-                tmp_dir.cleanup()
-            except Exception:
-                pass
+            def _cleanup_tmp(td: Any = tmp_dir, dcd_ref: Any = test_dcd) -> None:
+                if dcd_ref is not None and hasattr(dcd_ref, "wait_for_pending_decodes"):
+                    try:
+                        dcd_ref.wait_for_pending_decodes(timeout=3.0)
+                    except Exception:
+                        pass
+                try:
+                    td.cleanup()
+                except Exception:
+                    pass
+
+            if test_dcd is not None and hasattr(test_dcd, "wait_for_pending_decodes"):
+                threading.Thread(target=_cleanup_tmp, daemon=True, name="CDTmpCleanup").start()
+            else:
+                _cleanup_tmp()
         self._wake_ui()
 
     def shutdown(self) -> None:
@@ -1091,25 +1103,44 @@ def build_gtk4_nbsc_live_page(
             k = ctrl.set_cd_buffer_profile(cd_prof_keys[idx])
             set_status(f"Optical CD buffer profile: {k}")
 
+    def _maybe_reset_cd_eject_gtk() -> None:
+        if ui_state.get("eject_timer_done") and ui_state.get("eject_work_done"):
+            ui_state["eject_debouncing"] = False
+            btn_cd_eject.set_sensitive(True)
+            if hasattr(btn_cd_eject, "_lbl"):
+                btn_cd_eject._lbl.set_text("Eject Disc")
+
     def _on_cd_eject_gtk(*_: Any) -> None:
         if ui_state.get("eject_debouncing") or not hasattr(bridge, "eject_optical_drive"):
             return
+        target_dev = _selected_cd_device() or None
         ui_state["eject_debouncing"] = True
+        ui_state["eject_timer_done"] = False
+        ui_state["eject_work_done"] = False
         btn_cd_eject.set_sensitive(False)
         if hasattr(btn_cd_eject, "_lbl"):
             btn_cd_eject._lbl.set_text("Ejecting...")
 
         def _bg() -> None:
-            res = bridge.eject_optical_drive(_selected_cd_device() or None)
-            dispatch_gtk(lambda: set_status(str(res.get("message", "Eject requested."))))
+            try:
+                res = bridge.eject_optical_drive(target_dev)
+                msg = str(res.get("message", "Eject requested."))
+            except Exception as exc:
+                msg = f"Eject error: {exc}"
+                dispatch_gtk(lambda m=msg: append_log(f"\n[OPTICAL EJECT ERROR] {m}\n"))
+
+            def _finish() -> None:
+                set_status(msg)
+                ui_state["eject_work_done"] = True
+                _maybe_reset_cd_eject_gtk()
+
+            dispatch_gtk(_finish)
 
         threading.Thread(target=_bg, daemon=True).start()
 
         def _reset_btn() -> bool:
-            ui_state["eject_debouncing"] = False
-            btn_cd_eject.set_sensitive(True)
-            if hasattr(btn_cd_eject, "_lbl"):
-                btn_cd_eject._lbl.set_text("Eject Disc")
+            ui_state["eject_timer_done"] = True
+            _maybe_reset_cd_eject_gtk()
             return False
 
         GLib.timeout_add(1500, _reset_btn)
@@ -1504,23 +1535,42 @@ def build_tk_nbsc_live_page(
             k = ctrl.set_cd_buffer_profile(cd_prof_keys_tk[idx])
             set_status(f"Optical CD buffer profile: {k}")
 
+    def _maybe_reset_cd_eject_tk() -> None:
+        if ui_state.get("eject_timer_done") and ui_state.get("eject_work_done"):
+            ui_state["eject_debouncing"] = False
+            tk_cd_eject_var.set("Eject Disc")
+            btn_cd_eject_tk.configure(state="normal")
+
     def _on_cd_eject_tk() -> None:
         if ui_state.get("eject_debouncing") or not hasattr(bridge, "eject_optical_drive"):
             return
+        target_dev = _sel_cd_device_tk() or None
         ui_state["eject_debouncing"] = True
+        ui_state["eject_timer_done"] = False
+        ui_state["eject_work_done"] = False
         tk_cd_eject_var.set("Ejecting...")
         btn_cd_eject_tk.configure(state="disabled")
 
         def _bg() -> None:
-            res = bridge.eject_optical_drive(_sel_cd_device_tk() or None)
-            dispatch_tk(lambda: set_status(str(res.get("message", "Eject requested."))))
+            try:
+                res = bridge.eject_optical_drive(target_dev)
+                msg = str(res.get("message", "Eject requested."))
+            except Exception as exc:
+                msg = f"Eject error: {exc}"
+                dispatch_tk(lambda m=msg: append_log(f"\n[OPTICAL EJECT ERROR] {m}\n"))
+
+            def _finish() -> None:
+                set_status(msg)
+                ui_state["eject_work_done"] = True
+                _maybe_reset_cd_eject_tk()
+
+            dispatch_tk(_finish)
 
         threading.Thread(target=_bg, daemon=True).start()
 
         def _reset() -> None:
-            ui_state["eject_debouncing"] = False
-            tk_cd_eject_var.set("Eject Disc")
-            btn_cd_eject_tk.configure(state="normal")
+            ui_state["eject_timer_done"] = True
+            _maybe_reset_cd_eject_tk()
 
         root.after(1500, _reset)
 

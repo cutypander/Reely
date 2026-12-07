@@ -1083,6 +1083,15 @@ class CassetteGUIBridge:
         ok, msg = eject_drive(target_dev, backend=backend)
         self.log_cb(f"\n[OPTICAL EJECT] {msg}\n")
         self.status_cb(msg)
+        if getattr(self.app, "logger", None) is not None and hasattr(self.app.logger, "log"):
+            try:
+                self.app.logger.log(
+                    "OPTICAL_EJECT",
+                    "SUCCESS" if ok else "FAILED",
+                    {"Device": target_dev or "auto", "Message": msg},
+                )
+            except Exception:
+                pass
         return {
             "ok": bool(ok),
             "debounced": False,
@@ -4102,26 +4111,44 @@ def _run_tkinter_gui(
         command=lambda: show_page("calibration"),
     )
     tk_cal_badge_btn.pack(side="right", padx=(6, 0))
-    _tk_eject_state: Dict[str, Any] = {"debouncing": False}
+    _tk_eject_state: Dict[str, Any] = {"debouncing": False, "timer_done": False, "work_done": False}
     tk_eject_var = tk.StringVar(value="Eject CD")
+
+    def _maybe_restore_tk_eject() -> None:
+        if _tk_eject_state.get("timer_done") and _tk_eject_state.get("work_done"):
+            _tk_eject_state["debouncing"] = False
+            tk_eject_var.set("Eject CD")
+            tk_eject_btn.configure(state="normal")
 
     def _on_tk_header_eject() -> None:
         if _tk_eject_state.get("debouncing"):
             return
         _tk_eject_state["debouncing"] = True
+        _tk_eject_state["timer_done"] = False
+        _tk_eject_state["work_done"] = False
         tk_eject_var.set("Ejecting...")
         tk_eject_btn.configure(state="disabled")
 
         def _bg() -> None:
-            res = bridge.eject_optical_drive()
-            _dispatch_tk(lambda: set_status(str(res.get("message", "Eject requested."))))
+            try:
+                res = bridge.eject_optical_drive()
+                msg = str(res.get("message", "Eject requested."))
+            except Exception as exc:
+                msg = f"Eject error: {exc}"
+                _dispatch_tk(lambda m=msg: append_log(f"\n[OPTICAL EJECT ERROR] {m}\n"))
+
+            def _finish() -> None:
+                set_status(msg)
+                _tk_eject_state["work_done"] = True
+                _maybe_restore_tk_eject()
+
+            _dispatch_tk(_finish)
 
         threading.Thread(target=_bg, daemon=True).start()
 
         def _restore() -> None:
-            _tk_eject_state["debouncing"] = False
-            tk_eject_var.set("Eject CD")
-            tk_eject_btn.configure(state="normal")
+            _tk_eject_state["timer_done"] = True
+            _maybe_restore_tk_eject()
 
         root.after(1500, _restore)
 
@@ -7999,7 +8026,7 @@ def _run_gtk4_gui(
         gtk_cal_badge_btn.set_halign(Gtk.Align.END)
         gtk_cal_badge_btn.connect("clicked", lambda *_: switch_section("calibration"))
 
-        _gtk_eject_state: Dict[str, Any] = {"debouncing": False}
+        _gtk_eject_state: Dict[str, Any] = {"debouncing": False, "timer_done": False, "work_done": False}
         gtk_eject_btn = Gtk.Button(label="Eject CD")
         gtk_eject_btn.add_css_class("secondary-btn")
         gtk_eject_btn.add_css_class("telemetry-mono")
@@ -8007,23 +8034,41 @@ def _run_gtk4_gui(
         gtk_eject_btn.set_halign(Gtk.Align.END)
         gtk_eject_btn.set_visible(bool(_gtk_vol_cfg.get("cd_optical_mode", False)))
 
+        def _maybe_restore_gtk_eject() -> None:
+            if _gtk_eject_state.get("timer_done") and _gtk_eject_state.get("work_done"):
+                _gtk_eject_state["debouncing"] = False
+                gtk_eject_btn.set_label("Eject CD")
+                gtk_eject_btn.set_sensitive(True)
+
         def _on_gtk_header_eject(*_a: Any) -> None:
             if _gtk_eject_state.get("debouncing"):
                 return
             _gtk_eject_state["debouncing"] = True
+            _gtk_eject_state["timer_done"] = False
+            _gtk_eject_state["work_done"] = False
             gtk_eject_btn.set_sensitive(False)
             gtk_eject_btn.set_label("Ejecting...")
 
             def _bg() -> None:
-                res = bridge.eject_optical_drive()
-                _dispatch_gtk(lambda: set_status(str(res.get("message", "Eject requested."))))
+                try:
+                    res = bridge.eject_optical_drive()
+                    msg = str(res.get("message", "Eject requested."))
+                except Exception as exc:
+                    msg = f"Eject error: {exc}"
+                    _dispatch_gtk(lambda m=msg: append_log(f"\n[OPTICAL EJECT ERROR] {m}\n"))
+
+                def _finish() -> None:
+                    set_status(msg)
+                    _gtk_eject_state["work_done"] = True
+                    _maybe_restore_gtk_eject()
+
+                _dispatch_gtk(_finish)
 
             threading.Thread(target=_bg, daemon=True).start()
 
             def _restore_gtk_eject() -> bool:
-                _gtk_eject_state["debouncing"] = False
-                gtk_eject_btn.set_label("Eject CD")
-                gtk_eject_btn.set_sensitive(True)
+                _gtk_eject_state["timer_done"] = True
+                _maybe_restore_gtk_eject()
                 return False
 
             GLib.timeout_add(1500, _restore_gtk_eject)

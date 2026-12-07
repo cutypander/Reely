@@ -2478,6 +2478,7 @@ class AutoDecodeSquelchDaemon:
         live_realtime: Optional[bool] = None,
         monitor_output_device: Optional[Dict[str, str]] = None,
         deck_output_device: Optional[Dict[str, str]] = None,
+        nbsc_only: bool = False,
     ) -> None:
         self.output_dir = output_dir or RECEIVED_DIR
         self.converted_dir = converted_dir or CONVERTED_DIR
@@ -2510,6 +2511,7 @@ class AutoDecodeSquelchDaemon:
         self.live_video_callback = live_video_callback
         self.live_buffer_mode = str(live_buffer_mode or "auto")
         self.calibration_compensation = calibration_compensation
+        self.nbsc_only = bool(nbsc_only)
         self.live_realtime = (
             (self.capture_mode != "manual_feed")
             if live_realtime is None
@@ -3517,6 +3519,8 @@ class AutoDecodeSquelchDaemon:
         Stop any active loopback monitor, precisely snip the captured PCM stream to
         the active signal envelope, save WAV, and run the decoding pipeline off-thread.
         """
+        if self._stop_event.is_set():
+            return {"ok": False, "mode": "aborted", "summary": "Auto-decode aborted."}
         if not resume_listening:
             self._stop_loopback_proc()
 
@@ -3537,6 +3541,8 @@ class AutoDecodeSquelchDaemon:
             sample_rate=self.sample_rate,
             min_rms_db=self.min_rms_db,
         )
+        if self._stop_event.is_set():
+            return {"ok": False, "mode": "aborted", "summary": "Auto-decode aborted."}
         r_snip: Optional[array.array] = None
         if r_match is not None and len(snipped_pcm) > 0:
             lead_idx = max(0, int(round(float(snip_meta.get("trimmed_lead_sec", 0.0)) * self.sample_rate)))
@@ -3645,18 +3651,26 @@ class AutoDecodeSquelchDaemon:
             "matched_profile": self.profile_name,
             "summary": "",
         }
+
+        def _aborted() -> bool:
+            return bool(self._stop_event.is_set() or (not os.path.isfile(wav_path)))
+
+        def _abort_res() -> Dict[str, Any]:
+            result["ok"] = False
+            result["mode"] = "aborted"
+            result["summary"] = "Auto-decode aborted."
+            return result
+
         try:
+            if _aborted():
+                return _abort_res()
             with open(wav_path, "rb") as f:
                 wav_bytes = f.read()
 
-            import importlib
-            modem_mod = importlib.import_module("Reely_Core.Data_Archival.modem")
-            TapeModem = getattr(modem_mod, "TapeModem")
-            TapeArchive = getattr(modem_mod, "TapeArchive")
-            BlockTextCodec = getattr(modem_mod, "BlockTextCodec")
-
             def _try_decode_nbsc():
                 """Attempt NBSC analog video decode; return populated result dict or None."""
+                if _aborted():
+                    return None
                 try:
                     vc_mod = importlib.import_module("Reely_Core.core.video_crush")
                     NBSCVideoCodec = getattr(vc_mod, "NBSCVideoCodec", None)
@@ -3689,11 +3703,30 @@ class AutoDecodeSquelchDaemon:
                     pass
                 return None
 
+            if self.nbsc_only:
+                nbsc_res = _try_decode_nbsc()
+                if _aborted():
+                    return _abort_res()
+                if nbsc_res is not None:
+                    return nbsc_res
+                result["summary"] = (
+                    f"[CD-DA DCD] Saved '{os.path.basename(wav_path)}' (no valid NBSC+ frames decoded)."
+                )
+                return result
+
+            import importlib
+            modem_mod = importlib.import_module("Reely_Core.Data_Archival.modem")
+            TapeModem = getattr(modem_mod, "TapeModem")
+            TapeArchive = getattr(modem_mod, "TapeArchive")
+            BlockTextCodec = getattr(modem_mod, "BlockTextCodec")
+
             nbsc_checked = False
             # Fast-path: 1500 Hz NBSC pilot tone skips slow 6-sweep KCS probing
             if 1360.0 <= pilot_hz <= 1640.0:
                 nbsc_checked = True
                 nbsc_res = _try_decode_nbsc()
+                if _aborted():
+                    return _abort_res()
                 if nbsc_res is not None:
                     return nbsc_res
 
@@ -3702,6 +3735,8 @@ class AutoDecodeSquelchDaemon:
             ]
             # 1. Try binary TapeModem + TapeArchive across profiles
             for prof in profiles_to_try:
+                if _aborted():
+                    return _abort_res()
                 try:
                     tm = TapeModem(profile_name=prof)
                     tracks = tm.decode_from_wav_bytes(wav_bytes)
@@ -3741,6 +3776,8 @@ class AutoDecodeSquelchDaemon:
 
             # 2. Try BlockTextCodec (offline FSK plain-text storage)
             for prof in profiles_to_try:
+                if _aborted():
+                    return _abort_res()
                 try:
                     decoded_text, meta = BlockTextCodec.decode_wav_to_text(wav_bytes, profile_name=prof)
                     if meta.get("blocks_recovered", 0) > 0 and decoded_text:
@@ -3758,11 +3795,19 @@ class AutoDecodeSquelchDaemon:
                 except Exception:
                     continue
 
+            if _aborted():
+                return _abort_res()
+
             # 3. Try NBSC (NTSC By Sound) Analog Video Codec (1500 Hz pilot, 30 Hz - 12 kHz)
             if not nbsc_checked:
                 nbsc_res = _try_decode_nbsc()
+                if _aborted():
+                    return _abort_res()
                 if nbsc_res is not None:
                     return nbsc_res
+
+            if _aborted():
+                return _abort_res()
 
             # 4. Try Retro Computer Cassette Codec (ZX Spectrum, C64 Datasette, KCS MSX/BBC)
             try:
@@ -3805,6 +3850,9 @@ class AutoDecodeSquelchDaemon:
                         return result
             except Exception:
                 pass
+
+            if _aborted():
+                return _abort_res()
 
             # 5. Fallback: MysteryCassetteSandbox inspection report
             try:
