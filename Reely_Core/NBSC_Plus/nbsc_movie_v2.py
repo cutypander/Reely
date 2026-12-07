@@ -63,6 +63,7 @@ from .nbsc_protocol import (
     pack_movie_v2_n_tiles,
 )
 from .tape_profiles import (
+    CDDA_SECTOR_SAMPLES,
     SketchyPackingConfig,
     TapeProfile,
     get_tape_profile,
@@ -371,6 +372,20 @@ def encode_modeswap_frame_wave(
     return np_mod.concatenate([vs_wave0, hdr_w, sync_p, hdr_w, sync_p, pause_z])
 
 
+def compute_cdda_sector_pad_samples(total_samples: int) -> int:
+    """Return trailing zero-sample count needed to pad a WAV to an exact 588-sample Red Book sector."""
+    n = max(0, int(total_samples))
+    rem = n % CDDA_SECTOR_SAMPLES
+    return (CDDA_SECTOR_SAMPLES - rem) % CDDA_SECTOR_SAMPLES
+
+
+def ch_l_fdm_mtf_alpha(profile: TapeProfile) -> float:
+    """Return Ch-L FDM horizontal MTF boost gain (disabled `0.0` on clean digital/CD_AUDIO profiles)."""
+    if bool(getattr(profile, "is_digital_optical", False)) or int(getattr(profile, "profile_id", 0)) == 3:
+        return 0.0
+    return 0.16
+
+
 def build_movie_v2_stream_header(
     profile: TapeProfile,
     weave_pattern: Optional[int] = None,
@@ -381,7 +396,9 @@ def build_movie_v2_stream_header(
     """Build standard Reely `NBSCStreamHeader` signaling Movie Mode v2."""
     c = profile.codec_cfg
     wp = int(c.weave_mode if weave_pattern is None else weave_pattern)
-    n_tiles_packed = pack_movie_v2_n_tiles(profile.profile_id, wp)
+    is_cd_opt = bool(getattr(profile, "is_digital_optical", False) or int(profile.profile_id) == 3)
+    n_tiles_packed = pack_movie_v2_n_tiles(2 if is_cd_opt else profile.profile_id, wp)
+    chroma_div_sig = 4 if is_cd_opt else 2
     spp_sig = 2 if int(c.n_tiles) == 96 else 1
     tspec = get_transport_spec(transport_mode)
     return NBSCStreamHeader(
@@ -389,7 +406,7 @@ def build_movie_v2_stream_header(
         color=True,
         channels=int(tspec.channels),
         interlace=int(c.interlace),
-        chroma_div=2,
+        chroma_div=chroma_div_sig,
         embed_vitc=bool(embed_vitc),
         width=int(c.disp_w),
         height=int(c.height),
@@ -1126,11 +1143,12 @@ def encode_movie_v2_stream(
         except StopIteration:
             return None
 
-    # Video & FDM pipelines
+    # Video & FDM pipelines (bypass 19.5 kHz analog-tape brickwall on digital optical CD_AUDIO)
+    is_cd_opt = bool(getattr(profile, "is_digital_optical", False) or int(getattr(profile, "profile_id", 0)) == 3)
     sos_bp = sp_signal.butter(4, [35.0, float(c.channel_lp_hz)], btype="bandpass", fs=float(c.sr), output="sos")
     vid_ols = _OverlapSaveBlockFilter(
         np_m,
-        lambda s: sp_signal.sosfiltfilt(sos_bp, s),
+        (lambda s: np_m.asarray(s, dtype=np_m.float64).copy()) if is_cd_opt else (lambda s: sp_signal.sosfiltfilt(sos_bp, s)),
         core_size=65536,
         halo_size=8192,
     )
@@ -1499,6 +1517,11 @@ def encode_movie_v2_stream(
         vid_q.push_blocks(vid_ols.push(np_m.zeros(c.field_samples, dtype=np_m.float64)))
         vid_q.push_blocks(vid_ols.flush())
         _drain_fdm(force=True)
+        if bool(getattr(profile, "is_digital_optical", False) or int(profile.profile_id) == 3):
+            pad_sec = compute_cdda_sector_pad_samples(written_samples)
+            if pad_sec > 0:
+                wf.writeframes(b"\x00\x00" * pad_sec)
+                written_samples += pad_sec
 
     eff_mean_fps = (
         float(frames_encoded) * float(c.sr) / float(max(1, emitted_vid_samples))
@@ -1522,6 +1545,8 @@ def encode_movie_v2_stream(
         "frames_encoded": int(frames_encoded),
         "emitted_vid_samples": int(emitted_vid_samples),
         "written_samples": int(written_samples),
+        "sample_rate": int(c.sr),
+        "sector_aligned": bool(written_samples % CDDA_SECTOR_SAMPLES == 0),
         "fdm_start_sample": int(fdm_start),
         "audio_leadin_samples": int(leadin_n),
         "fdm_gain_aud": float(fdm_gain_aud),
@@ -2464,6 +2489,7 @@ class NBSCMovieV2StreamDecoder:
             "band_tx_mask": (1 << c.grid_rows) - 1,
             "tx_lines_count": int(len(field_rows)),
             "field_samples_actual": int(n_exp),
+            "sample_rate": int(self.sr),
             "transport_mode": int(self.transport_spec.mode_id),
             "variable_fps": bool(self._is_varlen),
         }
@@ -2602,6 +2628,7 @@ class NBSCMovieV2StreamDecoder:
                     "header_crc_ok": True,
                     "loss_of_lock": False,
                     "field_samples_actual": int(sw_slot),
+                    "sample_rate": int(self.sr),
                     "tx_lines_count": 0,
                     "interlace_step": 0,
                     "transport_mode": to_m,
@@ -3419,6 +3446,7 @@ class NBSCMovieV2StreamDecoder:
             "band_tx_mask": int(band_tx_mask),
             "tx_lines_count": int(n_tx),
             "field_samples_actual": int(round(self._expected_field_samples)),
+            "sample_rate": int(self.sr),
             "transport_mode": int(self.transport_spec.mode_id),
             "variable_fps": bool(self._is_varlen),
         }
@@ -3694,6 +3722,7 @@ class NBSCMovieV2StreamDecoder:
             "movie_mode_v2": True,
             "profile_name": self.profile.name,
             "profile_id": int(self.profile.profile_id),
+            "sample_rate": int(self.sr),
             "weave_pattern": int(self.weave_pattern),
             "transport_mode": int(self.transport_spec.mode_id),
             "transport_name": self.transport_spec.name,

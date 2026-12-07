@@ -25,9 +25,31 @@ try:
         LIVE_BUFFER_PROFILES,
         TAPE_SIM_PROFILES,
     )
+    from Reely_Core.NBSC_Plus.optical_cd import (
+        CDDA_SAMPLE_RATE,
+        CD_BUFFER_PROFILES,
+        CD_BUFFER_PROFILE_ORDER,
+        NBSCCDLiveFeeder,
+        enumerate_optical_drives,
+        normalize_cd_buffer_profile,
+        read_optical_toc,
+    )
 except ImportError:
     LIVE_BUFFER_PROFILES = (("balanced", "NBSC+ Packet Not Installed"),)  # type: ignore[assignment]
     TAPE_SIM_PROFILES = ("clean",)  # type: ignore[assignment]
+    CDDA_SAMPLE_RATE = 44100
+    CD_BUFFER_PROFILE_ORDER = ("live",)
+    CD_BUFFER_PROFILES = {}  # type: ignore[assignment]
+    NBSCCDLiveFeeder = None  # type: ignore[assignment]
+
+    def normalize_cd_buffer_profile(profile_key: Any) -> str:
+        return "live"
+
+    def enumerate_optical_drives(*_a: Any, **_kw: Any) -> List[Any]:
+        return []
+
+    def read_optical_toc(*_a: Any, **_kw: Any) -> Any:
+        return None
 
 from Reely_Core.core.file_io import (
     find_latest_file_in_dirs,
@@ -89,6 +111,7 @@ class NBSCLiveController:
         self._lock = threading.RLock()
         self.active_session: Optional[Any] = None
         self.wav_feeder: Optional[Any] = None
+        self.cd_feeder: Optional[Any] = None
         self._test_dcd: Optional[Any] = None
         self._test_tmp: Optional[tempfile.TemporaryDirectory] = None
         self._local_seq: int = 0
@@ -96,12 +119,18 @@ class NBSCLiveController:
 
         self.auto_open_enabled: bool = bool(bridge.settings.get("auto_open_live_nbsc", True))
         self.buffer_mode: str = str(bridge.settings.get("live_nbsc_buffer_mode", "auto") or "auto")
+        self.cd_buffer_profile: str = normalize_cd_buffer_profile(
+            bridge.settings.get("cd_buffer_profile", "live")
+        )
+        self.cd_device: str = str(bridge.settings.get("cd_device", "") or "")
         self.volume_pct: int = max(0, min(100, int(bridge.settings.get("live_nbsc_volume", 80))))
         self.volume: float = self.volume_pct / 100.0
         self.muted: bool = bool(bridge.settings.get("live_nbsc_muted", False))
         self.v2_crt_enabled: bool = bool(bridge.settings.get("live_nbsc_v2_crt", True))
         self.paused: bool = False
         self._on_wake_ui_cb: Optional[Callable[[], None]] = None
+        if hasattr(bridge, "register_live_controller"):
+            bridge.register_live_controller(self)
 
     def set_wake_ui_callback(self, cb: Optional[Callable[[], None]]) -> None:
         self._on_wake_ui_cb = cb
@@ -130,6 +159,129 @@ class NBSCLiveController:
             sess = self.active_session
         if sess is not None:
             sess.set_buffer_mode(self.buffer_mode)
+
+    def set_cd_buffer_profile(self, profile_key: str) -> str:
+        k = normalize_cd_buffer_profile(profile_key)
+        self.cd_buffer_profile = k
+        self.bridge.update_setting("cd_buffer_profile", k)
+        return k
+
+    def set_cd_device(self, device: str) -> str:
+        dev = str(device or "").strip()
+        self.cd_device = dev
+        self.bridge.update_setting("cd_device", dev)
+        return dev
+
+    def scan_optical_drives(self, backend: Optional[Any] = None) -> List[Any]:
+        return list(enumerate_optical_drives(backend=backend))
+
+    def read_optical_toc(self, device: str, backend: Optional[Any] = None) -> Optional[Any]:
+        if not device:
+            return None
+        return read_optical_toc(device, backend=backend)
+
+    def start_cd_live_playback(
+        self,
+        device: str,
+        track: Any,
+        *,
+        buffer_profile: Optional[str] = None,
+        backend: Optional[Any] = None,
+        via_dcd_test: bool = False,
+    ) -> bool:
+        """
+        Start native 44.1 kHz Red Book CD-DA live decoding from `device` and `track`
+        either directly into `NBSCLiveSession` or through an isolated `AutoDecodeSquelchDaemon`.
+        """
+        if not device or track is None or NBSCCDLiveFeeder is None:
+            self.log_cb("\n[Warning] Select an optical drive and audio track to play live.\n")
+            self.status_cb("No optical CD track selected for live playback.")
+            return False
+
+        self.stop_local_playback()
+
+        from Reely_Core.NBSC_Plus.nbsc_live import NBSCLiveSession
+
+        eff_prof = normalize_cd_buffer_profile(buffer_profile or self.cd_buffer_profile)
+        self.set_cd_buffer_profile(eff_prof)
+        self.set_cd_device(device)
+        comp, cal_badge = _resolve_active_calibration()
+
+        def _on_dropout(lba: int, err: str) -> None:
+            self.log_cb(f"\n[CD-DA DROPOUT] LBA {lba}: {err} (silence injected in '{eff_prof}' mode)\n")
+
+        feeder = NBSCCDLiveFeeder(
+            device=device,
+            track=track,
+            buffer_profile=eff_prof,
+            realtime_pace=1.0,
+            chunk_sectors=2,
+            backend=backend,
+            on_dropout=_on_dropout,
+        )
+
+        if not via_dcd_test:
+            with self._lock:
+                self._local_seq += 1
+                sid = self._local_seq
+            sess = NBSCLiveSession(
+                session_id=sid,
+                source_label=f"CD Track {getattr(track, 'track_number', 1):02d} [{eff_prof}]",
+                pilot_hz=1500.0,
+                buffer_mode=self.buffer_mode,
+                event_callback=lambda ev: self.handle_dcd_live_event(ev, source_tag="cd_direct"),
+                compensation=comp,
+                live_realtime=True,
+                enable_audio_output=True,
+                initial_volume=self.volume,
+                initial_muted=self.muted,
+                sample_rate=CDDA_SAMPLE_RATE,
+            )
+            sess.set_v2_crt_enabled(self.v2_crt_enabled)
+            with self._lock:
+                self.cd_feeder = feeder
+            self.attach_session(sess)
+            self.log_cb(
+                f"\n[CD-DA LIVE] Streaming {device} Track {getattr(track, 'track_number', 1):02d} "
+                f"(profile={eff_prof}, {CDDA_SAMPLE_RATE} Hz, {cal_badge})...\n"
+            )
+            self.status_cb(f"Live CD-DA stream started ({eff_prof}): {device}")
+            feeder.start_into_session(sess)
+            return True
+
+        from Reely_Core.audio.audio_hw import AutoDecodeSquelchDaemon
+
+        tmp_dir = tempfile.TemporaryDirectory(prefix="cd_dcd_live_")
+        rx = os.path.join(tmp_dir.name, "rx")
+        conv = os.path.join(tmp_dir.name, "conv")
+        os.makedirs(rx, exist_ok=True)
+        os.makedirs(conv, exist_ok=True)
+
+        dcd = AutoDecodeSquelchDaemon(
+            output_dir=rx,
+            converted_dir=conv,
+            sample_rate=CDDA_SAMPLE_RATE,
+            capture_mode="manual_feed",
+            enable_audio_cue=False,
+            live_video_callback=lambda ev: self.handle_dcd_live_event(ev, source_tag="cd_dcd"),
+            live_buffer_mode=self.buffer_mode,
+            calibration_compensation=comp,
+            live_realtime=True,
+            decode_callback=lambda res: self.log_cb(f"\n[CD-DA DCD FINISHED] {res.get('summary', '')}\n"),
+        )
+        with self._lock:
+            self._test_tmp = tmp_dir
+            self._test_dcd = dcd
+            self.cd_feeder = feeder
+        dcd.set_live_audio_controls(self.volume, self.muted)
+        dcd.start()
+        self.log_cb(
+            f"\n[CD-DA DCD TEST] Streaming {device} Track {getattr(track, 'track_number', 1):02d} "
+            f"(profile={eff_prof}, {CDDA_SAMPLE_RATE} Hz) into DCD squelch...\n"
+        )
+        self.status_cb(f"DCD listening for 1500 Hz pilot from CD Track {getattr(track, 'track_number', 1):02d}...")
+        feeder.start_into_dcd(dcd, lead_silence_sec=0.35, trail_silence_sec=2.0)
+        return True
 
     def toggle_pause(self) -> bool:
         with self._lock:
@@ -331,6 +483,14 @@ class NBSCLiveController:
             chunk_samples=1024,
         )
         if not via_dcd_test:
+            import wave as _wave_peek
+            wav_sr = 48000
+            try:
+                with _wave_peek.open(wav_path, "rb") as _wf_p:
+                    if int(_wf_p.getframerate()) == CDDA_SAMPLE_RATE:
+                        wav_sr = CDDA_SAMPLE_RATE
+            except Exception:
+                wav_sr = 48000
             with self._lock:
                 self._local_seq += 1
                 sid = self._local_seq
@@ -345,6 +505,7 @@ class NBSCLiveController:
                 enable_audio_output=True,
                 initial_volume=self.volume,
                 initial_muted=self.muted,
+                sample_rate=wav_sr,
             )
             sess.set_v2_crt_enabled(self.v2_crt_enabled)
             with self._lock:
@@ -391,10 +552,12 @@ class NBSCLiveController:
         return True
 
     def stop_local_playback(self) -> None:
-        """Stop active WAV feeder, simulated DCD harness, and abort attached live session."""
+        """Stop active WAV/CD feeders, simulated DCD harness, and abort attached live session."""
         with self._lock:
             feeder = self.wav_feeder
             self.wav_feeder = None
+            cd_feeder = self.cd_feeder
+            self.cd_feeder = None
             test_dcd = self._test_dcd
             self._test_dcd = None
             tmp_dir = self._test_tmp
@@ -403,6 +566,11 @@ class NBSCLiveController:
             self.active_session = None
             self.paused = False
 
+        if cd_feeder is not None:
+            try:
+                cd_feeder.stop(timeout=1.5)
+            except Exception:
+                pass
         if feeder is not None:
             try:
                 feeder.stop(timeout=0.4)
@@ -625,6 +793,41 @@ def build_gtk4_nbsc_live_page(
     )
     v_live.append(test_card)
 
+    # Optical CD-DA Live Player (shown ONLY when Optical CD Mode is ON in Settings)
+    cd_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    cd_card.add_css_class("sub-card")
+    cd_hdr = Gtk.Label(label="OPTICAL CD-DA LIVE PLAYER (44.1 kHz)", xalign=0)
+    cd_hdr.add_css_class("sub-card-title")
+    cd_card.append(cd_hdr)
+
+    cd_dev_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    cd_dev_row.append(Gtk.Label(label="Drive:"))
+    cd_dev_dd = Gtk.DropDown(model=Gtk.StringList.new(["No Drive Scanned"]))
+    cd_dev_dd.set_hexpand(True)
+    cd_dev_row.append(cd_dev_dd)
+    cd_prof_keys = list(CD_BUFFER_PROFILE_ORDER)
+    cd_prof_labels = [CD_BUFFER_PROFILES[k].label if k in CD_BUFFER_PROFILES else k for k in cd_prof_keys]
+    cd_dev_row.append(Gtk.Label(label="CD Buffer:"))
+    cd_prof_dd = Gtk.DropDown(model=Gtk.StringList.new(cd_prof_labels))
+    if ctrl.cd_buffer_profile in cd_prof_keys:
+        cd_prof_dd.set_selected(cd_prof_keys.index(ctrl.cd_buffer_profile))
+    cd_dev_row.append(cd_prof_dd)
+    cd_card.append(cd_dev_row)
+
+    cd_trk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    cd_trk_row.append(Gtk.Label(label="TOC Track:"))
+    cd_trk_dd = Gtk.DropDown(model=Gtk.StringList.new(["Scan drive TOC to load tracks"]))
+    cd_trk_dd.set_hexpand(True)
+    cd_trk_row.append(cd_trk_dd)
+    cd_card.append(cd_trk_row)
+
+    btn_cd_scan = make_gtk_action_button("Scan Drive / TOC", "search", "secondary-btn")
+    btn_cd_play = make_gtk_action_button("Play CD Track Live", "audio", "action-btn")
+    btn_cd_dcd = make_gtk_action_button("Play CD via DCD", "shield", "secondary-btn")
+    btn_cd_eject = make_gtk_action_button("Eject Disc", "delete", "danger-btn")
+    append_gtk_ribbon(cd_card, btn_cd_scan, btn_cd_play, btn_cd_dcd, btn_cd_eject, sep=False)
+    v_live.append(cd_card)
+
     stack.add_named(v_live, "nbsc_live")
 
     ui_state: Dict[str, Any] = {
@@ -633,6 +836,9 @@ def build_gtk4_nbsc_live_page(
         "last_texture": None,
         "tick_n": 0,
         "last_badge": "",
+        "cd_drives": [],
+        "cd_tracks": [],
+        "eject_debouncing": False,
     }
 
     def _apply_badge_state(st: str) -> None:
@@ -826,6 +1032,105 @@ def build_gtk4_nbsc_live_page(
     btn_live_imp_wav.connect("clicked", _on_live_import_wav)
     btn_live_exp_wav.connect("clicked", _on_live_export_wav)
 
+    def _selected_cd_device() -> str:
+        idx = int(cd_dev_dd.get_selected())
+        drives = ui_state.get("cd_drives", [])
+        if 0 <= idx < len(drives):
+            return str(drives[idx].device)
+        return str(ctrl.cd_device or "")
+
+    def _selected_cd_track() -> Any:
+        idx = int(cd_trk_dd.get_selected())
+        trks = ui_state.get("cd_tracks", [])
+        return trks[idx] if 0 <= idx < len(trks) else None
+
+    def _scan_optical_gtk(*_: Any) -> None:
+        def _bg() -> None:
+            drives = ctrl.scan_optical_drives()
+            toc_trks: List[Any] = []
+            sel_dev = ctrl.cd_device
+            if not sel_dev and drives:
+                sel_dev = drives[0].device
+            sel_info = next((d for d in drives if d.device == sel_dev), None)
+            is_blank = bool(sel_info is not None and getattr(sel_info, "disc_type", "") == "blank")
+            if sel_dev and not is_blank:
+                try:
+                    toc = ctrl.read_optical_toc(sel_dev)
+                    if toc is not None:
+                        toc_trks = list(toc.audio_tracks or toc.tracks)
+                except Exception as exc:
+                    dispatch_gtk(lambda m=str(exc): set_status(f"CD TOC read note: {m}"))
+
+            def _apply() -> None:
+                ui_state["cd_drives"] = drives
+                ui_state["cd_tracks"] = toc_trks
+                if drives:
+                    cd_dev_dd.set_model(Gtk.StringList.new([d.label for d in drives]))
+                    devs = [d.device for d in drives]
+                    if sel_dev in devs:
+                        cd_dev_dd.set_selected(devs.index(sel_dev))
+                else:
+                    cd_dev_dd.set_model(Gtk.StringList.new(["No optical drives detected"]))
+                if is_blank:
+                    cd_trk_dd.set_model(Gtk.StringList.new(["Blank disc -- burn a CD_AUDIO track first"]))
+                    set_status(f"Blank optical disc detected in {sel_dev} (burn a CD_AUDIO track first).")
+                elif toc_trks:
+                    cd_trk_dd.set_model(Gtk.StringList.new([t.display_label for t in toc_trks]))
+                    cd_trk_dd.set_selected(0)
+                    set_status(f"Loaded {len(toc_trks)} CD track(s) from {sel_dev}")
+                else:
+                    cd_trk_dd.set_model(Gtk.StringList.new(["No audio tracks found"]))
+
+            dispatch_gtk(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_cd_prof_gtk(*_: Any) -> None:
+        idx = int(cd_prof_dd.get_selected())
+        if 0 <= idx < len(cd_prof_keys):
+            k = ctrl.set_cd_buffer_profile(cd_prof_keys[idx])
+            set_status(f"Optical CD buffer profile: {k}")
+
+    def _on_cd_eject_gtk(*_: Any) -> None:
+        if ui_state.get("eject_debouncing") or not hasattr(bridge, "eject_optical_drive"):
+            return
+        ui_state["eject_debouncing"] = True
+        btn_cd_eject.set_sensitive(False)
+        if hasattr(btn_cd_eject, "_lbl"):
+            btn_cd_eject._lbl.set_text("Ejecting...")
+
+        def _bg() -> None:
+            res = bridge.eject_optical_drive(_selected_cd_device() or None)
+            dispatch_gtk(lambda: set_status(str(res.get("message", "Eject requested."))))
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+        def _reset_btn() -> bool:
+            ui_state["eject_debouncing"] = False
+            btn_cd_eject.set_sensitive(True)
+            if hasattr(btn_cd_eject, "_lbl"):
+                btn_cd_eject._lbl.set_text("Eject Disc")
+            return False
+
+        GLib.timeout_add(1500, _reset_btn)
+
+    cd_prof_dd.connect("notify::selected", _on_cd_prof_gtk)
+    btn_cd_scan.connect("clicked", _scan_optical_gtk)
+    btn_cd_play.connect(
+        "clicked",
+        lambda *_: ctrl.start_cd_live_playback(_selected_cd_device(), _selected_cd_track(), via_dcd_test=False),
+    )
+    btn_cd_dcd.connect(
+        "clicked",
+        lambda *_: ctrl.start_cd_live_playback(_selected_cd_device(), _selected_cd_track(), via_dcd_test=True),
+    )
+    btn_cd_eject.connect("clicked", _on_cd_eject_gtk)
+
+    def set_optical_mode(enabled: bool) -> None:
+        cd_card.set_visible(bool(enabled))
+
+    set_optical_mode(bool(getattr(bridge, "settings", {}).get("cd_optical_mode", False)))
+
     def shutdown() -> None:
         tid = ui_state.get("timer_id")
         if tid is not None:
@@ -840,6 +1145,7 @@ def build_gtk4_nbsc_live_page(
         "controller": ctrl,
         "on_dcd_live_event": lambda ev: ctrl.handle_dcd_live_event(ev, source_tag="dcd"),
         "refresh_wavs": refresh_wavs,
+        "set_optical_mode": set_optical_mode,
         "shutdown": shutdown,
         "set_volume_pct": ctrl.set_volume_pct,
         "set_muted": ctrl.set_muted,
@@ -991,7 +1297,14 @@ def build_tk_nbsc_live_page(
     ttk.Combobox(wav_row, textvariable=tk_sim_var, values=list(TAPE_SIM_PROFILES), state="readonly", width=17).pack(side="left")
 
     ribbon2 = make_tk_ribbon(parent_page, pad_top=4)
-    ui_state: Dict[str, Any] = {"wav_paths": [], "after_id": None, "tick_n": 0}
+    ui_state: Dict[str, Any] = {
+        "wav_paths": [],
+        "after_id": None,
+        "tick_n": 0,
+        "cd_drives": [],
+        "cd_tracks": [],
+        "eject_debouncing": False,
+    }
 
     def _sel_wav() -> str:
         idx = wav_combo.current()
@@ -1077,6 +1390,157 @@ def build_tk_nbsc_live_page(
         command=lambda: (refresh_wavs(), refresh_global_cb() if refresh_global_cb is not None else None, set_status("Refreshed Live NBSC+ WAV list.")),
     )
     btn_live_ref.pack(side="left")
+
+    # Optical CD-DA Live Player (shown ONLY when Optical CD Mode is ON in Settings)
+    optical_frame = tk.Frame(
+        parent_page,
+        bg="#101014",
+        highlightbackground="#331a1f",
+        highlightthickness=1,
+        padx=8,
+        pady=6,
+    )
+    tk.Label(
+        optical_frame,
+        text="OPTICAL CD-DA LIVE PLAYER (44.1 kHz)",
+        bg="#101014",
+        fg="#fca5a5",
+        font=("Sans", 8, "bold"),
+        anchor="w",
+    ).pack(fill="x", pady=(0, 4))
+
+    cd_row1 = ttk.Frame(optical_frame, style="Card.TFrame")
+    cd_row1.pack(fill="x", pady=2)
+    ttk.Label(cd_row1, text="Drive:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    tk_cd_dev_var = tk.StringVar(value="No Drive Scanned")
+    cd_dev_combo = ttk.Combobox(cd_row1, textvariable=tk_cd_dev_var, values=[], state="readonly", width=26)
+    cd_dev_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+    ttk.Label(cd_row1, text="CD Buffer:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    cd_prof_keys_tk = list(CD_BUFFER_PROFILE_ORDER)
+    cd_prof_labels_tk = [CD_BUFFER_PROFILES[k].label if k in CD_BUFFER_PROFILES else k for k in cd_prof_keys_tk]
+    init_cd_prof_lbl = (
+        CD_BUFFER_PROFILES[ctrl.cd_buffer_profile].label
+        if ctrl.cd_buffer_profile in CD_BUFFER_PROFILES
+        else (cd_prof_labels_tk[0] if cd_prof_labels_tk else "True Live")
+    )
+    tk_cd_prof_var = tk.StringVar(value=init_cd_prof_lbl)
+    cd_prof_combo = ttk.Combobox(cd_row1, textvariable=tk_cd_prof_var, values=cd_prof_labels_tk, state="readonly", width=25)
+    cd_prof_combo.pack(side="left")
+
+    cd_row2 = ttk.Frame(optical_frame, style="Card.TFrame")
+    cd_row2.pack(fill="x", pady=(4, 2))
+    ttk.Label(cd_row2, text="TOC Track:", style="Card.TLabel").pack(side="left", padx=(0, 4))
+    tk_cd_trk_var = tk.StringVar(value="Scan drive TOC to load tracks")
+    cd_trk_combo = ttk.Combobox(cd_row2, textvariable=tk_cd_trk_var, values=[], state="readonly", width=40)
+    cd_trk_combo.pack(side="left", fill="x", expand=True)
+
+    cd_ribbon = make_tk_ribbon(optical_frame, pad_top=4)
+    btn_cd_scan_tk = ttk.Button(cd_ribbon, text="Scan Drive / TOC", style="Secondary.TButton")
+    btn_cd_scan_tk.pack(side="left", padx=(0, 6))
+    btn_cd_play_tk = ttk.Button(cd_ribbon, text="Play CD Track Live")
+    btn_cd_play_tk.pack(side="left", padx=(0, 6))
+    btn_cd_dcd_tk = ttk.Button(cd_ribbon, text="Play CD via DCD", style="Secondary.TButton")
+    btn_cd_dcd_tk.pack(side="left", padx=(0, 6))
+    tk_cd_eject_var = tk.StringVar(value="Eject Disc")
+    btn_cd_eject_tk = ttk.Button(cd_ribbon, textvariable=tk_cd_eject_var, style="Secondary.TButton")
+    btn_cd_eject_tk.pack(side="left")
+
+    def _sel_cd_device_tk() -> str:
+        idx = cd_dev_combo.current()
+        drives = ui_state.get("cd_drives", [])
+        if 0 <= idx < len(drives):
+            return str(drives[idx].device)
+        return str(ctrl.cd_device or "")
+
+    def _sel_cd_track_tk() -> Any:
+        idx = cd_trk_combo.current()
+        trks = ui_state.get("cd_tracks", [])
+        return trks[idx] if 0 <= idx < len(trks) else None
+
+    def _scan_optical_tk() -> None:
+        def _bg() -> None:
+            drives = ctrl.scan_optical_drives()
+            toc_trks: List[Any] = []
+            sel_dev = ctrl.cd_device or (drives[0].device if drives else "")
+            sel_info = next((d for d in drives if d.device == sel_dev), None)
+            is_blank = bool(sel_info is not None and getattr(sel_info, "disc_type", "") == "blank")
+            if sel_dev and not is_blank:
+                try:
+                    toc = ctrl.read_optical_toc(sel_dev)
+                    if toc is not None:
+                        toc_trks = list(toc.audio_tracks or toc.tracks)
+                except Exception as exc:
+                    dispatch_tk(lambda m=str(exc): set_status(f"CD TOC read note: {m}"))
+
+            def _apply() -> None:
+                ui_state["cd_drives"] = drives
+                ui_state["cd_tracks"] = toc_trks
+                if drives:
+                    cd_dev_combo.configure(values=[d.label for d in drives])
+                    devs = [d.device for d in drives]
+                    cd_dev_combo.current(devs.index(sel_dev) if sel_dev in devs else 0)
+                else:
+                    cd_dev_combo.configure(values=[])
+                    tk_cd_dev_var.set("No optical drives detected")
+                if is_blank:
+                    cd_trk_combo.configure(values=[])
+                    tk_cd_trk_var.set("Blank disc -- burn a CD_AUDIO track first")
+                    set_status(f"Blank optical disc detected in {sel_dev} (burn a CD_AUDIO track first).")
+                elif toc_trks:
+                    cd_trk_combo.configure(values=[t.display_label for t in toc_trks])
+                    cd_trk_combo.current(0)
+                    set_status(f"Loaded {len(toc_trks)} CD track(s) from {sel_dev}")
+                else:
+                    cd_trk_combo.configure(values=[])
+                    tk_cd_trk_var.set("No audio tracks found")
+
+            dispatch_tk(_apply)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_cd_prof_tk(*_: Any) -> None:
+        idx = cd_prof_combo.current()
+        if 0 <= idx < len(cd_prof_keys_tk):
+            k = ctrl.set_cd_buffer_profile(cd_prof_keys_tk[idx])
+            set_status(f"Optical CD buffer profile: {k}")
+
+    def _on_cd_eject_tk() -> None:
+        if ui_state.get("eject_debouncing") or not hasattr(bridge, "eject_optical_drive"):
+            return
+        ui_state["eject_debouncing"] = True
+        tk_cd_eject_var.set("Ejecting...")
+        btn_cd_eject_tk.configure(state="disabled")
+
+        def _bg() -> None:
+            res = bridge.eject_optical_drive(_sel_cd_device_tk() or None)
+            dispatch_tk(lambda: set_status(str(res.get("message", "Eject requested."))))
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+        def _reset() -> None:
+            ui_state["eject_debouncing"] = False
+            tk_cd_eject_var.set("Eject Disc")
+            btn_cd_eject_tk.configure(state="normal")
+
+        root.after(1500, _reset)
+
+    cd_prof_combo.bind("<<ComboboxSelected>>", _on_cd_prof_tk)
+    btn_cd_scan_tk.configure(command=_scan_optical_tk)
+    btn_cd_play_tk.configure(
+        command=lambda: ctrl.start_cd_live_playback(_sel_cd_device_tk(), _sel_cd_track_tk(), via_dcd_test=False)
+    )
+    btn_cd_dcd_tk.configure(
+        command=lambda: ctrl.start_cd_live_playback(_sel_cd_device_tk(), _sel_cd_track_tk(), via_dcd_test=True)
+    )
+    btn_cd_eject_tk.configure(command=_on_cd_eject_tk)
+
+    def set_optical_mode(enabled: bool) -> None:
+        if bool(enabled):
+            optical_frame.pack(fill="x", pady=(6, 2))
+        elif hasattr(optical_frame, "pack_forget"):
+            optical_frame.pack_forget()
+
+    set_optical_mode(bool(getattr(bridge, "settings", {}).get("cd_optical_mode", False)))
 
     def _render_tk_frame(frame: Any) -> None:
         w = int(frame.width)
@@ -1166,6 +1630,7 @@ def build_tk_nbsc_live_page(
         "controller": ctrl,
         "on_dcd_live_event": lambda ev: ctrl.handle_dcd_live_event(ev, source_tag="dcd"),
         "refresh_wavs": refresh_wavs,
+        "set_optical_mode": set_optical_mode,
         "shutdown": shutdown,
         "set_volume_pct": ctrl.set_volume_pct,
         "set_muted": ctrl.set_muted,
@@ -1176,5 +1641,7 @@ def build_tk_nbsc_live_page(
             "btn_import_wav": btn_live_imp,
             "btn_export_wav": btn_live_exp,
             "btn_refresh_wavs": btn_live_ref,
+            "optical_frame": optical_frame,
+            "btn_cd_eject": btn_cd_eject_tk,
         },
     }

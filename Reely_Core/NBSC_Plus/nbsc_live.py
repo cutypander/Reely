@@ -151,7 +151,8 @@ class _MovieFDMDemodStream:
 
         self._f_p = self.pilot_hz * self.speed_hint
         self._f_aud = min(self.audio_lp_hz * self.speed_hint, self._f_p - 110.0)
-        self._f_vhi = min(22600.0, 20500.0 * self.speed_hint)
+        nyq_cap = min(22600.0, 0.95 * 0.5 * float(self.sr))
+        self._f_vhi = min(nyq_cap, 20500.0 * self.speed_hint)
 
         if self._np is not None:
             np = self._np
@@ -1049,9 +1050,12 @@ class NBSCPlaybackBuffer:
         compensation: Optional[Any] = None,
         live_realtime: bool = False,
         max_frames: Optional[int] = None,
+        variable_fps: bool = False,
     ) -> None:
         self.fps = max(0.25, float(fps))
         self.frame_ms = 1000.0 / self.fps
+        self.variable_fps = bool(variable_fps)
+        self._cap_frame_ms = min(self.frame_ms, 1000.0 / 30.0) if self.variable_fps else self.frame_ms
         self.width = int(width)
         self.height = int(height)
         self.buffer_mode = buffer_mode if buffer_mode in LIVE_BUFFER_KEYS else "auto"
@@ -1074,7 +1078,7 @@ class NBSCPlaybackBuffer:
         elif self._live_realtime:
             self.max_frames = max(
                 6,
-                min(28, int(math.ceil(max(self.target_ms * 2.0, 900.0) / max(10.0, self.frame_ms)))),
+                min(28, int(math.ceil(max(self.target_ms * 2.0, 900.0) / max(10.0, self._cap_frame_ms)))),
             )
         else:
             frame_bytes = max(1, self.width * self.height * 3)
@@ -1103,7 +1107,7 @@ class NBSCPlaybackBuffer:
             if self._live_realtime and not self._max_frames_pinned:
                 self.max_frames = max(
                     6,
-                    min(28, int(math.ceil(max(self.target_ms * 2.0, 900.0) / max(10.0, self.frame_ms)))),
+                    min(28, int(math.ceil(max(self.target_ms * 2.0, 900.0) / max(10.0, self._cap_frame_ms)))),
                 )
 
     def set_paused(self, paused: bool) -> None:
@@ -1120,6 +1124,18 @@ class NBSCPlaybackBuffer:
             elif not self._q and self._state in ("BUFFERING", "REBUFFERING", "PLAYING"):
                 self._state = "COMPLETE"
 
+    def _frame_duration_ms(self, frame: NBSCVideoFrame) -> float:
+        if self.variable_fps:
+            f_fps = float(getattr(frame, "fps", 0.0) or 0.0)
+            if f_fps > 0.25:
+                return 1000.0 / f_fps
+        return self.frame_ms
+
+    def _queued_ms_locked(self) -> float:
+        if not self.variable_fps:
+            return len(self._q) * self.frame_ms
+        return sum(self._frame_duration_ms(f) for f in self._q)
+
     def push_frame(self, frame: NBSCVideoFrame) -> None:
         with self._lock:
             if len(self._q) >= self.max_frames:
@@ -1128,7 +1144,7 @@ class NBSCPlaybackBuffer:
             self._q.append(frame)
             self.frames_pushed += 1
 
-            buf_ms = len(self._q) * self.frame_ms
+            buf_ms = self._queued_ms_locked()
             if self._state == "BUFFERING":
                 if len(self._q) >= self.min_start_frames and (buf_ms >= self.target_ms or self._eof):
                     self._state = "DRAINING" if self._eof else "PLAYING"
@@ -1145,7 +1161,7 @@ class NBSCPlaybackBuffer:
             if self._paused:
                 return None
 
-            buf_ms = len(self._q) * self.frame_ms
+            buf_ms = self._queued_ms_locked()
             if self._state == "BUFFERING":
                 if len(self._q) >= self.min_start_frames and (buf_ms >= self.target_ms or self._eof):
                     self._state = "DRAINING" if self._eof else "PLAYING"
@@ -1153,7 +1169,7 @@ class NBSCPlaybackBuffer:
                 else:
                     return None
             elif self._state == "REBUFFERING":
-                resume_ms = min(self.target_ms, max(self.frame_ms, 0.5 * self.target_ms))
+                resume_ms = min(self.target_ms, max(self._cap_frame_ms, 0.5 * self.target_ms))
                 if (len(self._q) >= 1 and buf_ms >= resume_ms) or self._eof:
                     self._state = "DRAINING" if self._eof else "PLAYING"
                     self._next_due_ts = now
@@ -1178,14 +1194,14 @@ class NBSCPlaybackBuffer:
             if now < self._next_due_ts:
                 return None
 
-            dt_base = 1.0 / self.fps
             if self._live_realtime and not self._eof:
                 high_water = max(self.min_start_frames + 3, int(self.max_frames * 0.75))
                 while len(self._q) > high_water:
                     self._q.popleft()
                     self.frames_dropped += 1
-                buf_ms = len(self._q) * self.frame_ms
+                buf_ms = self._queued_ms_locked()
 
+            dt_base = self._frame_duration_ms(self._q[0]) / 1000.0
             if not self._eof and self.target_ms > 0.0:
                 err_s = (buf_ms - self.target_ms) / 1000.0
                 trim = max(-0.06, min(0.06, 0.12 * err_s))
@@ -1209,7 +1225,7 @@ class NBSCPlaybackBuffer:
                 "buffer_mode": self.buffer_mode,
                 "queued_frames": len(self._q),
                 "max_frames": self.max_frames,
-                "buffer_ms": round(len(self._q) * self.frame_ms, 1),
+                "buffer_ms": round(self._queued_ms_locked(), 1),
                 "target_buffer_ms": round(self.target_ms, 1),
                 "frames_pushed": self.frames_pushed,
                 "frames_displayed": self.frames_displayed,
@@ -2272,6 +2288,7 @@ class _ChunkedWavChannelStream:
         *,
         pre_filter_fn: Optional[Callable[[Any, int], Any]] = None,
         np_mod: Optional[Any] = None,
+        target_sr: Optional[int] = None,
     ) -> None:
         self._wf = wave.open(wav_path, "rb")
         try:
@@ -2289,8 +2306,8 @@ class _ChunkedWavChannelStream:
             self._wf.close()
             raise
 
-        self.sr: int = SAMPLE_RATE
-        self.total_est_48k: int = max(1, int(round(self.n_wav_frames * float(SAMPLE_RATE) / float(self.sr_in))))
+        self.sr: int = int(target_sr) if (target_sr is not None and int(target_sr) > 0) else SAMPLE_RATE
+        self.total_est_48k: int = max(1, int(round(self.n_wav_frames * float(self.sr) / float(self.sr_in))))
         self._np = np_mod
         self._pre_filter_fn = pre_filter_fn if (pre_filter_fn is not None and np_mod is not None) else None
 
@@ -2346,10 +2363,10 @@ class _ChunkedWavChannelStream:
 
     def _seek_raw_48k(self, pos_48k: int) -> None:
         p = max(0, int(pos_48k))
-        if self.sr_in == SAMPLE_RATE:
+        if self.sr_in == self.sr:
             self._wf.setpos(min(self.n_wav_frames, p))
         else:
-            src_f = float(p) * float(self.sr_in) / float(SAMPLE_RATE)
+            src_f = float(p) * float(self.sr_in) / float(self.sr)
             src_i = min(self.n_wav_frames, max(0, int(src_f)))
             self._wf.setpos(src_i)
             self._rs_pos = src_f - float(src_i)
@@ -2358,11 +2375,11 @@ class _ChunkedWavChannelStream:
 
     def _read_raw_48k_chunk(self, n_48k: int) -> List[List[float]]:
         want = max(1, int(n_48k))
-        if self.sr_in == SAMPLE_RATE:
+        if self.sr_in == self.sr:
             raw = self._wf.readframes(want)
             return self._decode_pcm16_bytes(raw)
 
-        step = float(self.sr_in) / float(SAMPLE_RATE)
+        step = float(self.sr_in) / float(self.sr)
         need_in = int(self._rs_pos + float(want) * step) + 4
         while len(self._rs_buf[0]) < need_in and not self._rs_eof:
             rd = max(4096, need_in - len(self._rs_buf[0]))
@@ -2469,7 +2486,7 @@ class _ChunkedWavChannelStream:
             for c in range(self.n_ch):
                 r_pad = [self._ols_pending[c][-1]] * halo
                 win = np.asarray(self._ols_left[c] + self._ols_pending[c] + r_pad, dtype=np.float64)
-                y = np.asarray(self._pre_filter_fn(win, SAMPLE_RATE), dtype=np.float64)
+                y = np.asarray(self._pre_filter_fn(win, self.sr), dtype=np.float64)
                 self._out_q[c].extend(y[halo : halo + n_core].tolist())
                 self._ols_pending[c] = []
             self._ols_eof = True
@@ -2480,7 +2497,7 @@ class _ChunkedWavChannelStream:
                 if len(seg) < n_core + halo:
                     seg = seg + [seg[-1]] * ((n_core + halo) - len(seg))
                 win = np.asarray(self._ols_left[c] + seg, dtype=np.float64)
-                y = np.asarray(self._pre_filter_fn(win, SAMPLE_RATE), dtype=np.float64)
+                y = np.asarray(self._pre_filter_fn(win, self.sr), dtype=np.float64)
                 self._out_q[c].extend(y[halo : halo + n_core].tolist())
                 self._ols_left[c] = self._ols_pending[c][n_core - halo : n_core]
                 self._ols_pending[c] = self._ols_pending[c][n_core:]
@@ -3083,9 +3100,14 @@ class NBSCStreamDecoder:
 
                 eff_pre_filter = _cal_eq_fn
 
-        with _ChunkedWavChannelStream(
-            wav_path, pre_filter_fn=eff_pre_filter, np_mod=np_mod
-        ) as stream:
+        with wave.open(wav_path, "rb") as _wf_peek:
+            _wav_in_sr = int(_wf_peek.getframerate())
+        _probe_target_sr = 44100 if _wav_in_sr == 44100 else SAMPLE_RATE
+
+        stream = _ChunkedWavChannelStream(
+            wav_path, pre_filter_fn=eff_pre_filter, np_mod=np_mod, target_sr=_probe_target_sr
+        )
+        try:
             sr = stream.sr
             total_est = stream.total_est_48k
             pos_init = 0
@@ -3198,6 +3220,17 @@ class NBSCStreamDecoder:
                     verifier.reject_reason or "No verified NBSC v2 N2 packet found in WAV."
                 )
 
+            # Switch to 48 kHz only if a 44.1 kHz input is a standard 48 kHz cassette recording
+            if sr != SAMPLE_RATE and not getattr(verified_hdr, "is_movie_v2_cd_audio", False):
+                old_sr = sr
+                stream.close()
+                stream = _ChunkedWavChannelStream(
+                    wav_path, pre_filter_fn=eff_pre_filter, np_mod=np_mod, target_sr=SAMPLE_RATE
+                )
+                sr = stream.sr
+                total_est = stream.total_est_48k
+                data_start_global = int(round(float(data_start_global) * float(sr) / float(old_sr)))
+
             # 4. Stream-decode video fields from `data_start_global` (with 15 ms pre-roll) in bounded chunks
             del verifier
             pre_roll = min(data_start_global, int(0.015 * sr))
@@ -3242,6 +3275,9 @@ class NBSCStreamDecoder:
             n_wav_ch = stream.n_ch
             n_wav_sr = stream.sr_in
             n_wav_total_48k = stream.total_est_48k
+            dec_sr = int(sr)
+        finally:
+            stream.close()
 
         if decoder.frames_decoded <= 0:
             raise RuntimeError("NBSC v2 header decoded, but no active video fields were recovered.")
@@ -3305,6 +3341,7 @@ class NBSCStreamDecoder:
             "split_a1_48k": split_a1_global,
             "wav_channels": n_wav_ch,
             "wav_sr_in": n_wav_sr,
+            "sample_rate": dec_sr,
             "wav_total_48k": n_wav_total_48k,
         }
         if v2_stats:
@@ -3364,6 +3401,7 @@ class NBSCLiveSession:
         initial_volume: float = 0.80,
         initial_muted: bool = False,
         movie_restore_dar: bool = True,
+        sample_rate: int = SAMPLE_RATE,
     ) -> None:
         self.session_id = int(session_id)
         self.source_label = str(source_label)
@@ -3378,6 +3416,7 @@ class NBSCLiveSession:
         self._volume = max(0.0, min(1.0, float(initial_volume)))
         self._muted = bool(initial_muted)
         self._movie_restore_dar = bool(movie_restore_dar)
+        self.sample_rate = max(8000, int(sample_rate))
         self._v2_crt_enabled: bool = True
         self._audio_player: Optional[Any] = None
 
@@ -3396,7 +3435,7 @@ class NBSCLiveSession:
         self._paused = False
         self._status_text = f"Verifying {self.pilot_hz:.0f} Hz carrier for NBSC N2 packet..."
         self._verifier = NBSCStreamVerifier(
-            sample_rate=SAMPLE_RATE,
+            sample_rate=self.sample_rate,
             pilot_hz=self.pilot_hz,
             verify_timeout_sec=self.verify_timeout_sec,
             compensation=self.compensation,
@@ -3459,8 +3498,8 @@ class NBSCLiveSession:
                 if arr_np.ndim == 1
                 else [arr_np[:, c].tolist() for c in range(arr_np.shape[1])]
             )
-            if sr != SAMPLE_RATE:
-                ch_floats = [_resample_linear(c, sr, SAMPLE_RATE, np_mod=self._np) for c in ch_floats]
+            if sr != self.sample_rate:
+                ch_floats = [_resample_linear(c, sr, self.sample_rate, np_mod=self._np) for c in ch_floats]
             self._enqueue_chunk(("pcm", ch_floats))
             return
         else:
@@ -3475,8 +3514,8 @@ class NBSCLiveSession:
                 [raw_seq[i] * inv for i in range(c, len(raw_seq) - (n_ch - 1 - c), n_ch)]
                 for c in range(n_ch)
             ]
-        if sr != SAMPLE_RATE:
-            ch_floats = [_resample_linear(c, sr, SAMPLE_RATE, np_mod=self._np) for c in ch_floats]
+        if sr != self.sample_rate:
+            ch_floats = [_resample_linear(c, sr, self.sample_rate, np_mod=self._np) for c in ch_floats]
         if ch_floats and ch_floats[0]:
             self._enqueue_chunk(("pcm", ch_floats))
 
@@ -3615,7 +3654,7 @@ class NBSCLiveSession:
                     try:
                         from Reely_Core.audio.audio_hw import LivePCMPlayer
                         self._audio_player = LivePCMPlayer(
-                            sample_rate=SAMPLE_RATE,
+                            sample_rate=self.sample_rate,
                             channels=1,
                             initial_volume=self._volume,
                             initial_muted=self._muted,
@@ -3696,7 +3735,7 @@ class NBSCLiveSession:
     def _worker_loop(self) -> None:
         verifier_hist_ch: List[List[float]] = []
         hist_base_sample: int = 0
-        max_hist_samples: int = max(SAMPLE_RATE * 6, int((self.verify_timeout_sec + 2.5) * SAMPLE_RATE))
+        max_hist_samples: int = max(self.sample_rate * 6, int((self.verify_timeout_sec + 2.5) * self.sample_rate))
         self._emit_event("verifying")
         try:
             while not self._abort_evt.is_set():
@@ -3795,7 +3834,7 @@ class NBSCLiveSession:
         total_avail = len(verifier_hist_ch[0]) if verifier_hist_ch else 0
         # Keep a 15 ms pre-roll before `data_start_sample` when available so positive tape speed drift never clips Field 0 V-Sync
         if verifier_hist_ch and start_abs <= total_avail:
-            pre_roll = min(start_abs, int(0.015 * SAMPLE_RATE))
+            pre_roll = min(start_abs, int(0.015 * self.sample_rate))
             slice_from = start_abs - pre_roll
             tail_offset = pre_roll
             tail_chs = [ch[slice_from:] for ch in verifier_hist_ch]
@@ -3809,7 +3848,7 @@ class NBSCLiveSession:
             start_abs=tail_offset,
             vitc_recovered=self._verifier.vitc_recovered,
             input_channels=max(1, len(verifier_hist_ch)),
-            sample_rate=SAMPLE_RATE,
+            sample_rate=self.sample_rate,
             compensation=self.compensation,
             movie_restore_dar=self._movie_restore_dar,
             live_mode=True,
@@ -3817,13 +3856,14 @@ class NBSCLiveSession:
         )
         disp_w, disp_h = hdr.display_size(movie_restore_dar=self._movie_restore_dar)
         buf = NBSCPlaybackBuffer(
-            fps=hdr.exact_playback_fps(SAMPLE_RATE) if hdr.has_audio else hdr.fps,
+            fps=hdr.exact_playback_fps(self.sample_rate) if hdr.has_audio else hdr.fps,
             width=disp_w,
             height=disp_h,
             buffer_mode=self.buffer_mode,
             compensation=self.compensation,
             live_realtime=self._live_realtime,
             max_frames=self._max_frames_override,
+            variable_fps=bool(getattr(hdr, "movie_v2_is_variable_fps", False)),
         )
         buf.set_paused(self._paused)
 

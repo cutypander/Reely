@@ -78,23 +78,28 @@ MOVIE_V2_WEAVE_LABELS: Dict[int, str] = {
     MOVIE_V2_WEAVE_4PHASE: "4-Phase",
 }
 
+CDDA_SAMPLE_RATE: int = 44100
+
 MOVIE_V2_PROFILE_LABELS: Dict[int, str] = {
     0: "Type I Ferric",
     1: "Type II Chrome",
     2: "Type IV Metal",
+    3: "CD_AUDIO (44.1 kHz)",
 }
 
 # profile_id -> (field_samples, vs_samples, hdr_samples, nom_line, act_y, act_c)
 MOVIE_V2_PROFILE_GEOM: Dict[int, Tuple[int, int, int, int, int, int]] = {
-    0: (9650, 96, 424, 152, 120, 12),   # TYPE_I_FERRIC  (4.974093 fps)
-    1: (6248, 80, 340, 97, 72, 9),      # TYPE_II_CHROME (7.682458 fps)
-    2: (5260, 72, 260, 82, 58, 8),      # TYPE_IV_METAL  (9.125475 fps)
+    0: (9650, 96, 424, 152, 120, 12),   # TYPE_I_FERRIC  (4.974093 fps @ 48 kHz)
+    1: (6248, 80, 340, 97, 72, 9),      # TYPE_II_CHROME (7.682458 fps @ 48 kHz)
+    2: (5260, 72, 260, 82, 58, 8),      # TYPE_IV_METAL  (9.125475 fps @ 48 kHz)
+    3: (5020, 72, 260, 78, 54, 8),      # CD_AUDIO       (8.784861 fps @ 44.1 kHz)
 }
 
 MOVIE_V2_PROFILE_GEOM_96: Dict[int, Tuple[int, int, int, int, int, int]] = {
-    0: (9890, 96, 664, 152, 120, 12),   # TYPE_I_FERRIC  96-tile (4.853387 fps)
-    1: (6440, 80, 532, 97, 72, 9),      # TYPE_II_CHROME 96-tile (7.453416 fps)
-    2: (5404, 72, 404, 82, 58, 8),      # TYPE_IV_METAL  96-tile (8.882309 fps)
+    0: (9890, 96, 664, 152, 120, 12),   # TYPE_I_FERRIC  96-tile (4.853387 fps @ 48 kHz)
+    1: (6440, 80, 532, 97, 72, 9),      # TYPE_II_CHROME 96-tile (7.453416 fps @ 48 kHz)
+    2: (5404, 72, 404, 82, 58, 8),      # TYPE_IV_METAL  96-tile (8.882309 fps @ 48 kHz)
+    3: (5164, 72, 404, 78, 54, 8),      # CD_AUDIO       96-tile (8.539892 fps @ 44.1 kHz)
 }
 
 
@@ -852,8 +857,20 @@ class NBSCStreamHeader:
         return bool(self.is_movie_fdm and int(self.vbi_mod_mode) == MOVIE_AUDIO_V2)
 
     @property
+    def is_movie_v2_cd_audio(self) -> bool:
+        return bool(self.is_movie_mode_v2 and int(self.chroma_div) == 4)
+
+    @property
     def movie_v2_profile_id(self) -> int:
-        return unpack_movie_v2_n_tiles(self.n_tiles)[0] if self.is_movie_mode_v2 else 0
+        if not self.is_movie_mode_v2:
+            return 0
+        if self.is_movie_v2_cd_audio:
+            return 3
+        return unpack_movie_v2_n_tiles(self.n_tiles)[0]
+
+    @property
+    def movie_v2_sample_rate(self) -> int:
+        return CDDA_SAMPLE_RATE if self.is_movie_v2_cd_audio else SAMPLE_RATE
 
     @property
     def movie_v2_weave_pattern(self) -> int:
@@ -3860,7 +3877,13 @@ def dering_scanline_multitap_inplace(
     """
     span_init = float(v_wht_init) - float(v_blk_init)
     abs_sp_init = abs(span_init)
-    if not taps or float(taps[0]) <= 0.005 or porch < 3 or abs_sp_init < 0.14:
+    if (
+        not taps
+        or float(taps[0]) <= 0.005
+        or (len(taps) >= 2 and float(taps[0]) < 0.05 and abs(float(taps[1])) > 1.5 * float(taps[0]))
+        or porch < 3
+        or abs_sp_init < 0.14
+    ):
         return float(v_blk_init), float(v_wht_init)
 
     ys = hs + 2 * porch
@@ -3925,12 +3948,16 @@ def dering_scanline_multitap_inplace(
         d_wc = max(-max_step, min(max_step, c0_true - vw))
         _apply_seam_step_taps_inplace(out, n_len, ys, d_wc, taps)
 
-    # 5: Y[-1] -> C[0]
+    # 5: Y[-1] -> C[0] (or neutral guard `dc` when luma-only M5 has act_c > 0)
     ye = ys + act_y
     if do_chroma and act_c >= 6 and act_y >= 6 and ye + 3 < n_len:
         denom = max(0.30, 1.0 - 2.0 * e0)
         d_yc = max(-max_step, min(max_step, (float(out[ye]) - float(out[ye - 1])) / denom))
         _apply_seam_step_taps_inplace(out, n_len, ye, d_yc, taps)
+    elif do_luma and (not do_chroma) and act_c > 0 and act_y >= 6 and ye < n_len:
+        y_end_true = (float(out[ye - 1]) - e0 * dc) / max(0.45, 1.0 - e0)
+        d_yg = max(-max_step, min(max_step, dc - y_end_true))
+        _apply_seam_step_taps_inplace(out, n_len, ye, d_yg, taps, end_bound=ye)
 
     # 6: C[-1] (or Y[-1] + neutral guard) -> next line H-sync low (-s_amp around dc)
     if do_chroma and act_c >= 6 and ye + act_c <= n_len:

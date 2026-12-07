@@ -579,6 +579,9 @@ class SettingsManager:
         "live_nbsc_v2_crt": True,
         "override_empirical_limits": False,
         "nbsc_v2_save_encoding_graphs": False,
+        "cd_optical_mode": False,
+        "cd_buffer_profile": "live",
+        "cd_device": "",
         "suppress_packet_install_prompt": False,
         "shortcut_prompted": False,
         "sim_missing_ffmpeg": False,
@@ -1035,6 +1038,57 @@ class CassetteGUIBridge:
         self.last_sandbox_inspection: Optional[Dict[str, Any]] = None
         self._dcd_daemon: Optional[AutoDecodeSquelchDaemon] = None
         self._dcd_op_lock = threading.Lock()
+        self._eject_lock = threading.Lock()
+        self._eject_debounce_until: float = 0.0
+        self._active_live_controller: Optional[Any] = None
+
+    def register_live_controller(self, ctrl: Any) -> None:
+        """Register the active `NBSCLiveController` so global eject stops CD-DA feeds cleanly."""
+        self._active_live_controller = ctrl
+
+    def eject_optical_drive(
+        self,
+        device: Optional[str] = None,
+        *,
+        backend: Optional[Any] = None,
+        debounce_sec: float = 1.5,
+        now_fn: Optional[Callable[[], float]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Stop any active CDDA reader / live session cleanly, enforce `~1.5s` debounce,
+        and unlock + eject the configured optical disc without raising `EBUSY`.
+        """
+        now = float((now_fn or time.monotonic)())
+        with self._eject_lock:
+            if now < self._eject_debounce_until:
+                return {
+                    "ok": False,
+                    "debounced": True,
+                    "device": str(device or self.settings.get("cd_device") or ""),
+                    "message": "Eject already in progress...",
+                }
+            self._eject_debounce_until = now + max(0.0, float(debounce_sec))
+
+        ctrl = self._active_live_controller
+        if ctrl is not None and hasattr(ctrl, "stop_local_playback"):
+            try:
+                ctrl.stop_local_playback()
+            except Exception:
+                pass
+
+        from Reely_Core.NBSC_Plus.optical_cd import eject_drive, stop_active_readers
+
+        target_dev = str(device or self.settings.get("cd_device") or "").strip() or None
+        stop_active_readers(target_dev)
+        ok, msg = eject_drive(target_dev, backend=backend)
+        self.log_cb(f"\n[OPTICAL EJECT] {msg}\n")
+        self.status_cb(msg)
+        return {
+            "ok": bool(ok),
+            "debounced": False,
+            "device": target_dev or "",
+            "message": msg,
+        }
 
     def reload_settings(self) -> Dict[str, Any]:
         """Reloads settings from disk and returns the updated dictionary."""
@@ -1059,6 +1113,11 @@ class CassetteGUIBridge:
             self.settings[key] = max(0, min(100, int(value)))
         elif key == "live_nbsc_buffer_mode":
             self.settings[key] = str(value or "auto")
+        elif key == "cd_buffer_profile":
+            k_cd = str(value or "live").strip().lower()
+            self.settings[key] = k_cd if k_cd in ("live", "quiet_cruise", "eco_burst") else "live"
+        elif key == "cd_device":
+            self.settings[key] = str(value or "").strip()
         elif key == "last_active_view":
             self.settings[key] = str(value or "")
         else:
@@ -3228,6 +3287,16 @@ def render_tk_header_decor(
     }
 
 
+def _apply_tk_optical_header_visibility(eject_btn: Any, enabled: bool) -> None:
+    """Show or hide the persistent Tkinter top-header Eject button when `cd_optical_mode` toggles."""
+    if eject_btn is None:
+        return
+    if bool(enabled):
+        eject_btn.pack(side="right", padx=(6, 0))
+    elif hasattr(eject_btn, "pack_forget"):
+        eject_btn.pack_forget()
+
+
 def _apply_tk_settings_state(
     settings: Dict[str, Any],
     *,
@@ -3238,6 +3307,8 @@ def _apply_tk_settings_state(
     advanced_frames: Sequence[Any] = (),
     dev_frame: Any = None,
     video_enc_ui: Optional[Dict[str, Any]] = None,
+    nbsc_live_ui: Optional[Dict[str, Any]] = None,
+    tk_eject_btn: Any = None,
     mtrans_play_dur_var: Any = None,
     mtrans_conv_dur_var: Any = None,
     mtrans_legato_gap_var: Any = None,
@@ -3266,6 +3337,12 @@ def _apply_tk_settings_state(
             dev_frame.pack_forget()
     if video_enc_ui is not None and "set_override" in video_enc_ui:
         video_enc_ui["set_override"](bool(settings.get("override_empirical_limits", False)))
+    cd_opt_on = bool(settings.get("cd_optical_mode", False))
+    _apply_tk_optical_header_visibility(tk_eject_btn, cd_opt_on)
+    if video_enc_ui is not None and "set_optical_mode" in video_enc_ui:
+        video_enc_ui["set_optical_mode"](cd_opt_on)
+    if nbsc_live_ui is not None and "set_optical_mode" in nbsc_live_ui:
+        nbsc_live_ui["set_optical_mode"](cd_opt_on)
     if mtrans_play_dur_var is not None and "sid_playback_duration" in settings:
         mtrans_play_dur_var.set(int(settings["sid_playback_duration"]))
     if mtrans_conv_dur_var is not None and "music_conversion_max_duration" in settings:
@@ -4025,6 +4102,49 @@ def _run_tkinter_gui(
         command=lambda: show_page("calibration"),
     )
     tk_cal_badge_btn.pack(side="right", padx=(6, 0))
+    _tk_eject_state: Dict[str, Any] = {"debouncing": False}
+    tk_eject_var = tk.StringVar(value="Eject CD")
+
+    def _on_tk_header_eject() -> None:
+        if _tk_eject_state.get("debouncing"):
+            return
+        _tk_eject_state["debouncing"] = True
+        tk_eject_var.set("Ejecting...")
+        tk_eject_btn.configure(state="disabled")
+
+        def _bg() -> None:
+            res = bridge.eject_optical_drive()
+            _dispatch_tk(lambda: set_status(str(res.get("message", "Eject requested."))))
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+        def _restore() -> None:
+            _tk_eject_state["debouncing"] = False
+            tk_eject_var.set("Eject CD")
+            tk_eject_btn.configure(state="normal")
+
+        root.after(1500, _restore)
+
+    tk_eject_btn = tk.Button(
+        cat_right_controls,
+        textvariable=tk_eject_var,
+        bg="#3b0d14",
+        fg="#fecaca",
+        activebackground="#b91c1c",
+        activeforeground="#ffffff",
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#991b1b",
+        highlightcolor="#dc2626",
+        padx=10,
+        pady=2,
+        font=(TK_UI_FONT, 8, "bold"),
+        command=_on_tk_header_eject,
+    )
+    _apply_tk_optical_header_visibility(
+        tk_eject_btn, bool(_tk_vol_cfg.get("cd_optical_mode", False))
+    )
     cat_right_win_id = cat_header_canvas.create_window(760, 24, window=cat_right_controls, anchor="e")
     cat_pills_row = tk.Frame(cat_header_canvas, bg="#121216")
     cat_pills_win_id = cat_header_canvas.create_window(14, 60, window=cat_pills_row, anchor="nw")
@@ -5243,6 +5363,7 @@ def _run_tkinter_gui(
         ("default_voice_intro", "Default Spoken Voice Cue (Enable spoken track announcements by default)"),
         ("override_empirical_limits", "Override Empirical Tape Limits (Experimental) -- Unlock all restricted resolutions, FPS & sync/audio caps in Video Encoding"),
         ("nbsc_v2_save_encoding_graphs", "Save Movie Mode v2 Encoding Graphs (Export timeline PNG + JSONL to Data_Archival/Encoding Graphs; auto-trims at 40 runs)"),
+        ("cd_optical_mode", "Optical CD Mode (Enable CD-DA live playback, CD_AUDIO 44.1 kHz encode profile & top-bar Eject button)"),
         ("show_pipeline", "Show Side Terminal Pipeline Drawer"),
         ("dev_mode", "Developer Options (Expose fault simulation switches for diagnostic testing)"),
     ]
@@ -5274,6 +5395,8 @@ def _run_tkinter_gui(
             advanced_frames=advanced_frames,
             dev_frame=dev_frame,
             video_enc_ui=tk_video_enc_holder["ui"],
+            nbsc_live_ui=tk_live_holder["ui"],
+            tk_eject_btn=tk_eject_btn,
             mtrans_play_dur_var=mtrans_play_dur_var,
             mtrans_conv_dur_var=mtrans_conv_dur_var,
             mtrans_legato_gap_var=mtrans_legato_gap_var,
@@ -6281,6 +6404,7 @@ def _run_tkinter_gui(
         "set_volume_pct": lambda *_a: None,
         "set_muted": lambda *_a: None,
         "refresh_wavs": lambda *_a: None,
+        "set_optical_mode": lambda *_a: None,
         "shutdown": lambda *_a: None,
     }
     if tk_reg is None or tk_reg.is_active("NBSC_Plus"):
@@ -7874,8 +7998,41 @@ def _run_gtk4_gui(
         gtk_cal_badge_btn.add_css_class("telemetry-mono")
         gtk_cal_badge_btn.set_halign(Gtk.Align.END)
         gtk_cal_badge_btn.connect("clicked", lambda *_: switch_section("calibration"))
+
+        _gtk_eject_state: Dict[str, Any] = {"debouncing": False}
+        gtk_eject_btn = Gtk.Button(label="Eject CD")
+        gtk_eject_btn.add_css_class("secondary-btn")
+        gtk_eject_btn.add_css_class("telemetry-mono")
+        gtk_eject_btn.set_tooltip_text("Stop active CDDA stream cleanly and eject optical disc (1.5s debounce)")
+        gtk_eject_btn.set_halign(Gtk.Align.END)
+        gtk_eject_btn.set_visible(bool(_gtk_vol_cfg.get("cd_optical_mode", False)))
+
+        def _on_gtk_header_eject(*_a: Any) -> None:
+            if _gtk_eject_state.get("debouncing"):
+                return
+            _gtk_eject_state["debouncing"] = True
+            gtk_eject_btn.set_sensitive(False)
+            gtk_eject_btn.set_label("Ejecting...")
+
+            def _bg() -> None:
+                res = bridge.eject_optical_drive()
+                _dispatch_gtk(lambda: set_status(str(res.get("message", "Eject requested."))))
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+            def _restore_gtk_eject() -> bool:
+                _gtk_eject_state["debouncing"] = False
+                gtk_eject_btn.set_label("Eject CD")
+                gtk_eject_btn.set_sensitive(True)
+                return False
+
+            GLib.timeout_add(1500, _restore_gtk_eject)
+
+        gtk_eject_btn.connect("clicked", _on_gtk_header_eject)
+
         cat_top_row.append(cat_hdr_title)
         cat_top_row.append(gtk_vol_box)
+        cat_top_row.append(gtk_eject_btn)
         cat_top_row.append(gtk_cal_badge_btn)
         cat_hdr_sub = Gtk.Label(label="", xalign=0)
         cat_hdr_sub.add_css_class("muted-text")
@@ -9652,6 +9809,7 @@ def _run_gtk4_gui(
             ("default_voice_intro", "Default Spoken Voice Cue -- Enable spoken track announcements before data tones by default"),
             ("override_empirical_limits", "Override Empirical Tape Limits (Experimental) -- Unlock all restricted resolutions, FPS & sync/audio caps in Video Encoding"),
             ("nbsc_v2_save_encoding_graphs", "Save Movie Mode v2 Encoding Graphs (Export timeline PNG + JSONL to Data_Archival/Encoding Graphs; auto-trims at 40 runs)"),
+            ("cd_optical_mode", "Optical CD Mode (Enable CD-DA live playback, CD_AUDIO 44.1 kHz encode profile & top-bar Eject button)"),
             ("show_pipeline", "Show Side Terminal Pipeline -- Dock the live terminal output panel on the right side"),
             ("dev_mode", "Developer Options -- Expose fault simulation switches to test Diagnostic & Recovery Mode"),
         ]
@@ -9710,10 +9868,16 @@ def _run_gtk4_gui(
             for w in advanced_widgets:
                 w.set_visible(not is_simple)
             dev_box.set_visible(bool(bridge.settings.get("dev_mode", False)))
+            cd_opt_on = bool(bridge.settings.get("cd_optical_mode", False))
+            gtk_eject_btn.set_visible(cd_opt_on)
             if video_enc_holder["ui"] is not None:
                 video_enc_holder["ui"]["set_override"](
                     bool(bridge.settings.get("override_empirical_limits", False))
                 )
+                if "set_optical_mode" in video_enc_holder["ui"]:
+                    video_enc_holder["ui"]["set_optical_mode"](cd_opt_on)
+            if nbsc_live_holder["ui"] is not None and "set_optical_mode" in nbsc_live_holder["ui"]:
+                nbsc_live_holder["ui"]["set_optical_mode"](cd_opt_on)
             evaluate_diagnostics(reveal_banner=reveal_diag)
 
         set_pref_card = make_gtk_subcard("AUTOMATION & WORKFLOW PREFERENCES")
@@ -10428,6 +10592,7 @@ def _run_gtk4_gui(
                 "set_volume_pct": lambda *_a: None,
                 "set_muted": lambda *_a: None,
                 "refresh_wavs": lambda *_a: None,
+                "set_optical_mode": lambda *_a: None,
                 "shutdown": lambda *_a: None,
             }
         nbsc_live_holder["ui"] = nbsc_live_ui

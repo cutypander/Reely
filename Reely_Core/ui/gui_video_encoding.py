@@ -212,6 +212,7 @@ except ImportError:
         return max(32, int(custom_w or 80)), max(24, int(custom_h or 60)), False
 
 from Reely_Core.core.empirical_limits import (
+    ALL_TAPE_TIER_ORDER,
     AUDIO_MUX_KEYS,
     AUDIO_MUX_LABELS,
     TAPE_TIER_ORDER,
@@ -260,6 +261,11 @@ from Reely_Core.core.video_crush import ImageAndFormatManager, VideoCrusher
 
 ENCODING_MODE_MAP: Dict[str, str] = dict(ENCODING_TARGET_MODES)
 FREEFORM_PRESET_SENTINEL = "-- Custom Freeform (Width / Height / FPS / Channels) --"
+
+
+def get_visible_tape_tiers(optical_mode: bool = False) -> Tuple[str, ...]:
+    """Return selectable encode tape/media tiers (`CD_AUDIO` visible only when Optical CD Mode is ON)."""
+    return ALL_TAPE_TIER_ORDER if bool(optical_mode) else TAPE_TIER_ORDER
 
 
 def _media_kind_tag(path: str) -> str:
@@ -570,7 +576,11 @@ def build_gtk4_video_encoding_page(
     cal_tier_key = normalize_tape_tier(init_prof.tape_type)
     saved_prefs, loaded_from_disk = load_nbsc_encode_prefs(app, fallback_tape_type=cal_tier_key)
 
+    init_opt_mode = bool(getattr(bridge, "settings", {}).get("cd_optical_mode", False))
+    init_visible_tiers = list(get_visible_tape_tiers(init_opt_mode))
     init_tier_key = normalize_tape_tier(saved_prefs.get("tape_type", cal_tier_key))
+    if init_tier_key not in init_visible_tiers:
+        init_tier_key = "type_ii"
     init_tier = get_tier_limits(init_tier_key)
     all_preset_objs = [NBSC_PRESETS[k] for k in PRESET_ORDER]
 
@@ -617,6 +627,8 @@ def build_gtk4_video_encoding_page(
     )
 
     state: Dict[str, Any] = {
+        "optical_mode": init_opt_mode,
+        "visible_tiers": init_visible_tiers,
         "tape_type": init_tier_key,
         "audio_mode": init_audio_mode,
         "preset_key": init_preset_key,
@@ -766,9 +778,9 @@ def build_gtk4_video_encoding_page(
     tier_row.set_halign(Gtk.Align.START)
     tier_row.append(Gtk.Label(label="Tape Type:"))
     tape_dd = Gtk.DropDown(
-        model=Gtk.StringList.new([TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER])
+        model=Gtk.StringList.new([TAPE_TIER_SHORT_LABELS[k] for k in state["visible_tiers"]])
     )
-    tape_dd.set_selected(TAPE_TIER_ORDER.index(init_tier_key))
+    tape_dd.set_selected(state["visible_tiers"].index(init_tier_key))
     tier_row.append(tape_dd)
 
     tier_row.append(Gtk.Label(label="Audio Mode:"))
@@ -1794,6 +1806,8 @@ def build_gtk4_video_encoding_page(
 
     def set_tape_type(tape_type: str) -> None:
         tk_key = normalize_tape_tier(tape_type)
+        if tk_key not in state["visible_tiers"]:
+            tk_key = "type_ii" if "type_ii" in state["visible_tiers"] else state["visible_tiers"][0]
         state["tape_type"] = tk_key
         tier = get_tier_limits(tk_key)
         if not state["bw_custom"]:
@@ -1802,7 +1816,7 @@ def build_gtk4_video_encoding_page(
             state["bw_high_hz"] = def_hi
         state["syncing"] = True
         try:
-            tape_dd.set_selected(TAPE_TIER_ORDER.index(tk_key))
+            tape_dd.set_selected(state["visible_tiers"].index(tk_key))
             hs_spin.set_range(4.0 if state["override"] else float(tier.min_hs_samples), 30.0)
             hs_spin.set_value(float(tier.default_hs_samples))
             porch_spin.set_range(2.0 if state["override"] else float(tier.min_porch_samples), 15.0)
@@ -1875,7 +1889,10 @@ def build_gtk4_video_encoding_page(
         _sync_bridge_override(bridge, state["override"])
         state["syncing"] = True
         try:
-            tape_dd.set_selected(TAPE_TIER_ORDER.index(state["tape_type"]))
+            cur_tiers = state["visible_tiers"]
+            if state["tape_type"] not in cur_tiers:
+                state["tape_type"] = "type_ii"
+            tape_dd.set_selected(cur_tiers.index(state["tape_type"]))
             nbsc_color_chk.set_active(bool(defs["color"]))
             autocrop_chk.set_active(bool(defs["auto_crop_black_bars"]))
             autorot_chk.set_active(bool(defs["auto_rotate_vertical"]))
@@ -1903,12 +1920,30 @@ def build_gtk4_video_encoding_page(
         if state["syncing"]:
             return
         idx = int(tape_dd.get_selected())
-        if 0 <= idx < len(TAPE_TIER_ORDER):
-            tk_key = TAPE_TIER_ORDER[idx]
+        tiers = state["visible_tiers"]
+        if 0 <= idx < len(tiers):
+            tk_key = tiers[idx]
             if tk_key == state["tape_type"]:
                 return
             set_tape_type(tk_key)
             set_status(f"Video Encoding Tape Type: {TAPE_TIER_SHORT_LABELS[state['tape_type']]}")
+
+    def set_optical_mode(enabled: bool) -> None:
+        new_opt = bool(enabled)
+        if bool(state["optical_mode"]) == new_opt:
+            return
+        state["optical_mode"] = new_opt
+        tiers = list(get_visible_tape_tiers(new_opt))
+        state["visible_tiers"] = tiers
+        if state["tape_type"] not in tiers:
+            set_tape_type("type_ii")
+        state["syncing"] = True
+        try:
+            tape_dd.set_model(Gtk.StringList.new([TAPE_TIER_SHORT_LABELS[k] for k in tiers]))
+            tape_dd.set_selected(tiers.index(state["tape_type"]))
+        finally:
+            state["syncing"] = False
+        _update_policy_ui(repopulate_models=True)
 
     def _on_preset_dd(*_a: Any) -> None:
         if state["syncing"]:
@@ -2114,8 +2149,8 @@ def build_gtk4_video_encoding_page(
             state["bw_high_hz"] = def_hi
         state["syncing"] = True
         try:
-            if tk_key in TAPE_TIER_ORDER:
-                tape_dd.set_selected(TAPE_TIER_ORDER.index(tk_key))
+            if tk_key in state["visible_tiers"]:
+                tape_dd.set_selected(state["visible_tiers"].index(tk_key))
             enc_m = getattr(prof, "encoding_target_mode", "hifi")
             if enc_m in nbsc_mode_keys:
                 nbsc_mode_dd.set_selected(nbsc_mode_keys.index(enc_m))
@@ -2373,6 +2408,7 @@ def build_gtk4_video_encoding_page(
     return {
         "refresh_media": refresh_media,
         "set_override": set_override,
+        "set_optical_mode": set_optical_mode,
         "set_tape_type": set_tape_type,
         "set_audio_mode": set_audio_mode,
         "set_preset": set_preset,
@@ -2480,7 +2516,11 @@ def build_tk_video_encoding_page(
     init_prof = CalibrationManager.load()
     cal_tier_key = normalize_tape_tier(init_prof.tape_type)
     saved_prefs, loaded_from_disk = load_nbsc_encode_prefs(app, fallback_tape_type=cal_tier_key)
+    init_opt_mode_tk = bool(getattr(bridge, "settings", {}).get("cd_optical_mode", False))
+    init_visible_tiers_tk = list(get_visible_tape_tiers(init_opt_mode_tk))
     init_tier_key = normalize_tape_tier(saved_prefs.get("tape_type", cal_tier_key))
+    if init_tier_key not in init_visible_tiers_tk:
+        init_tier_key = "type_ii"
     init_tier = get_tier_limits(init_tier_key)
     all_preset_objs = [NBSC_PRESETS[k] for k in PRESET_ORDER]
 
@@ -2497,6 +2537,8 @@ def build_tk_video_encoding_page(
         init_movie_res_tk = "auto"
 
     state: Dict[str, Any] = {
+        "optical_mode": init_opt_mode_tk,
+        "visible_tiers": init_visible_tiers_tk,
         "tape_type": init_tier_key,
         "audio_mode": str(saved_prefs.get("audio_mode", "vbi_video_first")),
         "preset_key": init_preset_key,
@@ -2615,8 +2657,8 @@ def build_tk_video_encoding_page(
     )
     src_list.pack(fill="x", pady=(0, 8))
 
-    tape_label_to_key = {TAPE_TIER_SHORT_LABELS[k]: k for k in TAPE_TIER_ORDER}
-    tape_key_to_label = {k: TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER}
+    tape_label_to_key = {TAPE_TIER_SHORT_LABELS[k]: k for k in ALL_TAPE_TIER_ORDER}
+    tape_key_to_label = {k: TAPE_TIER_SHORT_LABELS[k] for k in ALL_TAPE_TIER_ORDER}
     vbi_keys = tuple(item[0] for item in VBI_AUDIO_OPTIONS)
 
     row_tier = tk.Frame(src_box, bg=SUB_BG)
@@ -2625,8 +2667,8 @@ def build_tk_video_encoding_page(
     tape_var = tk.StringVar(value=tape_key_to_label[init_tier_key])
     tape_combo = ttk.Combobox(
         row_tier, textvariable=tape_var,
-        values=[TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER],
-        state="readonly", width=20,
+        values=[TAPE_TIER_SHORT_LABELS[k] for k in state["visible_tiers"]],
+        state="readonly", width=22,
     )
     tape_combo.pack(side="left", padx=(0, 14))
 
@@ -3238,6 +3280,8 @@ def build_tk_video_encoding_page(
 
     def set_tape_type(tape_type: str) -> None:
         tk_key = normalize_tape_tier(tape_type)
+        if tk_key not in state["visible_tiers"]:
+            tk_key = "type_ii" if "type_ii" in state["visible_tiers"] else state["visible_tiers"][0]
         state["tape_type"] = tk_key
         tier = get_tier_limits(tk_key)
         tape_var.set(tape_key_to_label[tk_key])
@@ -3400,10 +3444,25 @@ def build_tk_video_encoding_page(
 
     def _on_tk_tape_sel(_e: Any) -> None:
         tk_key = tape_label_to_key.get(tape_var.get())
-        if tk_key is None:
-            idx = _tk_combo_index(tape_combo, tape_var, [TAPE_TIER_SHORT_LABELS[k] for k in TAPE_TIER_ORDER])
-            tk_key = TAPE_TIER_ORDER[idx] if 0 <= idx < len(TAPE_TIER_ORDER) else "type_i"
+        tiers = state["visible_tiers"]
+        if tk_key is None or tk_key not in tiers:
+            idx = _tk_combo_index(tape_combo, tape_var, [TAPE_TIER_SHORT_LABELS[k] for k in tiers])
+            tk_key = tiers[idx] if 0 <= idx < len(tiers) else "type_i"
         set_tape_type(tk_key)
+
+    def set_optical_mode(enabled: bool) -> None:
+        new_opt = bool(enabled)
+        if bool(state["optical_mode"]) == new_opt:
+            return
+        state["optical_mode"] = new_opt
+        tiers = list(get_visible_tape_tiers(new_opt))
+        state["visible_tiers"] = tiers
+        tape_combo.configure(values=[TAPE_TIER_SHORT_LABELS[k] for k in tiers])
+        if state["tape_type"] not in tiers:
+            set_tape_type("type_ii")
+        else:
+            tape_var.set(tape_key_to_label[state["tape_type"]])
+            _update_policy_ui(repopulate=True)
 
     tape_combo.bind("<<ComboboxSelected>>", _on_tk_tape_sel)
     btn_mode_vbi.configure(command=lambda: set_audio_mode("vbi_video_first"))
@@ -3847,6 +3906,7 @@ def build_tk_video_encoding_page(
     return {
         "refresh_media": refresh_media,
         "set_override": set_override,
+        "set_optical_mode": set_optical_mode,
         "set_tape_type": set_tape_type,
         "set_audio_mode": set_audio_mode,
         "set_preset": set_preset,

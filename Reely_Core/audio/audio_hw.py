@@ -2714,6 +2714,7 @@ class AutoDecodeSquelchDaemon:
             enable_audio_output=True,
             initial_volume=init_vol,
             initial_muted=init_muted,
+            sample_rate=self.sample_rate,
         )
         preroll_inter: Optional[array.array] = None
         with self._lock:

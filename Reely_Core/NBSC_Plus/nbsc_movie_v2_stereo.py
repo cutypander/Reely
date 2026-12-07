@@ -43,6 +43,8 @@ from .nbsc_movie_v2 import (
     build_interleave_perm,
     build_movie_v2_leader_wave,
     build_movie_v2_stream_header,
+    ch_l_fdm_mtf_alpha,
+    compute_cdda_sector_pad_samples,
     decode_sketchy_header_wave,
     encode_modeswap_frame_wave,
     encode_sketchy_header_wave,
@@ -303,6 +305,7 @@ def encode_movie_v2_stereo_stream(
         return aud_q.pop(n_req)
 
     # Precomputed channel configs, bandpass filters, and sync templates for modes 1..6
+    is_cd_opt = bool(getattr(profile, "is_digital_optical", False) or int(getattr(profile, "profile_id", 0)) == 3)
     cfg_bb_split8 = stereo_baseband_cfg(c, luma_only=False)
     cfg_bb_luma = stereo_baseband_cfg(c, luma_only=True)
     cfg_chr = stereo_split_chroma_cfg(c)
@@ -317,7 +320,10 @@ def encode_movie_v2_stereo_stream(
 
     def _make_bp_ols() -> _OverlapSaveBlockFilter:
         return _OverlapSaveBlockFilter(
-            np_m, lambda s: sp_signal.sosfiltfilt(sos_bp, s), core_size=65536, halo_size=8192
+            np_m,
+            (lambda s: np_m.asarray(s, dtype=np_m.float64).copy()) if is_cd_opt else (lambda s: sp_signal.sosfiltfilt(sos_bp, s)),
+            core_size=65536,
+            halo_size=8192,
         )
 
     def _make_fdm_enc() -> _MovieFDMEncoderStream:
@@ -336,6 +342,8 @@ def encode_movie_v2_stereo_stream(
     fdm_enc: Optional[_MovieFDMEncoderStream] = None
 
     def _bp_filter_slot(w: Any) -> Any:
+        if is_cd_opt:
+            return w
         if len(w) >= 32:
             return sp_signal.sosfiltfilt(sos_bb_lp, w)
         return w
@@ -911,6 +919,11 @@ def encode_movie_v2_stereo_stream(
 
         # Clean trailing zero guard frame + EOF fade
         _flush_active_mode(is_eof=True)
+        if bool(getattr(profile, "is_digital_optical", False) or int(profile.profile_id) == 3):
+            pad_sec = compute_cdda_sector_pad_samples(written_samples)
+            if pad_sec > 0:
+                z_pad = np_m.zeros(pad_sec, dtype=np_m.float64)
+                _write_stereo_pair(z_pad, z_pad, eof_fade=False)
 
     eff_mean_fps = (
         float(frames_encoded) * float(c.sr) / float(max(1, emitted_vid_samples))
@@ -936,6 +949,8 @@ def encode_movie_v2_stereo_stream(
         "frames_encoded": int(frames_encoded),
         "emitted_vid_samples": int(emitted_vid_samples),
         "written_samples": int(written_samples),
+        "sample_rate": int(c.sr),
+        "sector_aligned": bool(written_samples % 588 == 0),
         "fdm_start_sample": int(fdm_start),
         "audio_leadin_samples": int(leadin_n),
         "fdm_gain_aud": float(fdm_gain_aud),
@@ -1558,6 +1573,7 @@ class NBSCMovieV2StereoStreamDecoder:
             "band_tx_mask": (1 << c.grid_rows) - 1,
             "tx_lines_count": int(len(field_rows)),
             "field_samples_actual": int(n_exp),
+            "sample_rate": int(self.sr),
             "transport_mode": int(self.mid),
             "channels": 2,
             "variable_fps": True,
@@ -2112,6 +2128,7 @@ class NBSCMovieV2StereoStreamDecoder:
                     "header_crc_ok": True,
                     "loss_of_lock": False,
                     "field_samples_actual": int(sw_slot),
+                    "sample_rate": int(self.sr),
                     "tx_lines_count": 0,
                     "interlace_step": 0,
                     "transport_mode": to_m,
@@ -2308,14 +2325,15 @@ class NBSCMovieV2StereoStreamDecoder:
                     if abs(dx_best) >= 0.08 and errs_lr[int(np.argmin(errs_lr))] < errs_lr[10]:
                         for rl_k, (pl_b, yl_v) in list(y_l_rows.items()):
                             y_l_rows[rl_k] = (pl_b, np.clip(np.interp(xp_lr - dx_best, xp_lr, yl_v), 0.0, 1.0))
-            if y_l_rows:
+            mtf_alpha = ch_l_fdm_mtf_alpha(self.profile)
+            if y_l_rows and mtf_alpha > 0.0:
                 # Match Ch L FDM horizontal MTF toward Ch R baseband without boosting flat noise
                 for rl_k, (pl_b, yl_v) in list(y_l_rows.items()):
                     if len(yl_v) >= 6:
                         lap_l = 0.5 * (yl_v[:-2] + yl_v[2:]) - yl_v[1:-1]
                         yl_s = yl_v.copy()
                         yl_s[1:-1] = np.clip(
-                            yl_v[1:-1] - 0.16 * np.where(np.abs(lap_l) > 0.012, lap_l, 0.0),
+                            yl_v[1:-1] - mtf_alpha * np.where(np.abs(lap_l) > 0.012, lap_l, 0.0),
                             0.0,
                             1.0,
                         )
@@ -2563,6 +2581,7 @@ class NBSCMovieV2StereoStreamDecoder:
             "band_tx_mask": int(band_tx_mask),
             "tx_lines_count": int(n_tx),
             "field_samples_actual": int(slot_len),
+            "sample_rate": int(self.sr),
             "transport_mode": int(self.mid),
             "channels": 2,
             "variable_fps": True,
@@ -2895,6 +2914,7 @@ class NBSCMovieV2StereoStreamDecoder:
             "movie_mode_v2": True,
             "profile_name": self.profile.name,
             "profile_id": int(self.profile.profile_id),
+            "sample_rate": int(self.sr),
             "weave_pattern": int(self.weave_pattern),
             "transport_mode": int(self.mid),
             "transport_name": self.transport_spec.name,

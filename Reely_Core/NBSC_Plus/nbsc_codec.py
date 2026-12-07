@@ -811,7 +811,8 @@ class _MovieFDMEncoderStream:
         h_lo = np_mod.where(r_lo, 0.5 * (1.0 - np_mod.cos(math.pi * (freqs - 45.0) / 30.0)), h_lo)
         vhi = max(5500.0, float(self.vbb_hi_hz))
         h_hi = 1.0 / (1.0 + (freqs / vhi) ** 6)
-        f_usb_max = max(5500.0, 22800.0 - float(self.pilot_hz))
+        rf_nyq_max = min(22800.0, 0.95 * 0.5 * float(self.sr))
+        f_usb_max = max(5500.0, rf_nyq_max - float(self.pilot_hz))
         h_nyq = np_mod.where(
             freqs <= (f_usb_max - 1200.0),
             1.0,
@@ -1953,7 +1954,8 @@ class NBSCVideoCodec:
             h_v2 = int(hdr_v2.get("height", 120))
             fps_v2 = float(res_v2.get("fps", 4.853))
             written_v2 = int(res_v2.get("written_samples", 0))
-            dur_v2 = round(float(written_v2) / float(cls.SAMPLE_RATE), 3)
+            eff_sr_v2 = int(res_v2.get("sample_rate", prof_v2.codec_cfg.sr))
+            dur_v2 = round(float(written_v2) / float(max(1, eff_sr_v2)), 3)
             out_v2: Dict[str, Any] = {
                 "wav_path": output_wav_path,
                 "output_wav_path": output_wav_path,
@@ -1994,6 +1996,8 @@ class NBSCVideoCodec:
                 "effective_fps": float(res_v2.get("effective_fps", res_v2.get("effective_mean_fps", fps_v2))),
                 "frames_encoded": int(res_v2.get("frames_encoded", 0)),
                 "written_samples": written_v2,
+                "sample_rate": eff_sr_v2,
+                "sector_aligned": bool(res_v2.get("sector_aligned", written_v2 % 588 == 0)),
                 "duration_sec": dur_v2,
                 "stream_header": hdr_v2,
             }
@@ -4029,16 +4033,18 @@ class NBSCVideoCodec:
 
                 max_pos_db = max((float(v) for _f, v in de_pts if float(v) > 0.0), default=0.0)
                 cal_scale = min(1.0, 0.90 / (10.0 ** (max_pos_db / 20.0)))
-                sos_dm_hp = (
-                    sp_signal.butter(2, 160.0, btype="highpass", fs=cls.SAMPLE_RATE, output="sos")
-                    if demuffle_eq
-                    else None
-                )
-                sos_dm_hs = (
-                    sp_signal.butter(1, 2200.0, btype="highpass", fs=cls.SAMPLE_RATE, output="sos")
-                    if demuffle_eq
-                    else None
-                )
+                dm_sos_cache: Dict[int, Tuple[Any, Any]] = {}
+
+                def _get_dm_sos(sr_val: int) -> Tuple[Any, Any]:
+                    sr_i = max(8000, int(sr_val))
+                    pair = dm_sos_cache.get(sr_i)
+                    if pair is None:
+                        pair = (
+                            sp_signal.butter(2, 160.0, btype="highpass", fs=float(sr_i), output="sos"),
+                            sp_signal.butter(1, 2200.0, btype="highpass", fs=float(sr_i), output="sos"),
+                        )
+                        dm_sos_cache[sr_i] = pair
+                    return pair
 
                 def _pre_eq(sig_arr: Any, sr_val: int) -> Any:
                     y = sig_arr
@@ -4046,7 +4052,8 @@ class NBSCVideoCodec:
                         y = apply_eq_curve_numpy(
                             y, sr_val, de_pts, hpf_hz=hpf_cut, normalize_peak=False
                         ) * cal_scale
-                    if demuffle_eq and sos_dm_hp is not None and sos_dm_hs is not None:
+                    if demuffle_eq:
+                        sos_dm_hp, sos_dm_hs = _get_dm_sos(sr_val)
                         x_hp = sp_signal.sosfiltfilt(sos_dm_hp, y)
                         y = (x_hp + 1.2 * sp_signal.sosfiltfilt(sos_dm_hs, x_hp)) * 0.68
                     return y
@@ -4113,11 +4120,12 @@ class NBSCVideoCodec:
                 )
             if vid_proc.stdin is not None:
                 if is_vfps_stream:
+                    fr_sr = max(1, int(meta_d.get("sample_rate", cls.SAMPLE_RATE)))
                     n_s = (len(fr.audio_pcm_48k) // 2) if fr.audio_pcm_48k else int(meta_d.get("field_samples_actual", 0))
                     if n_s <= 0:
-                        n_s = max(1, int(round(float(cls.SAMPLE_RATE) / max(0.25, float(fr.fps)))))
+                        n_s = max(1, int(round(float(fr_sr) / max(0.25, float(fr.fps)))))
                     vfps_cum_aud_samps += int(n_s)
-                    target_cfr = int(round((float(vfps_cum_aud_samps) / float(cls.SAMPLE_RATE)) * vfps_cfr))
+                    target_cfr = int(round((float(vfps_cum_aud_samps) / float(fr_sr)) * vfps_cfr))
                     if vfps_written == 0:
                         target_cfr = max(1, target_cfr)
                     n_rep = max(0, target_cfr - vfps_written)
@@ -4128,13 +4136,14 @@ class NBSCVideoCodec:
                     vid_proc.stdin.write(rgb)
 
             if fr.audio_pcm_48k:
+                fr_sr_w = max(1, int(meta_d.get("sample_rate", cls.SAMPLE_RATE)))
                 if tmp_aud_wf is None:
                     fd_a, tmp_aud_wav = tempfile.mkstemp(prefix="nbsc_dec_aud_", suffix=".wav")
                     os.close(fd_a)
                     tmp_aud_wf = wave.open(tmp_aud_wav, "wb")
                     tmp_aud_wf.setnchannels(1)
                     tmp_aud_wf.setsampwidth(2)
-                    tmp_aud_wf.setframerate(cls.SAMPLE_RATE)
+                    tmp_aud_wf.setframerate(fr_sr_w)
                 tmp_aud_wf.writeframes(fr.audio_pcm_48k)
                 has_inline_audio = True
 
@@ -4189,7 +4198,8 @@ class NBSCVideoCodec:
                     raise RuntimeError(f"ffmpeg failed writing decoded NBSC MP4: {err_txt}")
 
             n_frames_dec = int(stats.get("frames_decoded", 0))
-            mux_fps = hdr_obj.exact_playback_fps(cls.SAMPLE_RATE) if hdr_obj.has_audio else hdr_obj.fps
+            eff_out_sr = max(1, int(stats.get("sample_rate", cls.SAMPLE_RATE)))
+            mux_fps = hdr_obj.exact_playback_fps(eff_out_sr) if hdr_obj.has_audio else hdr_obj.fps
             has_final_audio = has_inline_audio
 
             # Offline zero-phase Channel-Split Track R conditioning when SciPy is available
@@ -4201,7 +4211,7 @@ class NBSCVideoCodec:
             ):
                 target_aud_samples = max(
                     1,
-                    int(round((float(n_frames_dec) / max(0.25, mux_fps)) * float(cls.SAMPLE_RATE))),
+                    int(round((float(n_frames_dec) / max(0.25, mux_fps)) * float(eff_out_sr))),
                 )
                 a0_s = max(0, int(stats.get("split_a0_48k", stats.get("data_start_48k", 0))))
                 a1_s = int(stats.get("split_a1_48k", 0))
@@ -4269,7 +4279,7 @@ class NBSCVideoCodec:
                 "effective_fps": (
                     round(
                         float(n_frames_dec)
-                        / max(1e-3, float(vfps_cum_aud_samps) / float(cls.SAMPLE_RATE)),
+                        / max(1e-3, float(vfps_cum_aud_samps) / float(eff_out_sr)),
                         3,
                     )
                     if (is_vfps_stream and vfps_cum_aud_samps > 0)

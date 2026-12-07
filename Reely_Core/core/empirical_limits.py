@@ -24,11 +24,19 @@ TAPE_TIER_ORDER: Tuple[str, ...] = (
     "worn_portable",
 )
 
+OPTICAL_TIER_KEY: str = "cd_audio"
+
+ALL_TAPE_TIER_ORDER: Tuple[str, ...] = (
+    *TAPE_TIER_ORDER,
+    OPTICAL_TIER_KEY,
+)
+
 TAPE_TIER_LABELS: Dict[str, str] = {
     "type_i": "Type I Ferric (Normal Bias)",
     "type_ii": "Type II Chrome (CrO2 / High Bias)",
     "type_iv": "Type IV Metal (Max Bandwidth)",
     "worn_portable": "Worn Portable (6.8 kHz Floor)",
+    "cd_audio": "CD_AUDIO (44.1 kHz Red Book Optical)",
 }
 
 TAPE_TIER_SHORT_LABELS: Dict[str, str] = {
@@ -36,6 +44,7 @@ TAPE_TIER_SHORT_LABELS: Dict[str, str] = {
     "type_ii": "Type II Chrome",
     "type_iv": "Type IV Metal",
     "worn_portable": "Worn Portable",
+    "cd_audio": "CD_AUDIO (44.1 kHz)",
 }
 
 AUDIO_MUX_MODES: Tuple[Tuple[str, str], ...] = (
@@ -141,6 +150,36 @@ class TapeTierLimits:
     default_encoding_mode: str
 
 
+_CD_AUDIO_TIER_LIMITS = TapeTierLimits(
+    tier_key="cd_audio",
+    label="CD_AUDIO (44.1 kHz Red Book Optical)",
+    short_label="CD_AUDIO (44.1 kHz)",
+    databank_profile="redbook_cdda_44k1",
+    head_lp_hz=19500.0,
+    snr_db=90.0,
+    emp_hs_floor=4,
+    emp_porch_floor=2,
+    emp_vs_floor=48,
+    max_fps=30.0,
+    max_res_15fps_stereo=(160, 120),
+    max_res_15fps_mono=(160, 120),
+    max_res_30fps_stereo=(160, 120),
+    max_res_30fps_mono=(128, 96),
+    max_res_channel_split=(160, 120),
+    max_res_slow_scan=(320, 240),
+    allow_stereo_video=True,
+    min_hs_samples=4,
+    default_hs_samples=8,
+    min_porch_samples=2,
+    default_porch_samples=4,
+    min_vs_samples=64,
+    max_vbi_kbps=48,
+    default_vbi_key="adpcm_8k",
+    vbi_max_hz=8000,
+    audio_cap_db=-10.0,
+    default_encoding_mode="hifi",
+)
+
 _LIMITS_CACHE: Optional[Dict[str, TapeTierLimits]] = None
 _DATABANK_STATUS: Dict[str, Any] = {
     "loaded_from_databank": False,
@@ -164,6 +203,8 @@ def normalize_tape_tier(tape_type: Optional[str]) -> str:
     k = str(tape_type).strip().lower()
     if k in TAPE_TIER_LABELS:
         return k
+    if "cd_audio" in k or "cd-da" in k or "cdda" in k or "optical" in k:
+        return "cd_audio"
     if "worn" in k or "tcm" in k:
         return "worn_portable"
     if "iv" in k or "metal" in k:
@@ -380,8 +421,11 @@ def load_empirical_limits(force_reload: bool = False) -> Dict[str, TapeTierLimit
 
 def get_tier_limits(tape_type: Optional[str]) -> TapeTierLimits:
     """Return the cached `TapeTierLimits` for `tape_type`."""
+    tk = normalize_tape_tier(tape_type)
+    if tk == OPTICAL_TIER_KEY:
+        return _CD_AUDIO_TIER_LIMITS
     limits = load_empirical_limits()
-    return limits[normalize_tape_tier(tape_type)]
+    return limits[tk]
 
 
 def _preset_field(preset: Any, name: str, default: Any = None) -> Any:
@@ -637,6 +681,12 @@ def recommended_phase_policy(tape_type: Optional[str]) -> Dict[str, Any]:
             "vbi_mod_mode": "fsk",
             "vbi_kbps": 0.6,
         },
+        "cd_audio": {
+            "tbc_tier": "tier2_frac_phase",
+            "pal_chroma_alt": True,
+            "vbi_mod_mode": "dqpsk",
+            "vbi_kbps": 2.4,
+        },
     }
     policy = dict(defaults.get(tier_key, defaults["type_ii"]))
     p_json = os.path.join(DATABANK_DIR, "phase_control", "phase_control_limits.json")
@@ -658,6 +708,7 @@ TAPE_TIER_DEFAULT_BANDWIDTH_HZ: Dict[str, Tuple[float, float]] = {
     "type_ii": (35.0, 14500.0),
     "type_iv": (35.0, 15800.0),
     "worn_portable": (60.0, 6800.0),
+    "cd_audio": (20.0, 19500.0),
 }
 
 

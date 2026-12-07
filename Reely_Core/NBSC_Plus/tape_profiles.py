@@ -10,6 +10,9 @@ from typing import Dict, Tuple
 from .crt_recon import CRTReconConfig
 
 DEFAULT_SR = 48000
+CDDA_SAMPLE_RATE = 44100
+CDDA_SECTOR_SAMPLES = 588
+CDDA_SECTOR_BYTES = 2352
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,7 @@ class TapeProfile:
     channel_spec: TapeChannelSpec
     codec_cfg: SketchyPackingConfig
     crt_cfg: CRTReconConfig
+    is_digital_optical: bool = False
 
     @property
     def native_fps(self) -> float:
@@ -239,16 +243,62 @@ TYPE_IV_METAL = TapeProfile(
     crt_cfg=CRTReconConfig(grid_cols=8, grid_rows=12),
 )
 
+CD_AUDIO = TapeProfile(
+    profile_id=3,
+    name="CD_AUDIO",
+    reely_tier_key="cd_audio",
+    label="CD_AUDIO (44.1 kHz | 19.5 kHz Flat)",
+    tape_type="Red Book CD-DA (44.1 kHz PCM)",
+    channel_spec=TapeChannelSpec(
+        lp_hz=19500.0,
+        snr_db=90.0,
+        saturation_drive=1.0,
+        speed_err=0.0,
+        wow_depth=0.0,
+        flutter_depth=0.0,
+    ),
+    codec_cfg=SketchyPackingConfig(
+        sr=CDDA_SAMPLE_RATE,
+        disp_w=160,
+        tx_w=80,
+        height=120,
+        interlace=2,
+        hs=8,
+        porch=4,
+        act_y=54,
+        cw_half=8,
+        act_c=8,
+        vs_samples=72,
+        hdr_spb=3,
+        hdr_guard=10,
+        pilot_hz=4000.0,
+        audio_lp_hz=3400.0,
+        vbb_hi_hz=10500.0,
+        channel_lp_hz=19500.0,
+        interleave_stride=19,
+        doc_span_ratio=0.76,
+        doc_burst_edge_dilate=True,
+        doc_edge_neighbor_ratio=0.90,
+    ),
+    crt_cfg=CRTReconConfig(grid_cols=8, grid_rows=12),
+    is_digital_optical=True,
+)
+
 PROFILE_ORDER: Tuple[str, ...] = (
     "TYPE_I_FERRIC",
     "TYPE_II_CHROME",
     "TYPE_IV_METAL",
 )
 
+OPTICAL_PROFILE_ORDER: Tuple[str, ...] = ("CD_AUDIO",)
+
+ALL_PROFILE_ORDER: Tuple[str, ...] = (*PROFILE_ORDER, "CD_AUDIO")
+
 TAPE_PROFILES: Dict[str, TapeProfile] = {
     "TYPE_I_FERRIC": TYPE_I_FERRIC,
     "TYPE_II_CHROME": TYPE_II_CHROME,
     "TYPE_IV_METAL": TYPE_IV_METAL,
+    "CD_AUDIO": CD_AUDIO,
 }
 
 PROFILE_ID_TO_NAME: Dict[int, str] = {
@@ -260,6 +310,10 @@ REELY_TIER_TO_PROFILE_NAME: Dict[str, str] = {
     "worn_portable": "TYPE_I_FERRIC",
     "type_ii": "TYPE_II_CHROME",
     "type_iv": "TYPE_IV_METAL",
+    "cd_audio": "CD_AUDIO",
+    "cd-da": "CD_AUDIO",
+    "cdda": "CD_AUDIO",
+    "optical": "CD_AUDIO",
 }
 
 
@@ -296,4 +350,5 @@ def profile_with_grid(profile: TapeProfile, grid_cols: int, grid_rows: int) -> T
         profile,
         codec_cfg=replace(profile.codec_cfg, grid_cols=gc, grid_rows=gr),
         crt_cfg=replace(profile.crt_cfg, grid_cols=gc, grid_rows=gr),
+        is_digital_optical=profile.is_digital_optical,
     )
