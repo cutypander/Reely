@@ -45,6 +45,7 @@ from .nbsc_movie_v2 import (
     build_movie_v2_stream_header,
     ch_l_fdm_mtf_alpha,
     compute_cdda_sector_pad_samples,
+    compute_movie_v2_scrub_slot,
     decode_sketchy_header_wave,
     encode_modeswap_frame_wave,
     encode_sketchy_header_wave,
@@ -2184,7 +2185,7 @@ class NBSCMovieV2StereoStreamDecoder:
             scene_cut = (f_seq == 0) or relock_cut
             frame_mode = 2 if not scene_cut else 0
             weave_flag = 0 if (scene_cut or self.weave_pattern == MOVIE_V2_WEAVE_PROGRESSIVE) else 1
-            scrub_slot = f_seq % max(1, c.scrub_bands)
+            scrub_slot = compute_movie_v2_scrub_slot(f_seq, c.scrub_bands, c.interlace)
             interlace_step = int(c.interlace)
             band_tx_mask = (1 << c.grid_rows) - 1
             tx_rows = list(range(fi, c.height, c.interlace))
@@ -2831,7 +2832,7 @@ class NBSCMovieV2StereoStreamDecoder:
                 coh = abs(self._xtalk_z) / math.sqrt(max(1e-12, self._xtalk_p))
                 re_z = float(np.real(self._xtalk_z))
                 im_z = abs(float(np.imag(self._xtalk_z)))
-                if self._xtalk_n >= 6 and coh >= 0.45 and 0.012 <= re_z <= 0.12 and im_z <= 0.40 * re_z:
+                if self._xtalk_n >= 6 and coh >= 0.38 and 0.012 <= re_z <= 0.12 and im_z <= 0.40 * re_z:
                     self._xtalk_alpha = re_z
                 else:
                     self._xtalk_alpha = 0.80 * self._xtalk_alpha if self._xtalk_alpha >= 0.008 else 0.0

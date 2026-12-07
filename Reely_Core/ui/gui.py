@@ -117,10 +117,18 @@ try:
         format_honest_nbsc_stem,
         format_vault_display_label,
         is_cassette_audio_file,
+        normalize_fps_boost_method,
         parse_vault_filename,
         resolve_decoder_hints_from_tags,
     )
 except ImportError:
+    def normalize_fps_boost_method(
+        method: Optional[str],
+        *,
+        auto_director: bool = False,
+    ) -> str:
+        return "auto" if auto_director else str(method or "").strip().lower()
+
     def format_honest_nbsc_stem(
         stem: str,
         *,
@@ -128,6 +136,7 @@ except ImportError:
         height: int,
         fps: float,
         channels: int,
+        **_kwargs: Any,
     ) -> str:
         bn_s = os.path.basename(str(stem or "")).strip()
         root_s, ext_s = os.path.splitext(bn_s)
@@ -1561,10 +1570,6 @@ class CassetteGUIBridge:
             os.makedirs(out_dir, exist_ok=True)
             stem = os.path.splitext(os.path.basename(video_path))[0]
             preset_obj = get_preset(preset)
-            init_w = int(custom_width) if custom_width is not None else int(preset_obj.width)
-            init_h = int(custom_height) if custom_height is not None else int(preset_obj.height)
-            init_fps = float(target_fps) if target_fps is not None else float(preset_obj.fps)
-            init_ch = int(channels) if channels is not None else int(preset_obj.channels)
             is_movie = bool(movie_mode)
             is_movie_v2 = bool(movie_mode_v2)
             eff_mv2_transport = str(movie_v2_transport or "mono_base").strip().lower()
@@ -1572,7 +1577,20 @@ class CassetteGUIBridge:
             eff_movie_ch2 = bool(is_movie and (not is_movie_v2) and movie_detail_ch2)
             eff_audio_mode = "vbi_video_first" if is_movie_any else audio_mode
             mv2_ch = 2 if eff_mv2_transport.startswith("stereo_") else 1
+            init_ch = int(channels) if channels is not None else int(preset_obj.channels)
             eff_ch = mv2_ch if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
+            if is_movie_v2:
+                from Reely_Core.NBSC_Plus.tape_profiles import get_tape_profile
+
+                _mv2_tier = str(tape_type or ("worn_portable" if encoding_mode == "worn_deck" else "type_i")).strip()
+                _mv2_prof = get_tape_profile(_mv2_tier)
+                init_w = int(_mv2_prof.codec_cfg.disp_w)
+                init_h = int(_mv2_prof.codec_cfg.height)
+                init_fps = float(_mv2_prof.native_fps)
+            else:
+                init_w = int(custom_width) if custom_width is not None else int(preset_obj.width)
+                init_h = int(custom_height) if custom_height is not None else int(preset_obj.height)
+                init_fps = float(target_fps) if target_fps is not None else float(preset_obj.fps)
             init_stem = format_honest_nbsc_stem(
                 stem,
                 width=(init_w * 2) if (is_movie and not is_movie_v2) else init_w,
@@ -1638,7 +1656,17 @@ class CassetteGUIBridge:
             real_w = int(meta.get("width", init_w))
             real_out_w = int(meta.get("output_width", (real_w * 2) if (is_movie and not is_movie_v2) else real_w))
             real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie_any else meta.get("height", init_h))
-            real_fps = float(meta.get("fps", init_fps))
+            base_fps_val = float(meta.get("fps", init_fps))
+            is_vfr = bool(meta.get("variable_fps", False))
+            real_fps = float(meta.get("effective_fps", base_fps_val)) if is_vfr else base_fps_val
+            boost_code = (
+                normalize_fps_boost_method(
+                    meta.get("movie_v2_transport_name"),
+                    auto_director=bool(meta.get("auto_director", False)),
+                )
+                if is_vfr
+                else ""
+            )
             real_ch = int(meta.get("channels", eff_ch))
             adj_stem = format_honest_nbsc_stem(
                 stem,
@@ -1647,6 +1675,9 @@ class CassetteGUIBridge:
                 fps=real_fps,
                 channels=real_ch,
                 movie_mode=is_movie_any,
+                variable_fps=is_vfr,
+                base_fps=(base_fps_val if is_vfr else None),
+                fps_boost_method=(boost_code or None),
             )
             adj_name = build_nbsc_vault_filename(
                 adj_stem,
@@ -1655,6 +1686,9 @@ class CassetteGUIBridge:
                 channels=real_ch,
                 audio_mode=eff_audio_mode,
                 sim_profile=tape_sim_profile,
+                variable_fps=is_vfr,
+                base_fps=(base_fps_val if is_vfr else None),
+                fps_boost_method=(boost_code or None),
             )
             adj_wav = os.path.join(out_dir, adj_name)
             if adj_wav != out_wav and os.path.isfile(out_wav):
@@ -1677,9 +1711,20 @@ class CassetteGUIBridge:
                 if meta.get("fps_clamped")
                 else ""
             )
+            if is_vfr:
+                pct_inc = (
+                    int(round((real_fps / max(0.01, base_fps_val) - 1.0) * 100.0))
+                    if real_fps > base_fps_val
+                    else 0
+                )
+                boost_lbl = boost_code or "vfr"
+                fps_summary = f"VFR {real_fps:.2f} FPS ({boost_lbl}, base {base_fps_val:.2f} FPS, +{pct_inc}%)"
+            else:
+                fps_summary = f"{base_fps_val:g} FPS{clamp_note}"
+            dim_label = f"{real_w}x{real_h} -> 480x360 CRT" if is_movie_v2 else f"{real_w}x{real_h}"
             print(
                 f"[+] NBSC+ Vault written: {out_wav}\n"
-                f"    Format: {meta['preset_label']} | Mode={encoding_mode} | {meta['width']}x{meta['height']} @ {meta['fps']} FPS{clamp_note}"
+                f"    Format: {meta['preset_label']} | Mode={encoding_mode} | {dim_label} @ {fps_summary}"
                 f"{rot_tag}{crop_tag} | Int={meta.get('interlace', 1)}:1 Ch={meta.get('channels', 1)} | "
                 f"BW={meta.get('bw_low_hz', 35.0):.0f}–{meta.get('bw_high_hz', 14500.0):.0f} Hz | "
                 f"Sync hs={meta.get('hs_samples')} porch={meta.get('porch_samples')} | "
@@ -1706,7 +1751,7 @@ class CassetteGUIBridge:
             log_fields = {
                 "Source Media": os.path.basename(video_path),
                 "NBSC Vault File": os.path.basename(out_wav),
-                "Dimensions": f"{meta['width']}x{meta['height']} @ {meta['fps']}fps",
+                "Dimensions": f"{dim_label} @ {fps_summary}",
                 "Bandwidth": f"{meta.get('bw_low_hz', 35.0):.0f}-{meta.get('bw_high_hz', 14500.0):.0f} Hz",
                 "Encoding Mode": encoding_mode,
                 "Tape Type": meta.get("tape_type") or "default",
@@ -1723,7 +1768,7 @@ class CassetteGUIBridge:
             self.app.logger.log("NBSC_ENCODE_GUI", "SUCCESS", log_fields)
             self.refresh_cb()
             self.status_cb(
-                f"NBSC+ encoded ({meta['width']}x{meta['height']} @ {meta['fps']:g} fps): {os.path.basename(out_wav)}"
+                f"NBSC+ encoded ({dim_label} @ {fps_summary}): {os.path.basename(out_wav)}"
             )
 
         self.run_in_background(task, activity_label="Encoding NBSC+ Video WAV...")

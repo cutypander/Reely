@@ -28,6 +28,9 @@ _TIER_TO_CODE: Dict[str, str] = {
     "type_ii": "t2",
     "type_iv": "t4",
     "worn_portable": "worn",
+    "cd_audio": "cd",
+    "cd": "cd",
+    "cdda": "cd",
 }
 
 _CODE_TO_TIER: Dict[str, Optional[str]] = {
@@ -45,6 +48,10 @@ _CODE_TO_TIER: Dict[str, Optional[str]] = {
     "metal": "type_iv",
     "worn": "worn_portable",
     "worn_portable": "worn_portable",
+    "cd": "cd_audio",
+    "cd_audio": "cd_audio",
+    "cdda": "cd_audio",
+    "cd44": "cd_audio",
     "hifi": None,
 }
 
@@ -53,7 +60,37 @@ _TIER_BADGES: Dict[str, str] = {
     "t2": "T2 Chrome",
     "t4": "T4 Metal",
     "worn": "Worn Portable",
+    "cd": "CD Audio 44.1k",
     "hifi": "HiFi",
+}
+
+_BOOST_METHOD_TO_CODE: Dict[str, str] = {
+    "auto": "auto",
+    "mono_auto": "auto",
+    "stereo_auto": "auto",
+    "dirtyrow": "dirtyrow",
+    "dirty_row": "dirtyrow",
+    "mono_dirty_row": "dirtyrow",
+    "burst31": "burst31",
+    "burst_3_1": "burst31",
+    "mono_burst_3_1": "burst31",
+    "pingpong": "pingpong",
+    "stereo_pingpong": "pingpong",
+    "splityc": "splityc",
+    "split_yc": "splityc",
+    "stereo_split_yc": "splityc",
+    "parallel": "parallel",
+    "parallel_lr": "parallel",
+    "stereo_parallel_lr": "parallel",
+}
+
+_BOOST_METHOD_BADGES: Dict[str, str] = {
+    "auto": "Auto-Director",
+    "dirtyrow": "Dirty-Row",
+    "burst31": "3:1 Burst",
+    "pingpong": "Ping-Pong",
+    "splityc": "Split Y/C",
+    "parallel": "Parallel L/R",
 }
 
 _AUDIO_TO_CODE: Dict[str, str] = {
@@ -76,17 +113,20 @@ _AUDIO_BADGES: Dict[str, str] = {
 }
 
 _FPS_RE = re.compile(r"^(\d+(?:\.\d+)?)fps$", re.IGNORECASE)
+_VFR_FPS_RE = re.compile(r"^vfr(\d+(?:\.\d+)?)fps$", re.IGNORECASE)
+_BASE_FPS_RE = re.compile(r"^base(\d+(?:\.\d+)?)fps$", re.IGNORECASE)
+_FPS_DEC_PREFIX_RE = re.compile(r"^(?:vfr|base)?\d+$", re.IGNORECASE)
 _FPS_DEC_SUFFIX_RE = re.compile(r"^\d+fps$", re.IGNORECASE)
 
 
 def _split_vault_tokens(raw_tail: str) -> List[str]:
-    """Split vault suffix tokens on `.`, keeping fractional FPS like `3.64fps` intact."""
+    """Split vault suffix tokens on `.`, keeping fractional FPS like `3.64fps` or `vfr25.4fps` intact."""
     parts = [t for t in raw_tail.lstrip(".").split(".") if t]
     tokens: List[str] = []
     i = 0
     while i < len(parts):
         part = parts[i]
-        if part.isdigit() and i + 1 < len(parts) and _FPS_DEC_SUFFIX_RE.match(parts[i + 1]):
+        if _FPS_DEC_PREFIX_RE.match(part) and i + 1 < len(parts) and _FPS_DEC_SUFFIX_RE.match(parts[i + 1]):
             tokens.append(f"{part}.{parts[i + 1]}")
             i += 2
         else:
@@ -113,6 +153,10 @@ class VaultTagInfo:
     audio_mode_badge: str = ""
     extra_tokens: Tuple[str, ...] = ()
     badges: Tuple[str, ...] = ()
+    variable_fps: bool = False
+    base_fps: Optional[float] = None
+    fps_boost_method: str = ""
+    fps_boost_badge: str = ""
 
 
 def is_nbsc_vault_file(path_or_name: str) -> bool:
@@ -167,6 +211,18 @@ def _normalize_audio_code(audio_mode: Optional[str]) -> str:
     return _AUDIO_TO_CODE.get(key, "vbi")
 
 
+def normalize_fps_boost_method(
+    method: Optional[str],
+    *,
+    auto_director: bool = False,
+) -> str:
+    """Normalize an FPS-boosting Movie Mode v2 method name into a compact vault token."""
+    if auto_director:
+        return "auto"
+    key = str(method or "").strip().lower()
+    return _BOOST_METHOD_TO_CODE.get(key, "")
+
+
 def format_honest_nbsc_stem(
     stem: str,
     *,
@@ -175,17 +231,30 @@ def format_honest_nbsc_stem(
     fps: float,
     channels: int,
     movie_mode: bool = False,
+    variable_fps: bool = False,
+    base_fps: Optional[float] = None,
+    fps_boost_method: Optional[str] = None,
 ) -> str:
     """
-    Build an honest base stem `<clean_stem>_<W>x<H>_<actual_fps>fps_<mono|stereo>[_movie]`
-    using the true encoded resolution, achievable frame rate, and channel count
-    (never misleading `30s`/`30m` preset names).
+    Build an honest base stem `<clean_stem>_<W>x<H>_<fps_spec>_<mono|stereo>[_movie]`
+    using the true encoded resolution, achievable frame rate (or VFR/base/method),
+    and channel count (never misleading `30s`/`30m` preset names).
     """
     clean_stem = strip_vault_suffix(stem).strip() or "nbsc_clip"
     w_i = max(16, int(width))
     h_i = max(16, int(height))
     fps_r = round(max(0.25, float(fps)), 1)
-    fps_tok = f"{fps_r:g}fps"
+    if variable_fps:
+        fps_parts = [f"vfr{fps_r:g}fps"]
+        if base_fps is not None:
+            base_r = round(max(0.25, float(base_fps)), 1)
+            fps_parts.append(f"base{base_r:g}fps")
+        m_code = normalize_fps_boost_method(fps_boost_method)
+        if m_code:
+            fps_parts.append(m_code)
+        fps_tok = "_".join(fps_parts)
+    else:
+        fps_tok = f"{fps_r:g}fps"
     ch_tok = "stereo" if int(channels) >= 2 else "mono"
     suffix = f"_{w_i}x{h_i}_{fps_tok}_{ch_tok}{'_movie' if movie_mode else ''}"
     if clean_stem.lower().endswith(suffix.lower()):
@@ -201,9 +270,12 @@ def build_nbsc_vault_filename(
     channels: int,
     audio_mode: str = "vbi_video_first",
     sim_profile: Optional[str] = None,
+    variable_fps: bool = False,
+    base_fps: Optional[float] = None,
+    fps_boost_method: Optional[str] = None,
 ) -> str:
     """
-    Build `<name>.wav.NBSC_plus.<tape_tier>.<fps>fps.<channels>.<audio_mode>`.
+    Build `<name>.wav.NBSC_plus.<tape_tier>.<fps_tags>.<channels>.<audio_mode>`.
     """
     clean_stem = strip_vault_suffix(stem).strip() or "nbsc_clip"
     if sim_profile and sim_profile != "clean":
@@ -212,10 +284,19 @@ def build_nbsc_vault_filename(
             clean_stem = f"{clean_stem}{sim_tok}"
     tier_code = _normalize_tier_code(tape_type)
     fps_val = max(0.25, float(fps))
-    fps_tok = f"{fps_val:g}fps"
     ch_tok = "stereo" if int(channels) >= 2 else "mono"
     aud_code = _normalize_audio_code(audio_mode)
-    return f"{clean_stem}{VAULT_MARKER}.{tier_code}.{fps_tok}.{ch_tok}.{aud_code}"
+    if variable_fps:
+        fps_seg_parts = [f"vfr{round(fps_val, 1):g}fps"]
+        if base_fps is not None:
+            fps_seg_parts.append(f"base{round(max(0.25, float(base_fps)), 1):g}fps")
+        m_code = normalize_fps_boost_method(fps_boost_method)
+        if m_code:
+            fps_seg_parts.append(m_code)
+        fps_seg = ".".join(fps_seg_parts)
+    else:
+        fps_seg = f"{fps_val:g}fps"
+    return f"{clean_stem}{VAULT_MARKER}.{tier_code}.{fps_seg}.{ch_tok}.{aud_code}"
 
 
 def parse_vault_filename(path_or_name: str) -> VaultTagInfo:
@@ -238,6 +319,10 @@ def parse_vault_filename(path_or_name: str) -> VaultTagInfo:
     tape_type: Optional[str] = None
     tier_badge = ""
     fps_val: Optional[float] = None
+    variable_fps = False
+    base_fps_val: Optional[float] = None
+    boost_code = ""
+    boost_badge = ""
     channels: Optional[int] = None
     channel_label = ""
     aud_code = ""
@@ -251,6 +336,27 @@ def parse_vault_filename(path_or_name: str) -> VaultTagInfo:
             tier_code = tl if tl in _TIER_BADGES else _normalize_tier_code(_CODE_TO_TIER[tl])
             tape_type = _CODE_TO_TIER[tl]
             tier_badge = _TIER_BADGES.get(tier_code, tok.upper())
+            continue
+        m_vfr = _VFR_FPS_RE.match(tok)
+        if m_vfr:
+            try:
+                fps_val = float(m_vfr.group(1))
+                variable_fps = True
+                continue
+            except ValueError:
+                pass
+        m_base = _BASE_FPS_RE.match(tok)
+        if m_base:
+            try:
+                base_fps_val = float(m_base.group(1))
+                variable_fps = True
+                continue
+            except ValueError:
+                pass
+        if not boost_code and tl in _BOOST_METHOD_BADGES:
+            boost_code = tl
+            boost_badge = _BOOST_METHOD_BADGES[tl]
+            variable_fps = True
             continue
         m_fps = _FPS_RE.match(tok)
         if fps_val is None and m_fps:
@@ -273,7 +379,20 @@ def parse_vault_filename(path_or_name: str) -> VaultTagInfo:
     badges: List[str] = ["NBSC+"]
     if tier_badge:
         badges.append(tier_badge)
-    if fps_val is not None:
+    if variable_fps and fps_val is not None:
+        vfr_parts: List[str] = []
+        if boost_badge:
+            vfr_parts.append(boost_badge)
+        if base_fps_val is not None:
+            vfr_parts.append(f"base {base_fps_val:g}")
+            if base_fps_val > 0.0 and fps_val > base_fps_val:
+                pct_inc = int(round((fps_val / base_fps_val - 1.0) * 100.0))
+                vfr_parts.append(f"+{pct_inc}%")
+        if vfr_parts:
+            badges.append(f"VFR {fps_val:g} FPS ({', '.join(vfr_parts)})")
+        else:
+            badges.append(f"VFR {fps_val:g} FPS")
+    elif fps_val is not None:
         badges.append(f"{fps_val:g} FPS")
     if channel_label:
         badges.append(channel_label)
@@ -297,6 +416,10 @@ def parse_vault_filename(path_or_name: str) -> VaultTagInfo:
         audio_mode_badge=aud_badge,
         extra_tokens=tuple(extra),
         badges=tuple(badges),
+        variable_fps=variable_fps,
+        base_fps=base_fps_val,
+        fps_boost_method=boost_code,
+        fps_boost_badge=boost_badge,
     )
 
 
@@ -405,6 +528,9 @@ def resolve_decoder_hints_from_tags(path_or_name: str) -> Dict[str, Any]:
             "is_vault": False,
             "tape_type": None,
             "fps": None,
+            "variable_fps": False,
+            "base_fps": None,
+            "fps_boost_method": "",
             "channels": None,
             "audio_mode": None,
             "worn_tier": False,
@@ -418,6 +544,9 @@ def resolve_decoder_hints_from_tags(path_or_name: str) -> Dict[str, Any]:
         "is_vault": True,
         "tape_type": info.tape_type,
         "fps": info.fps,
+        "variable_fps": info.variable_fps,
+        "base_fps": info.base_fps,
+        "fps_boost_method": info.fps_boost_method,
         "channels": info.channels,
         "audio_mode": info.audio_mode,
         "worn_tier": worn_tier,

@@ -486,13 +486,13 @@ class VideoCrusher:
             if not auto_nbsc or not fitted_mp4 or not os.path.isfile(fitted_mp4):
                 return fitted_mp4
             from Reely_Core.NBSC_Plus.nbsc_protocol import get_preset
-            from Reely_Core.Data_Archival.vault_tags import build_nbsc_vault_filename, format_honest_nbsc_stem
+            from Reely_Core.Data_Archival.vault_tags import (
+                build_nbsc_vault_filename,
+                format_honest_nbsc_stem,
+                normalize_fps_boost_method,
+            )
             stem_n = os.path.splitext(os.path.basename(fitted_mp4))[0]
             p_obj = get_preset(nbsc_preset)
-            init_w = int(nbsc_width) if nbsc_width is not None else int(p_obj.width)
-            init_h = int(nbsc_height) if nbsc_height is not None else int(p_obj.height)
-            init_fps = float(nbsc_fps) if nbsc_fps is not None else float(p_obj.fps)
-            init_ch = int(nbsc_channels) if nbsc_channels is not None else int(p_obj.channels)
             is_movie = bool(nbsc_movie_mode)
             is_movie_v2 = bool(nbsc_movie_mode_v2)
             eff_mv2_transport = str(nbsc_movie_v2_transport or "mono_base").strip().lower()
@@ -500,7 +500,20 @@ class VideoCrusher:
             eff_movie_ch2 = bool(is_movie and (not is_movie_v2) and nbsc_movie_detail_ch2)
             eff_audio_mode = "vbi_video_first" if is_movie_any else nbsc_audio_mode
             mv2_ch = 2 if eff_mv2_transport.startswith("stereo_") else 1
+            init_ch = int(nbsc_channels) if nbsc_channels is not None else int(p_obj.channels)
             eff_ch = mv2_ch if is_movie_v2 else ((2 if eff_movie_ch2 else 1) if is_movie else (1 if eff_audio_mode == "channel_split_music_first" else (2 if init_ch >= 2 else 1)))
+            if is_movie_v2:
+                from Reely_Core.NBSC_Plus.tape_profiles import get_tape_profile
+
+                _mv2_tier = str(nbsc_tape_type or ("worn_portable" if nbsc_encoding_mode == "worn_deck" else "type_i")).strip()
+                _mv2_prof = get_tape_profile(_mv2_tier)
+                init_w = int(_mv2_prof.codec_cfg.disp_w)
+                init_h = int(_mv2_prof.codec_cfg.height)
+                init_fps = float(_mv2_prof.native_fps)
+            else:
+                init_w = int(nbsc_width) if nbsc_width is not None else int(p_obj.width)
+                init_h = int(nbsc_height) if nbsc_height is not None else int(p_obj.height)
+                init_fps = float(nbsc_fps) if nbsc_fps is not None else float(p_obj.fps)
             honest_base = format_honest_nbsc_stem(
                 stem_n,
                 width=(init_w * 2) if (is_movie and not is_movie_v2) else init_w,
@@ -564,7 +577,17 @@ class VideoCrusher:
             real_w = int(meta.get("width", init_w))
             real_out_w = int(meta.get("output_width", (real_w * 2) if (is_movie and not is_movie_v2) else real_w))
             real_h = int(meta.get("dar_height", meta.get("height", init_h)) if is_movie_any else meta.get("height", init_h))
-            real_fps = float(meta.get("fps", init_fps))
+            base_fps_val = float(meta.get("fps", init_fps))
+            is_vfr = bool(meta.get("variable_fps", False))
+            real_fps = float(meta.get("effective_fps", base_fps_val)) if is_vfr else base_fps_val
+            boost_code = (
+                normalize_fps_boost_method(
+                    meta.get("movie_v2_transport_name"),
+                    auto_director=bool(meta.get("auto_director", False)),
+                )
+                if is_vfr
+                else ""
+            )
             real_ch = int(meta.get("channels", eff_ch))
             final_base = format_honest_nbsc_stem(
                 stem_n,
@@ -573,6 +596,9 @@ class VideoCrusher:
                 fps=real_fps,
                 channels=real_ch,
                 movie_mode=is_movie_any,
+                variable_fps=is_vfr,
+                base_fps=(base_fps_val if is_vfr else None),
+                fps_boost_method=(boost_code or None),
             )
             final_vault = build_nbsc_vault_filename(
                 final_base,
@@ -580,6 +606,9 @@ class VideoCrusher:
                 fps=real_fps,
                 channels=real_ch,
                 audio_mode=eff_audio_mode,
+                variable_fps=is_vfr,
+                base_fps=(base_fps_val if is_vfr else None),
+                fps_boost_method=(boost_code or None),
             )
             final_nbsc_wav = os.path.join(output_dir, final_vault)
             if final_nbsc_wav != nbsc_wav and os.path.isfile(nbsc_wav):
@@ -590,9 +619,14 @@ class VideoCrusher:
                 except OSError:
                     pass
             cls.last_nbsc_wav_path = meta.get("wav_path", nbsc_wav)
+            if is_vfr:
+                pct_inc = int(round((real_fps / max(0.01, base_fps_val) - 1.0) * 100.0)) if real_fps > base_fps_val else 0
+                fps_txt = f"VFR {real_fps:.2f} FPS ({boost_code or 'vfr'}, base {base_fps_val:.2f}, +{pct_inc}%)"
+            else:
+                fps_txt = f"{base_fps_val:g} FPS"
             print(
                 f"{GREEN}✔ NBSC Sequence Complete: {os.path.basename(cls.last_nbsc_wav_path)} "
-                f"({real_w}x{real_h} @ {real_fps:g} FPS, {meta['duration_sec']:.1f}s @ "
+                f"({real_w}x{real_h} @ {fps_txt}, {meta['duration_sec']:.1f}s @ "
                 f"{meta.get('bw_low_hz', 35.0):.0f} Hz - {meta.get('bw_high_hz', 12000.0):.0f} Hz){RESET}"
             )
             return fitted_mp4

@@ -140,10 +140,11 @@ def _format_movie_v2_physics_summary(
     key = normalize_movie_v2_transport(movie_v2_transport)
     eff_mode = resolve_gui_movie_v2_transport(key, auto_director=bool(auto_director))
     ch = 2 if key.startswith("stereo_") else 1
+    is_vfr = bool(auto_director) or (key != "mono_base")
     mode_tag = (
-        f"Auto-Director [opt-in: {eff_mode}]"
+        f"Auto-Director [{eff_mode}]"
         if bool(auto_director)
-        else f"Manual Steady [{MOVIE_V2_TRANSPORT_LABELS.get(key, key)}]"
+        else f"Manual [{MOVIE_V2_TRANSPORT_LABELS.get(key, key)}]"
     )
     try:
         from Reely_Core.NBSC_Plus.tape_profiles import get_tape_profile
@@ -153,9 +154,14 @@ def _format_movie_v2_physics_summary(
         cs = prof.channel_spec
         fps = float(prof.native_fps)
         fdm_desc = "Stereo Dual-Ch FDM" if ch == 2 else "Mono FDM"
+        fps_desc = (
+            f"VFR (base {fps:.2f} FPS -> variable boost)"
+            if is_vfr
+            else f"@ {fps:.2f} FPS fixed"
+        )
         summary = (
-            f"Movie Mode v2 ({prof.name} | {mode_tag}): {cc.disp_w}x{cc.height} -> 480x360 CRT @ {fps:.3f} FPS base | "
-            f"{fdm_desc} (Audio <= {cc.audio_lp_hz:.0f} Hz, Pilot {cc.pilot_hz:.0f} Hz, Ch LP {cs.lp_hz:.0f} Hz)"
+            f"Movie Mode v2 ({prof.name} | {mode_tag}): {cc.disp_w}x{cc.height} native -> 480x360 CRT (profile-locked) "
+            f"{fps_desc} | {fdm_desc} (Audio <= {cc.audio_lp_hz:.0f} Hz, Pilot {cc.pilot_hz:.0f} Hz, Ch LP {cs.lp_hz:.0f} Hz)"
         )
         return {
             "width": int(cc.disp_w),
@@ -168,6 +174,7 @@ def _format_movie_v2_physics_summary(
             "summary": summary,
         }
     except Exception:
+        fps_desc = "VFR (base 4.85 FPS -> variable boost)" if is_vfr else "@ 4.85 FPS fixed"
         return {
             "width": 160,
             "height": 120,
@@ -176,7 +183,7 @@ def _format_movie_v2_physics_summary(
             "encoded_fps": 4.853,
             "bw_sustained_fps": 4.853,
             "channels": ch,
-            "summary": f"Movie Mode v2 ({mode_tag}): 160x120 -> 480x360 CRT @ 4.853 FPS base",
+            "summary": f"Movie Mode v2 ({mode_tag}): 160x120 native -> 480x360 CRT (profile-locked) {fps_desc}",
         }
 
 
@@ -1668,8 +1675,11 @@ def build_gtk4_video_encoding_page(
             movie_res_dd.set_sensitive(is_mov_on)
             movie_v2_transport_dd.set_sensitive(is_mov_v2)
             movie_v2_auto_chk.set_sensitive(is_mov_v2)
-            width_spin.set_sensitive((not is_mov_on) or is_mov_custom)
-            height_spin.set_sensitive((not is_mov_on) or is_mov_custom)
+            width_spin.set_sensitive((not is_mov_v2) and ((not is_mov_on) or is_mov_custom))
+            height_spin.set_sensitive((not is_mov_v2) and ((not is_mov_on) or is_mov_custom))
+            fps_spin.set_sensitive(not is_mov_v2)
+            btn_ch_mono.set_sensitive(not is_mov_v2)
+            btn_ch_stereo.set_sensitive(not is_mov_v2)
 
             if is_mov_on:
                 eff_w, eff_h, eff_scope, eff_src_dar = _resolve_movie_eval_geom(tk_key)
@@ -3197,8 +3207,10 @@ def build_tk_video_encoding_page(
             is_mov_v2_tk = bool(movie_mode_v2_var.get())
             movie_v2_transport_combo.configure(state="readonly" if is_mov_v2_tk else "disabled")
             movie_v2_auto_chk_tk.configure(state="normal" if is_mov_v2_tk else "disabled")
-            width_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
-            height_spin_tk.configure(state="normal" if ((not is_mov_on) or is_mov_custom) else "disabled")
+            width_spin_tk.configure(state="normal" if ((not is_mov_v2_tk) and ((not is_mov_on) or is_mov_custom)) else "disabled")
+            height_spin_tk.configure(state="normal" if ((not is_mov_v2_tk) and ((not is_mov_on) or is_mov_custom)) else "disabled")
+            fps_spin_tk.configure(state="disabled" if is_mov_v2_tk else "normal")
+            ch_combo.configure(state="disabled" if is_mov_v2_tk else "readonly")
 
             cur_w = _safe_tk_int(width_var, 80)
             cur_h = _safe_tk_int(height_var, 60)

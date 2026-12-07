@@ -1515,31 +1515,54 @@ def summarize_timeline_dirty_row_projection(
 
     proj_fps_list: List[float] = []
     act_lines_list: List[int] = []
-    for r in rows:
-        f_rows = max(0, min(int(cc.grid_rows) - 1, int(r.get("frozen_rows", 0))))
-        if bool(r.get("scene_cut", False)):
-            act_bands = int(cc.grid_rows)
-        else:
-            act_bands = max(1, int(cc.grid_rows) - f_rows)
-        act_lines = max(10, min(base_lines, int(round((float(act_bands) / float(cc.grid_rows)) * float(base_lines)))))
-        samp = fixed_s + act_lines * nom_line
-        proj_fps_list.append(sr / float(max(1, samp)))
-        act_lines_list.append(act_lines)
+    has_actual_vlen = any(
+        ("tx_lines_count" in r) and ("dt_ms" in r) and not bool(r.get("mode_swap", False)) and int(r.get("tx_lines_count", 0)) > 0
+        for r in rows
+    )
+    if has_actual_vlen:
+        dt_sum_s = 0.0
+        for r in rows:
+            if bool(r.get("mode_swap", False)) or int(r.get("tx_lines_count", 0)) <= 0:
+                continue
+            act_lines = int(r["tx_lines_count"])
+            dt_s = max(1e-6, float(r.get("dt_ms", 0.0)) / 1000.0)
+            f_fps = float(r.get("inst_fps", 1.0 / dt_s))
+            act_lines_list.append(act_lines)
+            proj_fps_list.append(f_fps)
+            dt_sum_s += dt_s
+        n = max(1, len(proj_fps_list))
+        proj_sorted = sorted(proj_fps_list) if proj_fps_list else [base_fps]
+        mean_lines = (sum(act_lines_list) / float(n)) if act_lines_list else float(base_lines)
+        eff_mean_fps = (float(len(act_lines_list)) / max(1e-6, dt_sum_s)) if act_lines_list else base_fps
+    else:
+        for r in rows:
+            f_rows = max(0, min(int(cc.grid_rows) - 1, int(r.get("frozen_rows", 0))))
+            if bool(r.get("scene_cut", False)):
+                act_bands = int(cc.grid_rows)
+            else:
+                act_bands = max(1, int(cc.grid_rows) - f_rows)
+            act_lines = max(10, min(base_lines, int(round((float(act_bands) / float(cc.grid_rows)) * float(base_lines)))))
+            samp = fixed_s + act_lines * nom_line
+            proj_fps_list.append(sr / float(max(1, samp)))
+            act_lines_list.append(act_lines)
 
-    proj_sorted = sorted(proj_fps_list)
-    n = len(proj_sorted)
-    mean_lines = sum(act_lines_list) / float(n)
-    total_time_s = sum((fixed_s + al * nom_line) / sr for al in act_lines_list)
-    eff_mean_fps = float(n) / max(1e-6, total_time_s)
+        proj_sorted = sorted(proj_fps_list)
+        n = len(proj_sorted)
+        mean_lines = sum(act_lines_list) / float(n)
+        total_time_s = sum((fixed_s + al * nom_line) / sr for al in act_lines_list)
+        eff_mean_fps = float(n) / max(1e-6, total_time_s)
+    pct_boost = ((eff_mean_fps / max(1e-6, base_fps)) - 1.0) * 100.0
     return {
         "fields": n,
         "profile": prof_obj.name,
+        "has_actual_vlen": bool(has_actual_vlen),
         "baseline_fps": round(base_fps, 3),
         "projected_mean_fps": round(eff_mean_fps, 3),
-        "projected_p50_fps": round(proj_sorted[n // 2], 3),
-        "projected_p90_fps": round(proj_sorted[min(n - 1, int(0.90 * (n - 1)))], 3),
+        "projected_p50_fps": round(proj_sorted[len(proj_sorted) // 2], 3),
+        "projected_p90_fps": round(proj_sorted[min(len(proj_sorted) - 1, int(0.90 * (len(proj_sorted) - 1)))], 3),
         "mean_active_lines": round(mean_lines, 2),
         "line_savings_pct": round(100.0 * (1.0 - mean_lines / float(max(1, base_lines))), 2),
+        "fps_boost_pct": round(pct_boost, 1),
     }
 
 
@@ -1597,11 +1620,17 @@ def render_timeline_graph(
             return float(box[2] - box[0])
         return float(len(text_s) * 7)
 
+    has_actual_vlen = bool(proj.get("has_actual_vlen", False))
+    gutter_proj_lbl = (
+        f"Mean {proj['projected_mean_fps']:.2f} fps"
+        if has_actual_vlen
+        else f"Proj {proj['projected_mean_fps']:.2f} fps"
+    )
     gutter_labels = (
         "1. FPS & Cadence",
         f"Nom {base_fps_val:.2f} fps",
         "Inst (Cyan)",
-        f"Proj {proj['projected_mean_fps']:.2f} fps",
+        gutter_proj_lbl,
         "2. Weave / Mode",
         "Cut/Full = Red",
         "Part+W = Amber",
@@ -1627,11 +1656,20 @@ def render_timeline_graph(
         u = max(0.0, min(1.0, (float(t_ms) - t0_min) / span_ms))
         return int(round(ML + u * float(PW)))
 
+    if has_actual_vlen:
+        boost_pct_val = float(proj.get("fps_boost_pct", 0.0))
+        proj_title = (
+            f"Achieved: {proj['projected_mean_fps']:.2f} vs {proj['baseline_fps']:.2f} FPS "
+            f"(+{boost_pct_val:.0f}%, -{proj['line_savings_pct']:.1f}% lines)"
+        )
+    else:
+        proj_title = (
+            f"Dirty-Row Projection: {proj['projected_mean_fps']:.2f} vs {proj['baseline_fps']:.2f} FPS, "
+            f"-{proj['line_savings_pct']:.1f}% lines"
+        )
     title = (
         f"NBSC+ Movie v2 Timeline ({proj.get('profile', 'UNKNOWN')} | "
-        f"{len(rows)} fields | {(t1_max - t0_min) / 1000.0:.2f}s | "
-        f"Dirty-Row Projection: {proj['projected_mean_fps']:.2f} vs {proj['baseline_fps']:.2f} FPS, "
-        f"-{proj['line_savings_pct']:.1f}% lines)"
+        f"{len(rows)} fields | {(t1_max - t0_min) / 1000.0:.2f}s | {proj_title})"
     )
     draw.text((ML, 16), title, fill=txt_c)
 
@@ -1669,14 +1707,15 @@ def render_timeline_graph(
         draw.text((max(ML, gx - 10), bottom_y + 8), f"{t_tick:.0f}s", fill=muted_c)
         t_tick += step_s
 
-    # Track 1: Instantaneous FPS (cyan), projected dirty-row FPS (green dashed/line), baseline FPS
+    # Track 1: Instantaneous FPS (cyan), projected dirty-row or mean achieved FPS (green), baseline FPS
     t1_y0, t1_y1 = tracks[0][1] + 10, tracks[0][2] - 12
-    max_fps_y = max(14.0, proj["projected_p90_fps"] * 1.15)
+    max_obs_fps = max((float(r.get("inst_fps", 0.0)) for r in rows), default=0.0)
+    max_fps_y = max(14.0, proj["projected_p90_fps"] * 1.15, max_obs_fps * 1.10)
     by = int(round(t1_y1 - min(1.0, base_fps_val / max_fps_y) * float(t1_y1 - t1_y0)))
     draw.line([ML, by, W - MR, by], fill=(120, 130, 160), width=1)
     draw.text((12, tracks[0][1] + 28), f"Nom {base_fps_val:.2f} fps", fill=muted_c)
     draw.text((12, tracks[0][1] + 44), "Inst (Cyan)", fill=(34, 211, 238))
-    draw.text((12, tracks[0][1] + 60), f"Proj {proj['projected_mean_fps']:.2f} fps", fill=(74, 222, 128))
+    draw.text((12, tracks[0][1] + 60), gutter_proj_lbl, fill=(74, 222, 128))
 
     fixed_s = int(rows[0].get("fixed_overhead_samples", int(cc_prof.vs_samples) + int(cc_prof.hdr_samples) + int(cc_prof.hs)))
     nom_line_s = int(rows[0].get("nom_line_samples", int(cc_prof.nom_line)))
@@ -1688,13 +1727,17 @@ def render_timeline_graph(
         cx = _tx(0.5 * (float(r["t_start_ms"]) + float(r["t_end_ms"])))
         fy = int(round(t1_y1 - min(1.0, float(r.get("inst_fps", base_fps_val)) / max_fps_y) * float(t1_y1 - t1_y0)))
         pts_fps.append((cx, fy))
-        f_rows = max(0, min(int(cc_prof.grid_rows) - 1, int(r.get("frozen_rows", 0))))
-        act_b = int(cc_prof.grid_rows) if r.get("scene_cut") else max(1, int(cc_prof.grid_rows) - f_rows)
-        act_l = max(10, min(base_lines_n, int(round((float(act_b) / float(cc_prof.grid_rows)) * float(base_lines_n)))))
-        p_fps = float(cc_prof.sr) / float(max(1, fixed_s + act_l * nom_line_s))
-        py = int(round(t1_y1 - min(1.0, p_fps / max_fps_y) * float(t1_y1 - t1_y0)))
-        pts_proj.append((cx, py))
-    if len(pts_proj) >= 2:
+        if not has_actual_vlen:
+            f_rows = max(0, min(int(cc_prof.grid_rows) - 1, int(r.get("frozen_rows", 0))))
+            act_b = int(cc_prof.grid_rows) if r.get("scene_cut") else max(1, int(cc_prof.grid_rows) - f_rows)
+            act_l = max(10, min(base_lines_n, int(round((float(act_b) / float(cc_prof.grid_rows)) * float(base_lines_n)))))
+            p_fps = float(cc_prof.sr) / float(max(1, fixed_s + act_l * nom_line_s))
+            py = int(round(t1_y1 - min(1.0, p_fps / max_fps_y) * float(t1_y1 - t1_y0)))
+            pts_proj.append((cx, py))
+    if has_actual_vlen:
+        mean_y = int(round(t1_y1 - min(1.0, float(proj["projected_mean_fps"]) / max_fps_y) * float(t1_y1 - t1_y0)))
+        draw.line([ML, mean_y, W - MR, mean_y], fill=(74, 222, 128), width=2)
+    elif len(pts_proj) >= 2:
         draw.line(pts_proj, fill=(74, 222, 128), width=2)
     if len(pts_fps) >= 2:
         draw.line(pts_fps, fill=(34, 211, 238), width=2)

@@ -89,6 +89,25 @@ PREFRAME_MAGIC_96: int = 0xA6
 PREFRAME_MAGIC_MODESWAP: int = 0xA7
 PREFRAME_MAGIC_VLEN: int = 0xA8
 MOVIE_V2_FIELD_SYNC_HZ: Tuple[float, float] = (1500.0, 2300.0)
+_SCRUB_ORDER_6: Tuple[int, ...] = (0, 4, 1, 5, 2, 3)
+
+
+def compute_movie_v2_scrub_slot(f_idx: int, scrub_bands: int, interlace: int = 2) -> int:
+    """
+    Compute the background scrub-band slot for field `f_idx`, decoupled from interlace parity.
+    Holds each slot across a full interlace cycle and swaps adjacent pairs on odd cycles so
+    every `(band, field_parity, cb_phase)` combination receives equal refresh coverage.
+    """
+    n_sb = max(1, int(scrub_bands))
+    step = max(1, int(interlace))
+    pair_idx = int(f_idx) // step
+    cyc = pair_idx // n_sb
+    pos = pair_idx % n_sb
+    if n_sb == 6:
+        return int(_SCRUB_ORDER_6[pos ^ (cyc & 1)])
+    if n_sb >= 2 and (n_sb % 2 == 0):
+        return int((pos ^ (cyc & 1)) % n_sb)
+    return int(pos)
 
 
 def build_interleave_perm(n_lines: int = 60, stride: int = 19) -> List[int]:
@@ -679,7 +698,7 @@ class SketchyActivityAnalyzer:
         p90_tile_mad = 0.0
         edge_density = float(np.mean(np.abs(np.diff(Y_f32, axis=1)))) if W_hr > 1 else 0.0
 
-        scrub_band = f_idx % c.scrub_bands
+        scrub_band = compute_movie_v2_scrub_slot(f_idx, c.scrub_bands, c.interlace)
         bitmap: List[int] = [1] * n_tiles
         frozen_tiles: List[int] = []
         motion_tiles: List[int] = []
@@ -773,9 +792,17 @@ class SketchyActivityAnalyzer:
                 else:
                     is_la_moving = False
 
-                if is_cur_moving or is_ref_drifted:
+                if is_cur_moving:
                     self._calm_streak[t_id] = 0
                     self._tile_frozen[t_id] = False
+                elif is_ref_drifted:
+                    if self._tile_frozen[t_id]:
+                        self._calm_streak[t_id] = 0
+                        self._tile_frozen[t_id] = False
+                    else:
+                        # Already awake with calm source: flush opposite interlace parity before re-freezing
+                        self._calm_streak[t_id] += 1
+                        self._tile_frozen[t_id] = False
                 else:
                     self._calm_streak[t_id] += 1
                     if (
@@ -865,12 +892,15 @@ class SketchyActivityAnalyzer:
             self._ref_cb = Cb_f32.copy()
             self._ref_cr = Cr_f32.copy()
         else:
+            step = max(1, int(c.interlace))
+            f_par = int(f_idx) % step
             for ty, tx, y0, y1, x0, x1 in boxes:
                 t_id = ty * cols + tx
                 if bitmap[t_id] == 1:
-                    self._ref_y[y0:y1, x0:x1] = Y_f32[y0:y1, x0:x1]
-                    self._ref_cb[y0:y1, x0:x1] = Cb_f32[y0:y1, x0:x1]
-                    self._ref_cr[y0:y1, x0:x1] = Cr_f32[y0:y1, x0:x1]
+                    y_start = y0 + ((f_par - y0) % step)
+                    self._ref_y[y_start:y1:step, x0:x1] = Y_f32[y_start:y1:step, x0:x1]
+                    self._ref_cb[y_start:y1:step, x0:x1] = Cb_f32[y_start:y1:step, x0:x1]
+                    self._ref_cr[y_start:y1:step, x0:x1] = Cr_f32[y_start:y1:step, x0:x1]
         mv_mag = np.where(has_vel, np.hypot(vx_grid.astype(np.float32), vy_grid.astype(np.float32)), 0.0)
         mv_active = int(np.sum(has_vel))
         mv_vec_masked = np.where(has_vel[:, :, None], np.stack([vx_grid, vy_grid], axis=-1), 0)
@@ -2747,7 +2777,7 @@ class NBSCMovieV2StreamDecoder:
             scene_cut = (f_seq == 0) or relock_cut
             frame_mode = 2 if not scene_cut else 0
             weave_flag = 0 if (scene_cut or self.weave_pattern == MOVIE_V2_WEAVE_PROGRESSIVE) else 1
-            scrub_slot = f_seq % max(1, c.scrub_bands)
+            scrub_slot = compute_movie_v2_scrub_slot(f_seq, c.scrub_bands, c.interlace)
         self._last_weave_flag = weave_flag
         self.mode_counts[frame_mode] = self.mode_counts.get(frame_mode, 0) + 1
 

@@ -61,11 +61,12 @@ INFO_DOC_SECTIONS: List[tuple] = [
     ),
     (
         "Suffix Structure & Examples",
-        "Format: <name>.wav.NBSC_plus.<tape_tier>.<fps>fps.<channels>.<audio_mode>\n"
-        "Example: clip.wav.NBSC_plus.t4.15fps.stereo.vbi\n\n"
+        "Format: <name>.wav.NBSC_plus.<tape_tier>.<fps_or_vfr>.<channels>.<audio_mode>\n"
+        "Example: clip.wav.NBSC_plus.t4.15fps.stereo.vbi\n"
+        "VFR CD : movie.wav.NBSC_plus.cd.vfr25.4fps.base8.5fps.auto.stereo.vbi\n\n"
         "Tag Tokens:\n"
-        "  * <tape_tier>  : t1 (Type I Ferric), t2 (Type II Chrome), t4 (Type IV Metal), worn (Worn Portable), hifi\n"
-        "  * <fps>fps     : Target stream frame rate (e.g., 15fps, 30fps, 2fps, 1.5fps)\n"
+        "  * <tape_tier>  : cd (CD Audio 44.1 kHz), t1 (Type I Ferric), t2 (Type II Chrome), t4 (Type IV Metal), worn (Worn Portable), hifi\n"
+        "  * <fps_or_vfr> : Fixed rate (e.g., 15fps) or variable boosted rate (vfr<eff>fps.base<orig>fps.<method>)\n"
         "  * <channels>   : stereo (2-ch L+R) or mono (1-ch)\n"
         "  * <audio_mode> : vbi (Video-First VBI digital audio) or split (Music-First L=Video / R=Audio)",
     ),
@@ -78,7 +79,7 @@ INFO_DOC_SECTIONS: List[tuple] = [
     ),
     (
         "Manual Fallback (Zero-Tool Recovery)",
-        "Every `.wav.NBSC_plus.*` file is still a completely standard 48 kHz, 16-bit PCM RIFF WAV underneath.\n"
+        "Every `.wav.NBSC_plus.*` file is still a completely standard 48 kHz (44.1 kHz for CD Audio), 16-bit PCM RIFF WAV underneath.\n"
         "If you ever need to open a vault file outside Reely without using the Exporter, simply rename the file "
         "and delete everything after `.wav`:\n"
         "  clip.wav.NBSC_plus.t4.15fps.stereo.vbi  -->  clip.wav",
