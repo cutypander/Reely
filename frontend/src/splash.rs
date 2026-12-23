@@ -6,6 +6,8 @@
 //! window reveal via `REELY_READY` / `SHOW_MAIN` (with a `5000ms` fallback timeout),
 //! and exits cleanly after the zoom animation completes.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
@@ -293,14 +295,20 @@ fn main() -> Result<(), slint::PlatformError> {
         no_zoom: cfg.no_zoom,
     };
 
-    match Command::new(&reely_path)
+    let mut reely_cmd = Command::new(&reely_path);
+    reely_cmd
         .args(&cfg.forwarded_args)
         .env("REELY_SPLASH_HANDOFF", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        reely_cmd.creation_flags(0x0800_0000);
+    }
+
+    match reely_cmd.spawn() {
         Ok(mut child) => {
             if let Ok(mut guard) = child_stdin.lock() {
                 *guard = child.stdin.take();

@@ -319,10 +319,19 @@ def parse_launch_args(argv: Optional[Sequence[str]] = None) -> Tuple[List[str], 
     return sim_issues, pass_args, dry_run
 
 
-def detect_rust_frontend_binary(root_dir: str = ROOT_DIR) -> Optional[str]:
+def detect_rust_frontend_binary(
+    root_dir: str = ROOT_DIR,
+    *,
+    platform_name: Optional[str] = None,
+) -> Optional[str]:
     """Detect the compiled Rust/Slint splash or main binary inside `Reely/frontend/`."""
     root = os.path.abspath(root_dir)
-    exe_suffix = ".exe" if os.name == "nt" else ""
+    is_win = (
+        (platform_name.lower().startswith("win"))
+        if platform_name is not None
+        else (os.name == "nt")
+    )
+    exe_suffix = ".exe" if is_win else ""
     for rel in (
         ("frontend", "target", "release", f"reely-splash{exe_suffix}"),
         ("frontend", "target", "release", f"reely{exe_suffix}"),
@@ -333,6 +342,38 @@ def detect_rust_frontend_binary(root_dir: str = ROOT_DIR) -> Optional[str]:
     return None
 
 
+def _resolve_ipc_worker_python(python_exe: str, *, platform_name: Optional[str] = None) -> str:
+    """Resolve a console-capable Python interpreter for Rust -> Python NDJSON pipes."""
+    raw = str(python_exe or "").strip()
+    if not raw:
+        return raw
+    dirname, base = os.path.split(raw)
+    low = base.lower()
+    plat = (platform_name or sys.platform).lower()
+    if low == "pythonw.exe":
+        if dirname:
+            sibling = os.path.join(dirname, "python.exe")
+            if os.path.isfile(sibling):
+                return os.path.abspath(sibling)
+            sibling_plain = os.path.join(dirname, "python")
+            if os.path.isfile(sibling_plain):
+                return os.path.abspath(sibling_plain)
+            return sibling if plat.startswith("win") else raw
+        if plat.startswith("win"):
+            return shutil.which("python.exe") or shutil.which("python") or "python.exe"
+    return raw
+
+
+def _is_hard_launch_blocker(issue_line: str) -> bool:
+    """Return True only for structural runtime/module defects blocking the Rust UI."""
+    low = str(issue_line or "").strip().lower()
+    return (
+        "missing core module:" in low
+        or "missing python standard modules:" in low
+        or "simulated" in low
+    )
+
+
 def build_launch_command(
     pass_args: Sequence[str],
     *,
@@ -341,16 +382,21 @@ def build_launch_command(
     dry_run: bool = False,
     python_exe: Optional[str] = None,
     base_env: Optional[Dict[str, str]] = None,
+    platform_name: Optional[str] = None,
 ) -> Tuple[List[str], Dict[str, str]]:
     """Construct the subprocess command + environment (`PYTHONDONTWRITEBYTECODE=1`, `-B`) cleanly."""
     root = os.path.abspath(root_dir)
     main_py = os.path.join(root, "main.py")
-    use_py = os.path.abspath(python_exe or detect_venv_python(root) or sys.executable)
+    use_py = os.path.abspath(python_exe or detect_venv_python(root, platform_name=platform_name) or sys.executable)
+    plat = (platform_name or sys.platform).lower()
 
     env = dict(os.environ if base_env is None else base_env)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.setdefault("REELY_ROOT_DIR", root)
     env.setdefault("REELY_ROOT", root)
+    worker_py = _resolve_ipc_worker_python(use_py, platform_name=plat)
+    if worker_py:
+        env.setdefault("REELY_PYTHON", worker_py)
 
     venv_dir = _resolve_venv_dir_from_python(use_py)
     if venv_dir:
@@ -365,11 +411,13 @@ def build_launch_command(
     has_subcmd = any((not a.startswith("-")) and (a in CLI_SUBCOMMANDS) for a in args_list)
     has_help = any(a in ("-h", "--help") for a in args_list)
     use_legacy_gui = "--legacy-gui" in args_list
-    rust_bin = detect_rust_frontend_binary(root)
+    rust_bin = detect_rust_frontend_binary(root, platform_name=plat)
+    hard_blockers = [item for item in issues if _is_hard_launch_blocker(item)]
+    needs_diag = bool(hard_blockers) or (bool(issues) and (not rust_bin or use_legacy_gui))
 
     if has_cli_flag or has_subcmd or has_help:
         cmd = [use_py, "-B", main_py, *args_list]
-    elif issues:
+    elif needs_diag:
         report = "\n".join(str(x) for x in issues)
         rest_args = [a for a in args_list if a not in ("--gui", "--legacy-gui")]
         cmd = [use_py, "-B", main_py, "--gui", "--preflight-issue", report, *rest_args]
@@ -406,11 +454,21 @@ def main(
     )
 
     if issues:
+        rust_bin = detect_rust_frontend_binary(root)
+        hard_blockers = [item for item in issues if _is_hard_launch_blocker(item)]
+        use_legacy_gui = "--legacy-gui" in pass_args
         if "--cli" in pass_args:
             print(
                 f"[Preflight Auditor] Warning: {len(issues)} issue(s) noted; proceeding via '--cli'.",
                 file=sys.stderr,
             )
+        elif rust_bin and not use_legacy_gui and not hard_blockers:
+            print(
+                f"[Preflight Auditor] Non-blocking environment notice(s) ({len(issues)}): launching Reely UI.",
+                file=sys.stderr,
+            )
+            for item in issues:
+                print(f"  - {item}", file=sys.stderr)
         else:
             print(f"[Preflight Auditor] Detected {len(issues)} issue(s). Launching GUI in Diagnostic Mode...")
     elif dry_run and pass_args == ["--dry-run"]:

@@ -1051,6 +1051,11 @@ impl BackendBridgeHandle {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             format!(
@@ -1401,6 +1406,7 @@ mod tests {
         let slow_bridge =
             BackendBridgeHandle::spawn_custom(&py, &silent_script, &reely_root).expect("spawn slow");
         let slow_pid = slow_bridge.child_pid().expect("child pid");
+        assert!(slow_pid > 0);
         let hs_res = slow_bridge.wait_for_handshake(Duration::from_millis(120));
         assert!(hs_res.is_err(), "Expected clean handshake timeout");
         slow_bridge.shutdown();
