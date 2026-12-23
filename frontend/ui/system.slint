@@ -1,0 +1,887 @@
+// System — Unified Diagnostics, Self-Test & Loopback Integrity, and Live Activity Console
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, SelfTestStep, SystemLogEntry, SystemState } from "state.slint";
+import { TutorialAnchor } from "tutorial_anchor.slint";
+
+component SysCard inherits Rectangle {
+    border-radius: 9px;
+    background: #14151DC4;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+}
+
+component SysActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-blue: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    opacity: enabled ? 1.0 : 0.50;
+    background: primary
+        ? (ta.has-hover
+            ? @linear-gradient(90deg, #D42A4978 0%, #3E1D4B44 68%, #14151D26 100%)
+            : @linear-gradient(90deg, #A8183458 0%, #3E1D4B34 68%, #14151D18 100%))
+        : (accent-blue
+            ? (ta.has-hover ? #16324DCC : #10243899)
+            : (danger
+                ? (ta.has-hover ? #3D101BE0 : #240B12B0)
+                : (ta.has-hover ? #1B1D28E8 : #181A24CC)));
+    border-width: 1px;
+    border-color: primary
+        ? Theme.refract-border
+        : (accent-blue
+            ? (ta.has-hover ? Theme.cd-glint-b : #5BC0EB88)
+            : (danger
+                ? (ta.has-hover ? #F87171 : #A8183470)
+                : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline)));
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: primary
+            ? #FFFFFF
+            : (accent-blue
+                ? Theme.cd-glint-b
+                : (danger ? #FCA5A5 : Theme.text-primary));
+        font-size: 11px;
+        font-weight: (primary || accent-blue) ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SysHealthTile inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> detail;
+    in property <color> accent: Theme.led-live;
+
+    height: 68px;
+    border-radius: 7px;
+    background: #0B0C10A6;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    VerticalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: LayoutAlignment.center;
+        spacing: 4px;
+
+        Text {
+            preferred-width: 0px;
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 0.7px;
+            overflow: elide;
+        }
+
+        HorizontalLayout {
+            spacing: 7px;
+
+            VerticalLayout {
+                alignment: LayoutAlignment.center;
+
+                Rectangle {
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 3.5px;
+                    background: root.accent;
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                text: root.value != "" ? root.value : "Stubbed / Idle";
+                color: root.accent;
+                font-size: 12px;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            preferred-width: 0px;
+            text: root.detail != "" ? root.detail : "Telemetry awaiting subsystem poll";
+            color: Theme.text-secondary;
+            font-family: "monospace";
+            font-size: 9.5px;
+            overflow: elide;
+        }
+    }
+}
+
+component SysTestRow inherits Rectangle {
+    in property <SelfTestStep> step;
+
+    property <color> badge-color: step.status == "PASS"
+        ? Theme.led-live
+        : (step.status == "WARN"
+            ? #F59E0B
+            : (step.status == "FAIL"
+                ? #F87171
+                : (step.status == "RUN" ? Theme.cd-glint-b : Theme.text-muted)));
+
+    height: 38px;
+    border-radius: 6px;
+    background: #0B0C1098;
+    border-width: 1px;
+    border-color: step.status == "RUN"
+        ? #5BC0EB78
+        : (step.status == "WARN"
+            ? #F59E0B55
+            : (step.status == "FAIL" ? #F8717170 : Theme.border-hairline));
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: root.badge-color;
+            }
+        }
+
+        Text {
+            width: 128px;
+            text: step.name;
+            color: Theme.text-primary;
+            font-size: 12px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            text: step.detail;
+            color: Theme.text-secondary;
+            font-size: 10.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if step.duration-ms != "": Text {
+            text: step.duration-ms;
+            color: Theme.text-muted;
+            font-family: "monospace";
+            font-size: 10px;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+
+            Rectangle {
+                width: 58px;
+                height: 20px;
+                border-radius: 4px;
+                background: #10131CE8;
+                border-width: 1px;
+                border-color: root.badge-color;
+
+                Text {
+                    text: step.status;
+                    color: root.badge-color;
+                    font-family: "monospace";
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component SysLogFilterPill inherits Rectangle {
+    in property <string> label;
+    in property <int> count: 0;
+    in property <bool> active: false;
+    in property <color> accent: #F59E0B;
+    in property <bool> highlight-nonempty: false;
+    callback clicked();
+
+    property <bool> accent-on: highlight-nonempty && count > 0;
+
+    width: row.preferred-width + 18px;
+    height: 26px;
+    border-radius: 13px;
+    background: active
+        ? (accent-on
+            ? @linear-gradient(90deg, #D9770640 0%, #3E1D4B30 70%, #14151D22 100%)
+            : Theme.active-pill-bg)
+        : (ta.has-hover ? #1B1D28CC : #0B0C10B0);
+    border-width: 1px;
+    border-color: active
+        ? (accent-on ? root.accent : Theme.refract-border)
+        : (accent-on ? root.accent : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline));
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    row := HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 5px;
+
+        if accent-on: VerticalLayout {
+            alignment: LayoutAlignment.center;
+
+            Rectangle {
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: root.accent;
+            }
+        }
+
+        Text {
+            text: root.label + " (" + root.count + ")";
+            color: active
+                ? #FFFFFF
+                : (accent-on ? root.accent : (ta.has-hover ? Theme.text-primary : Theme.text-secondary));
+            font-size: 10.5px;
+            font-weight: (active || accent-on) ? 700 : 600;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SysTagPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    width: tag-txt.preferred-width + 16px;
+    height: 22px;
+    border-radius: 11px;
+    background: active
+        ? Theme.active-pill-bg
+        : (ta.has-hover ? #1B1D28CC : #0B0C10B0);
+    border-width: 1px;
+    border-color: active
+        ? Theme.refract-border
+        : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline);
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    tag-txt := Text {
+        text: root.label;
+        color: active ? #FFFFFF : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+        font-family: "monospace";
+        font-size: 9.5px;
+        font-weight: active ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SysLogRow inherits Rectangle {
+    in property <SystemLogEntry> entry;
+
+    property <color> lvl-color: entry.level == "ERROR"
+        ? #F87171
+        : (entry.level == "WARN" ? #F59E0B : Theme.cd-glint-b);
+
+    min-height: log-row.preferred-height;
+    background: transparent;
+
+    log-row := HorizontalLayout {
+        spacing: 8px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+
+        Text {
+            width: 60px;
+            text: "[" + entry.timestamp + "]";
+            color: Theme.text-muted;
+            font-family: "monospace";
+            font-size: 10.5px;
+            vertical-alignment: top;
+        }
+
+        Rectangle {
+            width: 44px;
+            height: 16px;
+            border-radius: 3px;
+            background: #10131CD8;
+            border-width: 1px;
+            border-color: root.lvl-color;
+
+            Text {
+                text: entry.level;
+                color: root.lvl-color;
+                font-family: "monospace";
+                font-size: 8.5px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            width: 92px;
+            text: "[" + entry.source + "]";
+            color: Theme.text-secondary;
+            font-family: "monospace";
+            font-size: 10.5px;
+            font-weight: 600;
+            vertical-alignment: top;
+            overflow: elide;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            text: entry.message;
+            color: entry.level == "ERROR"
+                ? #FCA5A5
+                : (entry.level == "WARN" ? #FDE68A : Theme.text-primary);
+            font-family: "monospace";
+            font-size: 10.5px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System Workspace
+// ---------------------------------------------------------------------------
+
+export component SystemWorkspace inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    // Two-layer seam-free radial aurora matching Dashboard, Calibration, Transport & Packets
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A8183454 0%,
+            #D42A4930 25%,
+            #3E1D4B22 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.15;
+        x: parent.width * 0.48 - tail-d * 0.35;
+        y: parent.height * 0.50 - tail-d * 0.42;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF22 0%,
+            #5BC0EB12 32%,
+            #3E1D4B0C 56%,
+            #0B0C1000 75%
+        );
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                alignment: LayoutAlignment.start;
+
+                // -----------------------------------------------------------
+                // Card 1: Compact System Health & Recovery Card
+                // -----------------------------------------------------------
+                SysCard {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: LayoutAlignment.center;
+                                spacing: 2px;
+
+                                Text {
+                                    preferred-width: 0px;
+                                    text: "System Health & Recovery";
+                                    color: Theme.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    preferred-width: 0px;
+                                    text: "Subsystem connectivity, audio & optical hardware readiness, and safe fallback stack";
+                                    color: Theme.text-secondary;
+                                    font-size: 10.5px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+
+                                Rectangle {
+                                    width: hc-lbl.preferred-width + 16px;
+                                    height: 24px;
+                                    border-radius: 5px;
+                                    background: #0B0C10B8;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+
+                                    hc-lbl := Text {
+                                        text: "Last check: " + (SystemState.last-health-check != "" ? SystemState.last-health-check : "Pending");
+                                        color: Theme.text-secondary;
+                                        font-family: "monospace";
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3-Column Subsystem Status Grid
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            SysHealthTile {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                label: "BACKEND / ENGINE STATUS";
+                                value: SystemState.backend-status;
+                                detail: SystemState.backend-detail;
+                                accent: SystemState.backend-status == "Connected"
+                                    ? Theme.led-live
+                                    : (SystemState.backend-status == "Degraded" ? #F59E0B : Theme.cd-glint-b);
+                            }
+
+                            SysHealthTile {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                label: "AUDIO & OPTICAL HARDWARE";
+                                value: SystemState.hardware-status;
+                                detail: SystemState.hardware-detail;
+                                accent: SystemState.hardware-status == "Ready" ? Theme.led-live : #F87171;
+                            }
+
+                            SysHealthTile {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                label: "FALLBACK STACK";
+                                value: SystemState.fallback-status;
+                                detail: SystemState.fallback-detail;
+                                accent: Theme.cd-glint-b;
+                            }
+                        }
+
+                        // Utility Recovery Actions
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: LayoutAlignment.start;
+
+                            SysActionBtn {
+                                width: 172px;
+                                height: 30px;
+                                accent-blue: true;
+                                enabled: !SystemState.health-checking;
+                                label: SystemState.health-checking ? "Checking Subsystems..." : "Run Quick Health Check";
+                                clicked => { SystemState.run-health-check(); }
+                            }
+
+                            SysActionBtn {
+                                width: 132px;
+                                height: 30px;
+                                label: "Reset UI Cache";
+                                clicked => { SystemState.reset-ui-cache(); }
+                            }
+
+                            SysActionBtn {
+                                width: 152px;
+                                height: 30px;
+                                label: "Open Recovery Log";
+                                clicked => { SystemState.open-recovery-log(); }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Card 2: Self-Test & Loopback Integrity Panel
+                // -----------------------------------------------------------
+                SysCard {
+                    TutorialAnchor {
+                        anchor-id: "sys_selftest_card";
+                    }
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: LayoutAlignment.center;
+                                spacing: 2px;
+
+                                Text {
+                                    preferred-width: 0px;
+                                    text: "Self-Test & Loopback Integrity";
+                                    color: Theme.text-primary;
+                                    font-size: 13.5px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    preferred-width: 0px;
+                                    text: SystemState.test-summary;
+                                    color: SystemState.test-running ? Theme.cd-glint-b : Theme.text-secondary;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                SysActionBtn {
+                                    width: 148px;
+                                    height: 32px;
+                                    primary: true;
+                                    enabled: !SystemState.test-running;
+                                    label: SystemState.test-running ? "Running..." : "Run Full Self-Test";
+                                    clicked => { SystemState.run-full-self-test(); }
+                                }
+
+                                SysActionBtn {
+                                    width: 176px;
+                                    height: 32px;
+                                    accent-blue: true;
+                                    enabled: !SystemState.test-running;
+                                    label: "Run Audio Loopback Test";
+                                    clicked => { SystemState.run-loopback-test(); }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            for step in SystemState.test-steps: SysTestRow {
+                                step: step;
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Card 3: Live Activity & System Logs Console
+                // -----------------------------------------------------------
+                SysCard {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        // Row 1: Title, Buffer Cap Badge, & Action Buttons
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                text: "Live Activity & System Logs";
+                                color: Theme.text-primary;
+                                font-size: 13.5px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+
+                                Rectangle {
+                                    width: cap-lbl.preferred-width + 14px;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: #0B0C10B8;
+                                    border-width: 1px;
+                                    border-color: SystemState.log-viewport-capped ? #F59E0B88 : Theme.border-hairline;
+
+                                    cap-lbl := Text {
+                                        text: "Cap: " + SystemState.log-buffer-cap + (SystemState.log-viewport-capped ? " · Showing latest 250" : "");
+                                        color: SystemState.log-viewport-capped ? #FDE68A : Theme.text-secondary;
+                                        font-family: "monospace";
+                                        font-size: 9.5px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                SysActionBtn {
+                                    width: 92px;
+                                    height: 28px;
+                                    label: "Copy Logs";
+                                    clicked => { SystemState.copy-logs(); }
+                                }
+                                SysActionBtn {
+                                    width: 128px;
+                                    height: 28px;
+                                    label: "Export Log File...";
+                                    clicked => { SystemState.export-log-file(); }
+                                }
+                                SysActionBtn {
+                                    width: 88px;
+                                    height: 28px;
+                                    danger: true;
+                                    label: "Clear View";
+                                    clicked => { SystemState.clear-logs(); }
+                                }
+                            }
+                        }
+
+                        // Row 2: Severity Filter Pills
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                SysLogFilterPill {
+                                    label: "All";
+                                    count: SystemState.log-count-all;
+                                    active: SystemState.log-filter == "all";
+                                    clicked => { SystemState.select-log-filter("all"); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                SysLogFilterPill {
+                                    label: "Info";
+                                    count: SystemState.log-count-info;
+                                    active: SystemState.log-filter == "info";
+                                    clicked => { SystemState.select-log-filter("info"); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                SysLogFilterPill {
+                                    label: "Warn";
+                                    count: SystemState.log-count-warn;
+                                    active: SystemState.log-filter == "warn";
+                                    accent: #F59E0B;
+                                    highlight-nonempty: true;
+                                    clicked => { SystemState.select-log-filter("warn"); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                SysLogFilterPill {
+                                    label: "Error";
+                                    count: SystemState.log-count-error;
+                                    active: SystemState.log-filter == "error";
+                                    accent: #F87171;
+                                    highlight-nonempty: true;
+                                    clicked => { SystemState.select-log-filter("error"); }
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        // Row 3: Subsystem Tag Filter Strip
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+
+                                Text {
+                                    text: "TAG";
+                                    color: Theme.text-muted;
+                                    font-family: "monospace";
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.6px;
+                                }
+                            }
+
+                            ScrollView {
+                                horizontal-stretch: 1;
+                                height: 28px;
+                                vertical-scrollbar-policy: always-off;
+                                horizontal-scrollbar-policy: as-needed;
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    alignment: LayoutAlignment.start;
+
+                                    for tag-id in [
+                                        "ALL", "SYSTEM", "PACKETS", "SETTINGS", "INFO",
+                                        "VIDEO", "RETRO", "CAL", "DATA", "MUSIC",
+                                        "TRANSPORT", "NAV", "UI"
+                                    ]: VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+
+                                        SysTagPill {
+                                            label: tag-id;
+                                            active: SystemState.log-tag-filter == tag-id;
+                                            clicked => { SystemState.select-log-tag-filter(tag-id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Monospace Scrollable Log Viewport
+                        Rectangle {
+                            height: 224px;
+                            border-radius: 7px;
+                            background: #07090EEB;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+                            clip: true;
+
+                            if SystemState.filtered-log-count > 0: ScrollView {
+                                width: parent.width;
+                                height: parent.height;
+                                horizontal-scrollbar-policy: always-off;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    alignment: LayoutAlignment.start;
+
+                                    for entry in SystemState.filtered-logs: SysLogRow {
+                                        entry: entry;
+                                    }
+                                }
+                            }
+
+                            if SystemState.filtered-log-count == 0: VerticalLayout {
+                                width: parent.width;
+                                height: parent.height;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                alignment: LayoutAlignment.center;
+
+                                Text {
+                                    text: SystemState.log-count-all == 0
+                                        ? "Session log cleared — navigate or trigger controls across Reely to record events."
+                                        : "No log entries match the active severity (" + SystemState.log-filter + ") and tag (" + SystemState.log-tag-filter + ") filters.";
+                                    color: Theme.text-muted;
+                                    font-family: "monospace";
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pinned Status Footer Bar
+        Rectangle {
+            height: 30px;
+            background: #0D0E15EB;
+            border-width: 1px;
+            border-color: Theme.border-hairline;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: SystemState.log-count-error > 0 || SystemState.backend-status == "Degraded"
+                            ? #F59E0B
+                            : (SystemState.backend-status == "Connected" ? Theme.led-live : Theme.cd-glint-b);
+                    }
+                }
+
+                Text {
+                    preferred-width: 0px;
+                    text: SystemState.status-line;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}

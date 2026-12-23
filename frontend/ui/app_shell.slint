@@ -1,0 +1,650 @@
+import { Theme } from "theme.slint";
+import { AppState, CalibrationState, DashboardState, TutorialState } from "state.slint";
+import { MediaStudioWorkspace } from "media_studio.slint";
+import { MediaMusicPage } from "media_music_page.slint";
+import { DataArchivalWorkspace } from "data_archival.slint";
+import { RetroSandboxWorkspace } from "retro_sandbox.slint";
+import { TapeTransportWorkspace } from "tape_transport.slint";
+import { CalibrationWorkspace } from "calibration.slint";
+import { InfoWorkspace } from "info_page.slint";
+import { PacketsWorkspace } from "packets.slint";
+import { SystemWorkspace } from "system.slint";
+import { SettingsWorkspace } from "settings.slint";
+import { TutorialAnchor } from "tutorial_anchor.slint";
+
+export struct NavEntry {
+    id: string,
+    label: string,
+    short-code: string,
+}
+
+component SidebarItem inherits Rectangle {
+    in property <string> item-id;
+    in property <string> label;
+    in property <string> short-code;
+    in property <bool> collapsed: false;
+    in property <bool> active: false;
+    in property <bool> glow-pulse: false;
+    in property <string> tutorial-anchor-id: "";
+
+    callback clicked();
+    callback hovered(length);
+
+    height: AppState.compact-density ? 30px : 36px;
+    border-radius: 6px;
+    clip: true;
+    background: active ? Theme.active-pill-bg : transparent;
+    border-width: 1px;
+    border-color: glow-pulse
+        ? Theme.refract-border
+        : (active
+            ? Theme.refract-border
+            : @linear-gradient(135deg, #A818344A 0%, #3E1D4B4A 52%, #5BC0EB4A 100%));
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 130ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 180ms; }
+
+    // Brighter in-box horizontal gradient wash on hover
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 6px;
+        opacity: (!active && ta.has-hover) ? 1.0 : 0.0;
+        background: @linear-gradient(
+            90deg,
+            #A818347A 0%,
+            #4895EF42 56%,
+            #00000000 100%
+        );
+        animate opacity { duration: AppState.reduced-motion ? 0ms : 150ms; }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+        changed has-hover => {
+            if self.has-hover {
+                root.hovered(root.absolute-position.y + root.height / 2);
+            } else {
+                DashboardState.clear-hover();
+            }
+        }
+    }
+
+    if root.tutorial-anchor-id != "": TutorialAnchor {
+        anchor-id: root.tutorial-anchor-id;
+    }
+
+    HorizontalLayout {
+        padding-left: root.collapsed ? 0px : 12px;
+        padding-right: root.collapsed ? 0px : 10px;
+        spacing: 10px;
+        alignment: root.collapsed ? LayoutAlignment.center : LayoutAlignment.start;
+
+        // Compact monogram badge
+        Rectangle {
+            width: 22px;
+            height: 22px;
+            border-radius: 5px;
+            y: (parent.height - self.height) / 2;
+            background: active ? #FFFFFF22 : (glow-pulse ? Theme.plum-bridge : Theme.surface);
+            border-width: 1px;
+            border-color: glow-pulse ? Theme.cd-glint-mid : (active ? #FFFFFF33 : Theme.border-hairline);
+
+            Text {
+                text: root.short-code;
+                color: active ? #FFFFFF : (glow-pulse ? Theme.cd-glint-b : Theme.text-secondary);
+                font-size: 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.collapsed: Text {
+            text: root.label;
+            color: active ? #FFFFFF : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            font-size: 12.5px;
+            font-weight: active ? 600 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component AppShell inherits Rectangle {
+    background: Theme.obsidian;
+
+    // Live geometry exposed cleanly for layout checks
+    out property <length> content-abs-y: content-host.absolute-position.y;
+    out property <length> content-h: content-host.height;
+
+    property <[NavEntry]> nav-bottom: [
+        { id: "packets", label: "Installed Packets", short-code: "PK" },
+        { id: "system", label: "System", short-code: "SY" },
+    ];
+
+    HorizontalLayout {
+        // 1. Minimal Collapsible Left Sidebar
+        sidebar := Rectangle {
+            width: AppState.sidebar-collapsed ? 62px : 216px;
+            background: Theme.sidebar-bg;
+            border-width: 1px;
+            border-color: Theme.border-hairline;
+
+            animate width { duration: AppState.reduced-motion ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+            VerticalLayout {
+                padding: AppState.compact-density ? 8px : 10px;
+                spacing: AppState.compact-density ? 6px : 10px;
+
+                // Brand Header (Sole Home Button -> Dashboard) + Collapse Handle
+                HorizontalLayout {
+                    height: 48px;
+                    spacing: 6px;
+
+                    logo-btn := Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 7px;
+                        background: AppState.active-page == "dashboard"
+                            ? #19121C
+                            : (logo-ta.has-hover ? Theme.elevated : #13141C);
+                        border-width: 1px;
+                        border-color: AppState.active-page == "dashboard"
+                            ? Theme.refract-border
+                            : (logo-ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline);
+
+                        animate background { duration: AppState.reduced-motion ? 0ms : 140ms; }
+                        animate border-color { duration: AppState.reduced-motion ? 0ms : 160ms; }
+
+                        logo-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { AppState.navigate("dashboard"); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: AppState.sidebar-collapsed ? 0px : 8px;
+                            spacing: 8px;
+                            alignment: AppState.sidebar-collapsed ? LayoutAlignment.center : LayoutAlignment.start;
+
+                            Image {
+                                width: 26px;
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../assets/reely_logo.png");
+                                image-fit: contain;
+                            }
+
+                            if !AppState.sidebar-collapsed: VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                Text {
+                                    text: "REELY";
+                                    color: Theme.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 800;
+                                    letter-spacing: 1.4px;
+                                }
+                                Text {
+                                    text: AppState.active-page == "dashboard" ? "HOME · ACTIVE" : "RETURN HOME";
+                                    color: AppState.active-page == "dashboard"
+                                        ? Theme.crimson-hover
+                                        : (logo-ta.has-hover ? Theme.cd-glint-b : Theme.text-muted);
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.9px;
+                                }
+                            }
+                        }
+                    }
+
+                    collapse-btn := Rectangle {
+                        width: 24px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 5px;
+                        background: col-ta.has-hover ? Theme.elevated : transparent;
+                        border-width: 1px;
+                        border-color: col-ta.has-hover ? Theme.border-hairline : transparent;
+
+                        col-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { AppState.toggle-sidebar(); }
+                        }
+
+                        Text {
+                            text: AppState.sidebar-collapsed ? ">" : "<";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                // Primary Categories (optional studios follow Settings visibility toggles)
+                SidebarItem {
+                    item-id: "data_archival";
+                    label: "Data & Archival";
+                    short-code: "DA";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "data_archival";
+                    clicked => { AppState.navigate("data_archival"); }
+                    hovered(cy) => { DashboardState.hover-nav-target("data_archival", (cy - root.content-abs-y) / 1px); }
+                }
+                SidebarItem {
+                    item-id: "video_studio";
+                    label: "Video Studio";
+                    short-code: "VS";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "video_studio";
+                    clicked => { AppState.navigate("video_studio"); }
+                    hovered(cy) => { DashboardState.hover-nav-target("video_studio", (cy - root.content-abs-y) / 1px); }
+                }
+                if AppState.show-music-studio: SidebarItem {
+                    item-id: "media_music";
+                    label: "Music Studio";
+                    short-code: "MS";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "media_music";
+                    clicked => { AppState.navigate("media_music"); }
+                    hovered(cy) => { DashboardState.hover-nav-target("media_music", (cy - root.content-abs-y) / 1px); }
+                }
+                if AppState.show-retro-sandbox: SidebarItem {
+                    item-id: "retro_sandbox";
+                    label: "Retro Sandbox";
+                    short-code: "RS";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "retro_sandbox";
+                    clicked => { AppState.navigate("retro_sandbox"); }
+                    hovered(cy) => { DashboardState.hover-nav-target("retro_sandbox", (cy - root.content-abs-y) / 1px); }
+                }
+                if AppState.show-tape-transport: SidebarItem {
+                    item-id: "tape_transport";
+                    label: "Tape Transport";
+                    short-code: "TT";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "tape_transport";
+                    clicked => { AppState.navigate("tape_transport"); }
+                    hovered(cy) => { DashboardState.hover-nav-target("tape_transport", (cy - root.content-abs-y) / 1px); }
+                }
+                SidebarItem {
+                    item-id: "calibration";
+                    label: "Calibration";
+                    short-code: "CL";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "calibration";
+                    clicked => { AppState.navigate("calibration"); }
+                    hovered(cy) => { DashboardState.hover-nav-target("calibration", (cy - root.content-abs-y) / 1px); }
+                }
+
+                // Permanent Info item
+                info-nav-item := SidebarItem {
+                    item-id: "info";
+                    label: "Info";
+                    short-code: "IN";
+                    tutorial-anchor-id: "nav_info";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "info";
+                    clicked => { AppState.navigate("info"); }
+                    hovered(cy) => {
+                        DashboardState.hover-nav-target("info", (cy - root.content-abs-y) / 1px);
+                    }
+                }
+
+                for item in root.nav-bottom: SidebarItem {
+                    item-id: item.id;
+                    label: item.label;
+                    short-code: item.short-code;
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == item.id;
+                    clicked => { AppState.navigate(item.id); }
+                    hovered(cy) => {
+                        DashboardState.hover-nav-target(item.id, (cy - root.content-abs-y) / 1px);
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                // Pinned bottom-left Settings item (never shifts regardless of packet/section count)
+                settings-nav-item := SidebarItem {
+                    item-id: "settings";
+                    label: "Settings";
+                    short-code: "ST";
+                    collapsed: AppState.sidebar-collapsed;
+                    active: AppState.active-page == "settings";
+                    clicked => { AppState.navigate("settings"); }
+                    hovered(cy) => {
+                        DashboardState.hover-nav-target("settings", (cy - root.content-abs-y) / 1px);
+                    }
+                }
+
+                if !AppState.sidebar-collapsed: Text {
+                    text: AppState.app-version-label;
+                    color: Theme.text-muted;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        // 2. Right Workspace Column (Header + Page Content)
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            // Top Header Bar
+            header-bar := Rectangle {
+                height: 54px;
+                background: Theme.obsidian;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 16px;
+                    spacing: 10px;
+
+                    // Active Page Title (left)
+                    Text {
+                        text: AppState.active-page-title;
+                        color: Theme.text-primary;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    // Floating Telemetry Status Pill
+                    Rectangle {
+                        height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 15px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: AppState.telemetry-locked ? Theme.border-hairline : Theme.warn-amber;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                y: (parent.height - self.height) / 2;
+                                background: AppState.telemetry-locked ? Theme.led-live : Theme.warn-amber;
+                            }
+
+                            Text {
+                                text: AppState.telemetry-pill;
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Side-by-Side Segmented Volume Meter With Live % Swap (held on hover/drag + 1.8s after release)
+                    Rectangle {
+                        property <bool> show-pct-now: AppState.vol-show-pct || vol-ta.has-hover || vol-ta.pressed;
+                        width: 144px;
+                        height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: show-pct-now ? Theme.cd-glint-mid : Theme.border-hairline;
+
+                        animate border-color { duration: AppState.reduced-motion ? 0ms : 140ms; }
+
+                        TutorialAnchor { anchor-id: "top_volume"; }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 7px;
+
+                            Text {
+                                width: 32px;
+                                text: show-pct-now
+                                    ? (Math.round(AppState.volume * 100) + "%")
+                                    : "VOL";
+                                color: show-pct-now ? Theme.cd-glint-b : Theme.text-muted;
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-alignment: left;
+                            }
+
+                            vol-track := Rectangle {
+                                horizontal-stretch: 1;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                                background: transparent;
+
+                                HorizontalLayout {
+                                    spacing: 2px;
+                                    for seg_idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]: Rectangle {
+                                        property <float> seg-thresh: (seg_idx + 0.5) / 10.0;
+                                        property <bool> lit: AppState.volume >= seg-thresh;
+
+                                        horizontal-stretch: 1;
+                                        height: parent.height;
+                                        border-radius: 2px;
+                                        background: lit
+                                            ? (seg_idx >= 8
+                                                ? Theme.cd-glint-mid
+                                                : (seg_idx >= 5 ? Theme.plum-bridge : Theme.crimson-hover))
+                                            : Theme.elevated;
+                                    }
+                                }
+
+                                vol-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    moved => {
+                                        if self.pressed {
+                                            AppState.set-volume(clamp(self.mouse-x / max(1px, parent.width), 0.0, 1.0));
+                                        }
+                                    }
+                                    clicked => {
+                                        AppState.set-volume(clamp(self.mouse-x / max(1px, parent.width), 0.0, 1.0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Persistent Universal Eject Button (1.5s animated busy state + immediate daemon cutoff)
+                    eject-btn := Rectangle {
+                        width: AppState.eject-busy ? 98px : 72px;
+                        height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: AppState.eject-busy
+                            ? Theme.plum-bridge
+                            : (eject-ta.has-hover ? Theme.elevated : Theme.surface);
+                        border-width: 1px;
+                        border-color: AppState.eject-busy
+                            ? Theme.refract-border
+                            : (eject-ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline);
+
+                        animate width { duration: AppState.reduced-motion ? 0ms : 150ms; }
+                        animate background { duration: AppState.reduced-motion ? 0ms : 150ms; }
+
+                        TutorialAnchor { anchor-id: "top_eject"; }
+
+                        eject-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                AppState.trigger-eject();
+                            }
+                        }
+
+                        Text {
+                            text: AppState.eject-busy ? "Ejecting..." : "Eject";
+                            color: AppState.eject-busy ? Theme.cd-glint-b : Theme.text-primary;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Calibration Badge
+                    cal-btn := Rectangle {
+                        max-width: 240px;
+                        height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: AppState.cal-active ? #102B1E : Theme.surface;
+                        border-width: 1px;
+                        border-color: AppState.cal-active ? Theme.led-live : Theme.border-hairline;
+
+                        TutorialAnchor { anchor-id: "top_cal"; }
+
+                        cal-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { AppState.toggle-calibration(); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: AppState.cal-active
+                                    ? ("CAL: ACTIVE (" + CalibrationState.active-deck-name + ")")
+                                    : "CAL: BYPASSED";
+                                color: AppState.cal-active ? Theme.led-live : Theme.text-secondary;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // Subtle DEV Mode Status Badge (visible only when Developer Mode is ON)
+                    if AppState.developer-mode: Rectangle {
+                        width: 48px;
+                        height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: dev-pill-ta.has-hover ? #3B210AE8 : #26160AE0;
+                        border-width: 1px;
+                        border-color: #F59E0B88;
+
+                        dev-pill-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { AppState.navigate("settings"); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 7px;
+                            padding-right: 7px;
+                            spacing: 5px;
+                            alignment: LayoutAlignment.center;
+
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: #FBBF24;
+                            }
+
+                            Text {
+                                text: "DEV";
+                                color: #FBBF24;
+                                font-family: "monospace";
+                                font-size: 10px;
+                                font-weight: 800;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Milestone 0 Sim Test Harness Button (F9 — Developer Mode only)
+                    if AppState.developer-mode: Rectangle {
+                        width: 64px;
+                        height: 30px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: AppState.sim-popover-open ? Theme.crimson : Theme.surface;
+                        border-width: 1px;
+                        border-color: AppState.sim-popover-open ? Theme.refract-border : Theme.border-hairline;
+
+                        sim-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { AppState.sim-popover-open = !AppState.sim-popover-open; }
+                        }
+
+                        Text {
+                            text: "Sim F9";
+                            color: AppState.sim-popover-open ? #FFFFFF : Theme.cd-glint-b;
+                            font-size: 11px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Main Content Host
+            content-host := Rectangle {
+                vertical-stretch: 1;
+                background: Theme.obsidian;
+                if AppState.active-page == "data_archival": DataArchivalWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "video_studio": MediaStudioWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "media_music": MediaMusicPage {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "retro_sandbox": RetroSandboxWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "tape_transport": TapeTransportWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "calibration": CalibrationWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "info": InfoWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "packets": PacketsWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if AppState.active-page == "system": SystemWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                @children
+                if AppState.active-page == "settings": SettingsWorkspace {
+                    width: parent.width;
+                    height: parent.height;
+                }
+            }
+        }
+    }
+}

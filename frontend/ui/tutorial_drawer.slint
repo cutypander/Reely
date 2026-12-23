@@ -1,0 +1,274 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, TutorialState, TutorialTrackEntry } from "state.slint";
+
+component TrackCard inherits Rectangle {
+    in property <TutorialTrackEntry> item;
+    callback clicked();
+
+    min-height: 86px;
+    clip: true;
+    border-radius: 9px;
+    background: ta.has-hover ? Theme.elevated : Theme.surface;
+    border-width: 1px;
+    border-color: ta.has-hover
+        ? Theme.refract-border
+        : (item.completed ? #2ECC7166 : Theme.border-hairline);
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 130ms; }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 11px;
+
+        Rectangle {
+            width: 4px;
+            border-radius: 2px;
+            background: ta.has-hover
+                ? Theme.cd-glint-mid
+                : (item.completed ? Theme.led-live : Theme.crimson);
+        }
+
+        lay := VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.start;
+            spacing: 5px;
+
+            HorizontalLayout {
+                spacing: 6px;
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        height: 18px;
+                        width: cat-lbl.preferred-width + 12px;
+                        border-radius: 3px;
+                        background: #0B0C10B8;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+
+                        cat-lbl := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: root.item.category;
+                            color: Theme.cd-glint-b;
+                            font-family: "monospace";
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                if root.item.completed: VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        height: 18px;
+                        width: done-lbl.preferred-width + 12px;
+                        border-radius: 3px;
+                        background: #0D291EE0;
+                        border-width: 1px;
+                        border-color: #2ECC7188;
+
+                        done-lbl := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "✓ DONE";
+                            color: Theme.led-live;
+                            font-family: "monospace";
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.item.steps-label;
+                    color: ta.has-hover ? Theme.cd-glint-b : Theme.text-muted;
+                    font-family: "monospace";
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: root.item.title;
+                color: Theme.text-primary;
+                font-size: 13px;
+                font-weight: 700;
+                horizontal-alignment: left;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: root.item.subtitle;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                horizontal-alignment: left;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component TutorialDrawer inherits Rectangle {
+    property <bool> is-open: TutorialState.drawer-open;
+
+    visible: is-open || drawer.x < root.width;
+    x: 0px;
+    y: 0px;
+    background: is-open ? #05060888 : #05060800;
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 180ms; }
+
+    if is-open: TouchArea {
+        clicked => { TutorialState.drawer-open = false; }
+    }
+
+    drawer := Rectangle {
+        width: 404px;
+        height: parent.height;
+        x: root.is-open ? parent.width - self.width : parent.width;
+        y: 0px;
+        background: Theme.sidebar-bg;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        animate x { duration: AppState.reduced-motion ? 0ms : 210ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: LayoutAlignment.center;
+                    spacing: 3px;
+                    Text {
+                        text: "INTERACTIVE WALKTHROUGHS";
+                        color: Theme.cd-glint-b;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        letter-spacing: 1.1px;
+                        horizontal-alignment: left;
+                    }
+                    Text {
+                        text: "Choose a Suite Tutorial";
+                        color: Theme.text-primary;
+                        font-size: 17.5px;
+                        font-weight: 700;
+                        horizontal-alignment: left;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: cl-ta.has-hover ? Theme.crimson : Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+
+                        cl-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { TutorialState.drawer-open = false; }
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "×";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Step through real studio controls in DRY RUN safety — performing the highlighted control auto-advances.";
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    horizontal-alignment: left;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: max(84px, done-count-lbl.preferred-width + 16px);
+                        height: 24px;
+                        border-radius: 5px;
+                        background: TutorialState.completed-count > 0 ? #0D291EE0 : #0B0C10B8;
+                        border-width: 1px;
+                        border-color: TutorialState.completed-count > 0 ? #2ECC7177 : Theme.border-hairline;
+
+                        done-count-lbl := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: TutorialState.completed-count + " / " + TutorialState.tracks.length + " DONE";
+                            color: TutorialState.completed-count > 0 ? Theme.led-live : Theme.text-muted;
+                            font-family: "monospace";
+                            font-size: 9px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-hairline; }
+
+            ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+
+                VerticalLayout {
+                    spacing: 10px;
+                    padding-right: 8px;
+                    padding-bottom: 6px;
+                    alignment: LayoutAlignment.start;
+
+                    for tr in TutorialState.tracks: TrackCard {
+                        item: tr;
+                        clicked => {
+                            TutorialState.drawer-open = false;
+                            TutorialState.start-track(tr.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

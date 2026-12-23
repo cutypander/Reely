@@ -1,0 +1,1190 @@
+// Installed Packets (Packet Manager) — Updates & Packet Sync Header + SpoolSwitch Module Cards
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, PacketEntry, PacketsState } from "state.slint";
+import { SpoolSwitch } from "spool_switch.slint";
+import { TutorialAnchor } from "tutorial_anchor.slint";
+
+component PktCard inherits Rectangle {
+    border-radius: 9px;
+    background: #14151DC4;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+}
+
+component PktActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-amber: false;
+    in property <bool> accent-blue: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    opacity: enabled ? 1.0 : 0.50;
+    background: primary
+        ? (ta.has-hover
+            ? @linear-gradient(90deg, #D42A4978 0%, #3E1D4B44 68%, #14151D26 100%)
+            : @linear-gradient(90deg, #A8183458 0%, #3E1D4B34 68%, #14151D18 100%))
+        : (accent-amber
+            ? (ta.has-hover ? #3B280BE0 : #2A1D08C8)
+            : (accent-blue
+                ? (ta.has-hover ? #16324DCC : #10243899)
+                : (danger
+                    ? (ta.has-hover ? #3D101BE0 : #240B12B0)
+                    : (ta.has-hover ? #1B1D28E8 : #181A24CC))));
+    border-width: 1px;
+    border-color: primary
+        ? Theme.refract-border
+        : (accent-amber
+            ? (ta.has-hover ? #FBBF24 : #F59E0B)
+            : (accent-blue
+                ? (ta.has-hover ? Theme.cd-glint-b : #5BC0EB88)
+                : (danger
+                    ? (ta.has-hover ? #F87171 : #A8183470)
+                    : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline))));
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.label;
+        color: primary
+            ? #FFFFFF
+            : (accent-amber
+                ? #FDE68A
+                : (accent-blue
+                    ? Theme.cd-glint-b
+                    : (danger ? #FCA5A5 : Theme.text-primary)));
+        font-size: 11px;
+        font-weight: (primary || accent-amber) ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PktVectorBadge inherits Rectangle {
+    in property <string> icon-kind;
+    in property <bool> is-core: false;
+    in property <bool> enabled: true;
+    in property <bool> update-ready: false;
+
+    property <color> icon-stroke: !enabled
+        ? Theme.text-muted
+        : (update-ready
+            ? #F59E0B
+            : (is-core ? Theme.cd-glint-b : Theme.crimson-hover));
+
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
+    background: !enabled ? #0B0C1090 : #0D0F16DC;
+    border-width: 1px;
+    border-color: !enabled
+        ? Theme.border-hairline
+        : (update-ready ? #F59E0B80 : (is-core ? #4895EF66 : #A8183478));
+
+    // GUI: Desktop monitor + titlebar frame
+    if icon-kind == "gui": Path {
+        width: 22px;
+        height: 22px;
+        x: 8px;
+        y: 8px;
+        viewbox-x: 0.0; viewbox-y: 0.0; viewbox-width: 24.0; viewbox-height: 24.0;
+        fill: transparent;
+        stroke: root.icon-stroke;
+        stroke-width: 1.7px;
+
+        MoveTo { x: 3.0; y: 4.0; } LineTo { x: 21.0; y: 4.0; }
+        LineTo { x: 21.0; y: 17.0; } LineTo { x: 3.0; y: 17.0; } Close { }
+        MoveTo { x: 3.0; y: 8.5; } LineTo { x: 21.0; y: 8.5; }
+        MoveTo { x: 9.0; y: 20.5; } LineTo { x: 15.0; y: 20.5; }
+        MoveTo { x: 12.0; y: 17.0; } LineTo { x: 12.0; y: 20.5; }
+    }
+
+    // CLI: Terminal window & ">_" prompt
+    if icon-kind == "cli": Path {
+        width: 22px;
+        height: 22px;
+        x: 8px;
+        y: 8px;
+        viewbox-x: 0.0; viewbox-y: 0.0; viewbox-width: 24.0; viewbox-height: 24.0;
+        fill: transparent;
+        stroke: root.icon-stroke;
+        stroke-width: 1.7px;
+
+        MoveTo { x: 3.0; y: 5.0; } LineTo { x: 21.0; y: 5.0; }
+        LineTo { x: 21.0; y: 19.0; } LineTo { x: 3.0; y: 19.0; } Close { }
+        MoveTo { x: 7.0; y: 9.5; } LineTo { x: 10.5; y: 12.0; } LineTo { x: 7.0; y: 14.5; }
+        MoveTo { x: 12.0; y: 14.5; } LineTo { x: 17.0; y: 14.5; }
+    }
+
+    // NBSC_Plus: 4:3 CRT tube aperture + baseband scan wave
+    if icon-kind == "video": Path {
+        width: 22px;
+        height: 22px;
+        x: 8px;
+        y: 8px;
+        viewbox-x: 0.0; viewbox-y: 0.0; viewbox-width: 24.0; viewbox-height: 24.0;
+        fill: transparent;
+        stroke: root.icon-stroke;
+        stroke-width: 1.7px;
+
+        MoveTo { x: 3.0; y: 5.0; } LineTo { x: 21.0; y: 5.0; }
+        LineTo { x: 21.0; y: 19.0; } LineTo { x: 3.0; y: 19.0; } Close { }
+        MoveTo { x: 5.5; y: 12.5; } LineTo { x: 8.5; y: 12.5; }
+        LineTo { x: 10.2; y: 8.5; } LineTo { x: 12.6; y: 15.5; }
+        LineTo { x: 14.8; y: 10.5; } LineTo { x: 16.5; y: 12.5; }
+        LineTo { x: 18.5; y: 12.5; }
+    }
+
+    // Data_Archival: Block-packed archival frames
+    if icon-kind == "archive": Path {
+        width: 22px;
+        height: 22px;
+        x: 8px;
+        y: 8px;
+        viewbox-x: 0.0; viewbox-y: 0.0; viewbox-width: 24.0; viewbox-height: 24.0;
+        fill: transparent;
+        stroke: root.icon-stroke;
+        stroke-width: 1.7px;
+
+        MoveTo { x: 5.0; y: 4.0; } LineTo { x: 19.0; y: 4.0; }
+        LineTo { x: 19.0; y: 9.0; } LineTo { x: 5.0; y: 9.0; } Close { }
+        MoveTo { x: 5.0; y: 11.5; } LineTo { x: 19.0; y: 11.5; }
+        LineTo { x: 19.0; y: 19.5; } LineTo { x: 5.0; y: 19.5; } Close { }
+        MoveTo { x: 9.0; y: 15.5; } LineTo { x: 15.0; y: 15.5; }
+    }
+
+    // Music: 3-voice SID spectrum / waveform bars
+    if icon-kind == "music": Path {
+        width: 22px;
+        height: 22px;
+        x: 8px;
+        y: 8px;
+        viewbox-x: 0.0; viewbox-y: 0.0; viewbox-width: 24.0; viewbox-height: 24.0;
+        fill: transparent;
+        stroke: root.icon-stroke;
+        stroke-width: 1.8px;
+
+        MoveTo { x: 5.0; y: 18.5; } LineTo { x: 5.0; y: 10.5; }
+        MoveTo { x: 9.5; y: 18.5; } LineTo { x: 9.5; y: 5.5; }
+        MoveTo { x: 14.0; y: 18.5; } LineTo { x: 14.0; y: 8.5; }
+        MoveTo { x: 18.5; y: 18.5; } LineTo { x: 18.5; y: 12.5; }
+    }
+
+    // Retro_Emu: Chipset / retro cartridge D-pad
+    if icon-kind == "retro": Path {
+        width: 22px;
+        height: 22px;
+        x: 8px;
+        y: 8px;
+        viewbox-x: 0.0; viewbox-y: 0.0; viewbox-width: 24.0; viewbox-height: 24.0;
+        fill: transparent;
+        stroke: root.icon-stroke;
+        stroke-width: 1.7px;
+
+        MoveTo { x: 5.5; y: 5.5; } LineTo { x: 18.5; y: 5.5; }
+        LineTo { x: 18.5; y: 18.5; } LineTo { x: 5.5; y: 18.5; } Close { }
+        MoveTo { x: 12.0; y: 8.5; } LineTo { x: 12.0; y: 15.5; }
+        MoveTo { x: 8.5; y: 12.0; } LineTo { x: 15.5; y: 12.0; }
+        MoveTo { x: 9.0; y: 3.0; } LineTo { x: 9.0; y: 5.5; }
+        MoveTo { x: 15.0; y: 3.0; } LineTo { x: 15.0; y: 5.5; }
+        MoveTo { x: 9.0; y: 18.5; } LineTo { x: 9.0; y: 21.0; }
+        MoveTo { x: 15.0; y: 18.5; } LineTo { x: 15.0; y: 21.0; }
+    }
+}
+
+component PktStatusPill inherits Rectangle {
+    in property <string> status;
+    in property <bool> is-core: false;
+    in property <bool> enabled: true;
+    in property <bool> update-ready: false;
+
+    property <color> pill-fg: update-ready
+        ? #FBBF24
+        : (!enabled
+            ? Theme.text-muted
+            : (is-core ? Theme.cd-glint-b : Theme.led-live));
+
+    width: st-lbl.preferred-width + 16px;
+    height: 20px;
+    border-radius: 4px;
+    background: #0B0C10D8;
+    border-width: 1px;
+    border-color: root.pill-fg;
+
+    st-lbl := Text {
+        text: root.status;
+        color: root.pill-fg;
+        font-size: 9.5px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component PktFilterPill inherits Rectangle {
+    in property <string> label;
+    in property <int> count: 0;
+    in property <bool> active: false;
+    in property <bool> amber-highlight: false;
+    callback clicked();
+
+    width: pill-row.preferred-width + 20px;
+    height: 28px;
+    border-radius: 14px;
+    background: active
+        ? (amber-highlight
+            ? @linear-gradient(90deg, #D9770644 0%, #3E1D4B30 70%, #14151D22 100%)
+            : Theme.active-pill-bg)
+        : (ta.has-hover ? #1B1D28CC : #0B0C10B0);
+    border-width: 1px;
+    border-color: active
+        ? (amber-highlight ? #F59E0B : Theme.refract-border)
+        : (amber-highlight
+            ? #F59E0B88
+            : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline));
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    pill-row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        if amber-highlight: VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: #F59E0B;
+            }
+        }
+
+        Text {
+            text: root.label + " (" + root.count + ")";
+            color: active
+                ? (amber-highlight ? #FDE68A : #FFFFFF)
+                : (amber-highlight ? #FDE68A : (ta.has-hover ? Theme.text-primary : Theme.text-secondary));
+            font-size: 11px;
+            font-weight: (active || amber-highlight) ? 700 : 600;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PktSectionHeader inherits Rectangle {
+    in property <string> title;
+    in property <int> count: 0;
+
+    height: 20px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        Text {
+            text: root.title;
+            color: Theme.text-secondary;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.9px;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: cnt-lbl.preferred-width + 10px;
+                height: 16px;
+                border-radius: 4px;
+                background: #0B0C10C0;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                cnt-lbl := Text {
+                    text: "" + root.count;
+                    color: Theme.text-muted;
+                    font-family: "monospace";
+                    font-size: 9px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                height: 1px;
+                background: Theme.border-hairline;
+            }
+        }
+    }
+}
+
+component PacketRowCard inherits PktCard {
+    in property <PacketEntry> pkt;
+
+    opacity: !pkt.installed ? 0.66 : (pkt.enabled ? 1.0 : 0.78);
+    border-color: pkt.installed && pkt.update-ready
+        ? #F59E0B78
+        : (pkt.modified
+            ? #F59E0B58
+            : (pkt.is-core && pkt.locked ? #4895EF55 : Theme.border-hairline));
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            PktVectorBadge {
+                icon-kind: pkt.icon-kind;
+                is-core: pkt.is-core;
+                enabled: pkt.installed && pkt.enabled;
+                update-ready: pkt.installed && pkt.update-ready;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 4px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    preferred-width: 0px;
+                    text: pkt.name;
+                    color: (pkt.installed && pkt.enabled) ? Theme.text-primary : Theme.text-secondary;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+                    Rectangle {
+                        width: min(ver-lbl.preferred-width + 12px, 148px);
+                        height: 20px;
+                        border-radius: 4px;
+                        background: #0B0C10C0;
+                        border-width: 1px;
+                        border-color: (pkt.installed && pkt.update-ready) ? #F59E0B88 : Theme.border-hairline;
+
+                        ver-lbl := Text {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            text: (pkt.installed && pkt.update-ready)
+                                ? (pkt.version + " -> " + pkt.available-version)
+                                : pkt.version;
+                            color: (pkt.installed && pkt.update-ready) ? #FDE68A : Theme.text-secondary;
+                            font-family: "monospace";
+                            font-size: 10px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+                    PktStatusPill {
+                        status: pkt.status-label;
+                        is-core: pkt.is-core;
+                        enabled: pkt.installed && pkt.enabled;
+                        update-ready: pkt.installed && pkt.update-ready;
+                    }
+                }
+
+                if pkt.modified: VerticalLayout {
+                    alignment: LayoutAlignment.center;
+                    Rectangle {
+                        width: min(mod-lbl.preferred-width + 14px, 156px);
+                        height: 20px;
+                        border-radius: 4px;
+                        background: #2A1D08CC;
+                        border-width: 1px;
+                        border-color: #F59E0B99;
+
+                        mod-lbl := Text {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            text: pkt.modified-reason != ""
+                                ? ("Modified · " + pkt.modified-reason)
+                                : "Modified";
+                            color: #FDE68A;
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Text {
+                    preferred-width: 0px;
+                    text: pkt.is-core ? "CORE PACK" : "FEATURE PACK";
+                    color: Theme.text-muted;
+                    font-size: 9px;
+                    font-weight: 700;
+                    letter-spacing: 0.7px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+
+            Text {
+                text: pkt.description;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            Text {
+                preferred-width: 0px;
+                text: (pkt.is-core && pkt.locked)
+                    ? ("Workspaces: " + pkt.workspaces + "  ·  Locked core pack (cannot be disabled or uninstalled)")
+                    : (pkt.is-core
+                        ? ("Workspaces: " + pkt.workspaces + "  ·  Core pack (disable-only, cannot be uninstalled)")
+                        : (!pkt.installed
+                            ? ("Workspaces: " + pkt.workspaces + "  ·  Not installed on disk (0 B RAM)")
+                            : ("Workspaces: " + pkt.workspaces)));
+                color: (pkt.is-core && pkt.locked) ? Theme.cd-glint-mid : Theme.text-muted;
+                font-family: "monospace";
+                font-size: 9.5px;
+                overflow: elide;
+            }
+        }
+
+        // Right-side lifecycle actions + custom SpoolSwitch
+        HorizontalLayout {
+            spacing: 10px;
+
+            VerticalLayout {
+                alignment: LayoutAlignment.center;
+
+                HorizontalLayout {
+                    spacing: 6px;
+
+                    if pkt.is-core: PktActionBtn {
+                        width: 112px;
+                        height: 30px;
+                        label: "Reinstall / Verify";
+                        clicked => {
+                            PacketsState.verify-packet(pkt.id);
+                        }
+                    }
+
+                    if !pkt.is-core && pkt.installed && pkt.update-ready: PktActionBtn {
+                        width: 64px;
+                        height: 30px;
+                        accent-amber: true;
+                        label: "Update";
+                        clicked => {
+                            PacketsState.packet-action(pkt.id);
+                        }
+                    }
+
+                    if !pkt.is-core && pkt.installed: PktActionBtn {
+                        width: 112px;
+                        height: 30px;
+                        label: "Reinstall / Verify";
+                        clicked => {
+                            PacketsState.verify-packet(pkt.id);
+                        }
+                    }
+
+                    if !pkt.is-core && pkt.installed: PktActionBtn {
+                        width: 72px;
+                        height: 30px;
+                        danger: true;
+                        label: "Uninstall";
+                        clicked => {
+                            PacketsState.uninstall-packet(pkt.id);
+                        }
+                    }
+
+                    if !pkt.is-core && !pkt.installed: PktActionBtn {
+                        width: 112px;
+                        height: 30px;
+                        primary: true;
+                        label: "Install";
+                        clicked => {
+                            PacketsState.install-packet(pkt.id);
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: LayoutAlignment.center;
+                Rectangle {
+                    width: 1px;
+                    height: 28px;
+                    background: Theme.border-hairline;
+                }
+            }
+
+            VerticalLayout {
+                alignment: LayoutAlignment.center;
+                SpoolSwitch {
+                    checked: pkt.installed && pkt.enabled;
+                    locked: pkt.locked || !pkt.installed;
+                    show-state-text: true;
+                    on-label: pkt.is-core ? "CORE" : "ON";
+                    off-label: "OFF";
+                    toggled => {
+                        PacketsState.toggle-packet(pkt.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Installed Packets Workspace
+// ---------------------------------------------------------------------------
+
+export component PacketsWorkspace inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    // Two-layer seam-free radial aurora matching Dashboard, Calibration, Transport & Archival
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A8183454 0%,
+            #D42A4930 25%,
+            #3E1D4B22 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.15;
+        x: parent.width * 0.48 - tail-d * 0.35;
+        y: parent.height * 0.50 - tail-d * 0.42;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF22 0%,
+            #5BC0EB12 32%,
+            #3E1D4B0C 56%,
+            #0B0C1000 75%
+        );
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                alignment: LayoutAlignment.start;
+
+                // -----------------------------------------------------------
+                // Card 1: Pronounced Updates & Packet Sync Header Card
+                // -----------------------------------------------------------
+                PktCard {
+                    border-color: PacketsState.pending-updates > 0
+                        ? #F59E0B66
+                        : Theme.border-hairline;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        // Header Row: Title + Edition Pill + Rescan
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: LayoutAlignment.center;
+                                spacing: 2px;
+
+                                Text {
+                                    preferred-width: 0px;
+                                    text: "Installed Packets";
+                                    color: Theme.text-primary;
+                                    font-size: 14.5px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    preferred-width: 0px;
+                                    text: "Inspect modular Reely packs, toggle boot loading with cassette spools, and sync upstream updates";
+                                    color: Theme.text-secondary;
+                                    font-size: 10.5px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                Rectangle {
+                                    width: ed-lbl.preferred-width + 18px;
+                                    height: 28px;
+                                    border-radius: 6px;
+                                    background: #0B0C10B8;
+                                    border-width: 1px;
+                                    border-color: PacketsState.edition-is-lite ? #F59E0B88 : Theme.border-hairline;
+
+                                    ed-lbl := Text {
+                                        text: PacketsState.edition-badge;
+                                        color: PacketsState.edition-is-lite ? #FDE68A : Theme.cd-glint-b;
+                                        font-family: "monospace";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                PktActionBtn {
+                                    width: 90px;
+                                    height: 28px;
+                                    label: "Rescan";
+                                    clicked => { PacketsState.rescan-packets(); }
+                                }
+                            }
+                        }
+
+                        // Structured Updates & Packet Sync Sub-Panel
+                        Rectangle {
+                            border-radius: 7px;
+                            background: #0B0C10A6;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+
+                                // Top Sync Row: Status Pill + Channel + Last Checked | Auto-Updates SpoolSwitch
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            alignment: LayoutAlignment.center;
+                                            Rectangle {
+                                                width: sync-lbl.preferred-width + 24px;
+                                                height: 24px;
+                                                border-radius: 5px;
+                                                background: #141722EB;
+                                                border-width: 1px;
+                                                border-color: PacketsState.sync-state == "updates_available"
+                                                    ? #F59E0B99
+                                                    : (PacketsState.sync-state == "up_to_date"
+                                                        ? #2ECC7188
+                                                        : (PacketsState.sync-state == "checking" ? Theme.cd-glint-b : Theme.border-hairline));
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 6px;
+
+                                                    VerticalLayout {
+                                                        alignment: LayoutAlignment.center;
+                                                        Rectangle {
+                                                            width: 7px;
+                                                            height: 7px;
+                                                            border-radius: 3.5px;
+                                                            background: PacketsState.sync-state == "updates_available"
+                                                                ? #F59E0B
+                                                                : (PacketsState.sync-state == "up_to_date"
+                                                                    ? Theme.led-live
+                                                                    : (PacketsState.sync-state == "checking" ? Theme.cd-glint-b : Theme.text-muted));
+                                                        }
+                                                    }
+
+                                                    sync-lbl := Text {
+                                                        text: PacketsState.sync-badge-text;
+                                                        color: PacketsState.sync-state == "updates_available"
+                                                            ? #FDE68A
+                                                            : (PacketsState.sync-state == "up_to_date"
+                                                                ? Theme.led-live
+                                                                : (PacketsState.sync-state == "checking" ? Theme.cd-glint-b : Theme.text-secondary));
+                                                        font-size: 10.5px;
+                                                        font-weight: 700;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            preferred-width: 0px;
+                                            text: "Channel: " + PacketsState.channel-branch;
+                                            color: Theme.cd-glint-b;
+                                            font-family: "monospace";
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        Text {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            text: "·  Checked " + PacketsState.last-checked;
+                                            color: Theme.text-muted;
+                                            font-size: 10.5px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // Auto-Updates Spool Toggle Block
+                                    HorizontalLayout {
+                                        spacing: 10px;
+
+                                        SpoolSwitch {
+                                            checked: PacketsState.auto-updates;
+                                            show-state-text: false;
+                                            toggled => {
+                                                PacketsState.toggle-auto-updates(!PacketsState.auto-updates);
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: LayoutAlignment.center;
+                                            spacing: 1px;
+
+                                            Text {
+                                                text: "Auto-Updates";
+                                                color: Theme.text-primary;
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                            }
+                                            Text {
+                                                text: PacketsState.auto-updates
+                                                    ? "Checks for module updates on startup"
+                                                    : "Manual update checks only";
+                                                color: Theme.text-muted;
+                                                font-size: 9.5px;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-hairline;
+                                }
+
+                                // Bottom Sync Row: Sync Summary + Check for Updates + Update All
+                                HorizontalLayout {
+                                    spacing: 10px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: PacketsState.sync-detail;
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        PktActionBtn {
+                                            width: 138px;
+                                            height: 32px;
+                                            enabled: !PacketsState.checking-updates;
+                                            label: PacketsState.checking-updates ? "Checking..." : "Check for Updates";
+                                            clicked => { PacketsState.check-updates(); }
+                                        }
+
+                                        PktActionBtn {
+                                            width: 132px;
+                                            height: 32px;
+                                            primary: PacketsState.pending-updates > 0;
+                                            enabled: !PacketsState.checking-updates && PacketsState.pending-updates > 0;
+                                            label: PacketsState.pending-updates > 0
+                                                ? ("Update All (" + PacketsState.pending-updates + ")")
+                                                : "Update All";
+                                            clicked => { PacketsState.update-all(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Compact Boot-Loading Note & Conditional Restart Notice
+                Text {
+                    text: "Disabled or uninstalled feature packs skip boot loading (0 B RAM). GUI stays locked active; CLI is disable-only.";
+                    color: Theme.text-muted;
+                    font-size: 10.5px;
+                    wrap: word-wrap;
+                }
+
+                if PacketsState.restart-banner != "": Rectangle {
+                    border-radius: 7px;
+                    background: #2A1D08B8;
+                    border-width: 1px;
+                    border-color: #F59E0B88;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "⚠";
+                            color: #FBBF24;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: PacketsState.restart-banner;
+                            color: #FDE68A;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Interactive Status Filter Bar + Packet Search Input
+                // -----------------------------------------------------------
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: LayoutAlignment.space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: LayoutAlignment.start;
+
+                        PktFilterPill {
+                            label: "All";
+                            count: PacketsState.count-all;
+                            active: PacketsState.active-filter == "all";
+                            clicked => { PacketsState.select-filter("all"); }
+                        }
+                        PktFilterPill {
+                            label: "Installed";
+                            count: PacketsState.count-installed;
+                            active: PacketsState.active-filter == "installed";
+                            clicked => { PacketsState.select-filter("installed"); }
+                        }
+                        PktFilterPill {
+                            label: "Uninstalled";
+                            count: PacketsState.count-uninstalled;
+                            active: PacketsState.active-filter == "uninstalled";
+                            clicked => { PacketsState.select-filter("uninstalled"); }
+                        }
+                        PktFilterPill {
+                            label: "Modified";
+                            count: PacketsState.count-modified;
+                            active: PacketsState.active-filter == "modified";
+                            amber-highlight: PacketsState.count-modified > 0;
+                            clicked => { PacketsState.select-filter("modified"); }
+                        }
+                    }
+
+                    // Recessed Packet Search Well
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 180px;
+                        max-width: 300px;
+                        height: 28px;
+                        border-radius: 6px;
+                        background: #090A0EE6;
+                        border-width: 1px;
+                        border-color: (pkt-search.has-focus || PacketsState.search-query != "")
+                            ? Theme.cd-glint-mid
+                            : Theme.border-hairline;
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 6px;
+                            spacing: 6px;
+
+                            Text {
+                                text: "⌕";
+                                color: (pkt-search.has-focus || PacketsState.search-query != "")
+                                    ? Theme.cd-glint-b
+                                    : Theme.text-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                clip: true;
+
+                                if pkt-search.text == "": Text {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: "Filter packets by name or tag...";
+                                    color: Theme.text-muted;
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                pkt-search := TextInput {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text <=> PacketsState.search-query;
+                                    color: Theme.text-primary;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    edited => {
+                                        PacketsState.update-search(self.text);
+                                    }
+                                }
+                            }
+
+                            if PacketsState.search-query != "": VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                PktActionBtn {
+                                    width: 48px;
+                                    height: 20px;
+                                    label: "Clear";
+                                    clicked => { PacketsState.clear-search(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Grouped Packet List ("All" without search) or Filtered List
+                // -----------------------------------------------------------
+                if PacketsState.active-filter == "all" && PacketsState.search-query == "": Rectangle {
+                    height: pkt-list-col.preferred-height;
+                    background: transparent;
+
+                    TutorialAnchor {
+                        anchor-id: "pk_spool_list";
+                    }
+
+                    pkt-list-col := VerticalLayout {
+                        spacing: 10px;
+
+                        if PacketsState.core-packets.length > 0: PktSectionHeader {
+                            title: "CORE PACKS";
+                            count: PacketsState.core-packets.length;
+                        }
+                        if PacketsState.core-packets.length > 0: VerticalLayout {
+                            spacing: 8px;
+                            for pkt in PacketsState.core-packets: PacketRowCard {
+                                pkt: pkt;
+                            }
+                        }
+
+                        if PacketsState.installed-feature-count > 0: PktSectionHeader {
+                            title: "INSTALLED FEATURE PACKS";
+                            count: PacketsState.installed-feature-count;
+                        }
+                        if PacketsState.installed-feature-count > 0: VerticalLayout {
+                            spacing: 8px;
+                            for pkt in PacketsState.installed-feature-packets: PacketRowCard {
+                                pkt: pkt;
+                            }
+                        }
+
+                        if PacketsState.count-uninstalled > 0: PktSectionHeader {
+                            title: "UNINSTALLED";
+                            count: PacketsState.count-uninstalled;
+                        }
+                        if PacketsState.count-uninstalled > 0: VerticalLayout {
+                            spacing: 8px;
+                            for pkt in PacketsState.uninstalled-packets: PacketRowCard {
+                                pkt: pkt;
+                            }
+                        }
+
+                        if PacketsState.count-all == 0: PktCard {
+                            height: 76px;
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                spacing: 3px;
+
+                                Text {
+                                    text: "No packets loaded in manifest registry.";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Click Rescan above to re-read available Reely modules.";
+                                    color: Theme.text-muted;
+                                    font-size: 10.5px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if PacketsState.active-filter != "all" || PacketsState.search-query != "": VerticalLayout {
+                    spacing: 8px;
+
+                    if PacketsState.filtered-count > 0: VerticalLayout {
+                        spacing: 8px;
+                        for pkt in PacketsState.filtered-packets: PacketRowCard {
+                            pkt: pkt;
+                        }
+                    }
+
+                    if PacketsState.filtered-count == 0: PktCard {
+                        height: 82px;
+                        VerticalLayout {
+                            alignment: LayoutAlignment.center;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 6px;
+
+                            Text {
+                                text: PacketsState.count-all == 0
+                                    ? "No packets loaded in manifest registry."
+                                    : (PacketsState.search-query != ""
+                                        ? "No packets match your search or active filter."
+                                        : (PacketsState.active-filter == "uninstalled"
+                                            ? "No uninstalled packets — all feature packs are currently installed."
+                                            : (PacketsState.active-filter == "installed"
+                                                ? "No installed packets match the current registry state."
+                                                : "No modified packets yet in this session.")));
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+
+                            HorizontalLayout {
+                                alignment: LayoutAlignment.center;
+                                spacing: 8px;
+
+                                if PacketsState.search-query != "": PktActionBtn {
+                                    width: 108px;
+                                    height: 24px;
+                                    accent-blue: true;
+                                    label: "Clear Search";
+                                    clicked => { PacketsState.clear-search(); }
+                                }
+                                if PacketsState.active-filter != "all": PktActionBtn {
+                                    width: 108px;
+                                    height: 24px;
+                                    label: "Show All";
+                                    clicked => { PacketsState.select-filter("all"); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pinned Status Footer Bar
+        Rectangle {
+            height: 30px;
+            background: #0D0E15EB;
+            border-width: 1px;
+            border-color: Theme.border-hairline;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: PacketsState.pending-updates > 0
+                            ? #F59E0B
+                            : (PacketsState.sync-state == "up_to_date" ? Theme.led-live : Theme.text-muted);
+                    }
+                }
+
+                Text {
+                    preferred-width: 0px;
+                    text: PacketsState.status-line;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}

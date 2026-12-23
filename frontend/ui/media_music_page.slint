@@ -1,0 +1,1522 @@
+// Music Studio — 2-Stage High-Fidelity Audio -> MIDI -> C64 SID Translator
+// Supports hardware voice modes: 3-Voice (Safe), 6-Voice (Dual), and Remapping.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { InfoState, MusicStudioState } from "state.slint";
+import { TutorialAnchor } from "tutorial_anchor.slint";
+
+component RailLabel inherits Text {
+    color: Theme.text-muted;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+    horizontal-alignment: center;
+}
+
+component RailFadeTick inherits Rectangle {
+    height: 5px;
+    background: transparent;
+
+    Rectangle {
+        width: 28px;
+        height: 1px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: @linear-gradient(90deg, #3A3F5400 0%, #3A3F54AA 50%, #3A3F5400 100%);
+    }
+}
+
+component RailDivider inherits Rectangle {
+    height: 10px;
+    background: transparent;
+
+    Rectangle {
+        y: 4px;
+        width: 44px;
+        height: 1px;
+        x: (parent.width - self.width) / 2;
+        background: Theme.refract-border;
+    }
+}
+
+component RailTile inherits Rectangle {
+    in property <string> code;
+    in property <string> sub;
+    in property <bool> active: false;
+    in property <bool> accent-blue: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: compact ? 42px : 52px;
+    border-radius: 6px;
+    background: active ? Theme.active-tile-bg : (ta.has-hover ? #1B1D2890 : transparent);
+    border-width: active ? 1px : 0px;
+    border-color: Theme.refract-border;
+
+    animate background { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        alignment: LayoutAlignment.center;
+        spacing: 1px;
+        Text {
+            text: root.code;
+            color: active ? #FFFFFF : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            font-family: "monospace";
+            font-size: 11px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.sub;
+            color: active ? (accent-blue ? Theme.cd-glint-b : Theme.text-primary) : Theme.text-muted;
+            font-size: 8.5px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component SegBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    preferred-width: 0px;
+    height: 28px;
+    border-radius: 5px;
+    background: active ? Theme.active-pill-bg : (ta.has-hover ? #1B1D28B0 : #0B0C1085);
+    border-width: 1px;
+    border-color: active ? Theme.refract-border : Theme.border-hairline;
+
+    animate background { duration: 110ms; }
+
+    Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: root.label;
+        color: active ? #FFFFFF : Theme.text-secondary;
+        font-size: 11px;
+        font-weight: active ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ToggleChip inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 44px;
+    border-radius: 6px;
+    background: checked ? #2A121C99 : (ta.has-hover ? #1B1D2899 : #0B0C1085);
+    border-width: 1px;
+    border-color: checked ? Theme.crimson-hover : Theme.border-hairline;
+
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                background: checked ? Theme.crimson-hover : #0B0C10B0;
+                border-width: 1px;
+                border-color: checked ? Theme.cd-glint-b : Theme.border-hairline;
+
+                if checked: Text {
+                    text: "✓";
+                    color: #FFFFFF;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: checked ? Theme.text-primary : Theme.text-secondary;
+            font-size: 11.5px;
+            font-weight: checked ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component SelectorRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> interactive: true;
+    callback pressed(length, length, length);
+
+    height: 36px;
+    border-radius: 6px;
+    background: ta.has-hover ? #1B1D289E : #0B0C1085;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            preferred-width: 0px;
+            text: root.value;
+            color: Theme.text-primary;
+            font-family: "monospace";
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Text {
+            text: "▾";
+            color: Theme.cd-glint-mid;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        enabled: root.interactive;
+        clicked => { root.pressed(root.absolute-position.x, root.absolute-position.y + root.height, root.width); }
+    }
+}
+
+component StepperCell inherits Rectangle {
+    in property <string> label;
+    in property <string> val;
+    in property <color> accent: Theme.cd-glint-b;
+    callback dec();
+    callback inc();
+
+    height: 48px;
+    border-radius: 6px;
+    background: #0B0C1085;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 2px;
+
+            Text {
+                text: root.label;
+                color: Theme.text-muted;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 0.7px;
+                overflow: elide;
+            }
+            Text {
+                text: root.val;
+                color: root.accent;
+                font-family: "monospace";
+                font-size: 11.5px;
+                font-weight: 700;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            HorizontalLayout {
+                spacing: 4px;
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: dec-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: dec-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        text: "−";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    dec-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.dec(); }
+                    }
+                }
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: inc-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: inc-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        text: "+";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    inc-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.inc(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component InputWell inherits Rectangle {
+    in property <string> label: "";
+    in property <string> placeholder: "";
+    in-out property <string> text;
+
+    height: label != "" ? 48px : 36px;
+    border-radius: 6px;
+    background: #0B0C1085;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.cd-glint-b : Theme.border-hairline;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: label != "" ? 5px : 6px;
+        padding-bottom: label != "" ? 5px : 6px;
+        alignment: LayoutAlignment.center;
+        spacing: 2px;
+
+        if root.label != "": Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 0.7px;
+            overflow: elide;
+        }
+
+        Rectangle {
+            height: 22px;
+            background: transparent;
+            clip: true;
+
+            if inp.text == "" && root.placeholder != "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-family: "monospace";
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                color: Theme.text-primary;
+                font-family: "monospace";
+                font-size: 11.5px;
+                vertical-alignment: center;
+                single-line: true;
+            }
+        }
+    }
+}
+
+component ActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-cyan: false;
+    in property <bool> active-live: false;
+    callback clicked();
+
+    preferred-width: 0px;
+    height: 36px;
+    border-radius: 6px;
+    background: primary
+        ? (ta.has-hover
+            ? @linear-gradient(90deg, #D42A497A 0%, #3E1D4B44 68%, #14151D26 100%)
+            : @linear-gradient(90deg, #A818345E 0%, #3E1D4B34 68%, #14151D18 100%))
+        : (active-live
+            ? #14364ECC
+            : (accent-cyan
+                ? (ta.has-hover ? #16324DCC : #10243899)
+                : (ta.has-hover ? #1B1D28CC : #0B0C1085)));
+    border-width: 1px;
+    border-color: primary
+        ? Theme.refract-border
+        : (active-live
+            ? Theme.led-live
+            : (accent-cyan
+                ? (ta.has-hover ? Theme.cd-glint-b : Theme.cd-glint-mid)
+                : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline)));
+
+    animate border-color { duration: 110ms; }
+
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.label;
+        color: primary ? #FFFFFF : (active-live ? #FFFFFF : (accent-cyan ? Theme.cd-glint-b : Theme.text-primary));
+        font-size: 11.5px;
+        font-weight: primary ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 5px;
+    background: ta.has-hover ? #2A121CCC : (selected ? #1F2433CC : transparent);
+
+    animate background { duration: 100ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            text: root.label;
+            color: selected ? Theme.cd-glint-b : Theme.text-primary;
+            font-size: 11.5px;
+            font-weight: selected ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if selected: Text {
+            text: "✓";
+            color: Theme.cd-glint-b;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Music Studio Workspace
+// ---------------------------------------------------------------------------
+
+export component MediaMusicPage inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    property <length> pad: 16px;
+    property <length> pds-w: 78px;
+    property <bool> compact-pds: root.height < 680px;
+    property <length> pds-h: max(pds-col.preferred-height + 8px, min(root.height - 64px, 390px));
+
+    // Floating dropdown popover state
+    property <string> pop: "";
+    property <length> pop-x: 0px;
+    property <length> pop-y: 0px;
+    property <length> pop-w: 300px;
+
+    function toggle-dd(key: string, ax: length, ay: length, w: length) {
+        if (root.pop == key) {
+            root.pop = "";
+        } else {
+            root.pop = key;
+            root.pop-x = ax - root.absolute-position.x;
+            root.pop-y = ay - root.absolute-position.y;
+            root.pop-w = w;
+        }
+    }
+
+    function apply-voice-mode(idx: int) {
+        MusicStudioState.voice-mode-index = idx;
+        MusicStudioState.select-voice-mode(idx);
+    }
+
+    // 0. Seam-free crimson top-left bloom + subtle CD-blue optical tail
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A8183454 0%,
+            #D42A4930 25%,
+            #3E1D4B22 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.05;
+        x: parent.width * 0.62 - tail-d * 0.5;
+        y: parent.height * 0.46 - tail-d * 0.5;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF20 0%,
+            #5BC0EB14 28%,
+            #3E1D4B0C 50%,
+            #0B0C1000 72%
+        );
+    }
+
+    // 1. Merged zero-gap shell: Left PDS rail + Primary Display
+    shell := Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: max(420px, parent.width - root.pad * 2);
+        height: max(360px, parent.height - root.pad * 2);
+        background: transparent;
+
+        // 1a. PDS rail fill
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.pds-w;
+            height: min(root.pds-h, parent.height);
+            border-top-left-radius: 11px;
+            border-bottom-left-radius: 11px;
+            background: #171923CC;
+        }
+
+        // 1b. Concave 12x12 fillet joining rail bottom into display flank
+        if parent.height > root.pds-h + 14px: Path {
+            x: root.pds-w - 12px;
+            y: root.pds-h;
+            width: 12px;
+            height: 12px;
+            viewbox-width: 12.0;
+            viewbox-height: 12.0;
+            fill: #171923CC;
+
+            MoveTo { x: 0.0; y: 0.0; }
+            CubicTo {
+                control-1-x: 6.6;
+                control-1-y: 0.0;
+                control-2-x: 12.0;
+                control-2-y: 5.4;
+                x: 12.0;
+                y: 12.0;
+            }
+            LineTo { x: 12.0; y: 0.0; }
+            Close { }
+        }
+
+        // 1c. Primary Display smoked-glass pane
+        Rectangle {
+            x: root.pds-w;
+            y: 0px;
+            width: parent.width - root.pds-w;
+            height: parent.height;
+            border-top-right-radius: 11px;
+            border-bottom-right-radius: 11px;
+            border-bottom-left-radius: parent.height > root.pds-h + 14px ? 11px : 0px;
+            background: #14151D99;
+        }
+
+        // 1d. Top-left refracted 1px rim
+        Path {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: min(root.pds-h, parent.height);
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            stroke-width: 1px;
+            stroke: @linear-gradient(135deg, #D42A49EE 0%, #3E1D4B88 45%, #5BC0EB00 100%);
+            fill: transparent;
+
+            MoveTo { x: 0.5; y: max(40.0, parent.height / 1px - 8.0); }
+            LineTo { x: 0.5; y: 11.5; }
+            QuadraticTo {
+                control-x: 0.5;
+                control-y: 0.5;
+                x: 11.5;
+                y: 0.5;
+            }
+            LineTo { x: max(12.5, parent.width / 1px - 10.0); y: 0.5; }
+        }
+
+        // 1e. Right display rim fade
+        Rectangle {
+            x: parent.width - 1px;
+            y: 10px;
+            width: 1px;
+            height: max(60px, parent.height - 24px);
+            background: @linear-gradient(180deg, #5BC0EB88 0%, #3E1D4B44 58%, #0B0C1000 100%);
+        }
+
+        // 2. Content
+        HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 0px;
+
+            // ---------------- LEFT PDS RAIL (VOICES + OMNI MODE) ----------------
+            pds-col := VerticalLayout {
+                width: root.pds-w;
+                padding-left: 7px;
+                padding-right: 7px;
+                padding-top: root.compact-pds ? 8px : 10px;
+                padding-bottom: root.compact-pds ? 8px : 12px;
+                spacing: root.compact-pds ? 2px : 3px;
+                alignment: LayoutAlignment.start;
+
+                RailLabel { text: "VOICES"; }
+
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "3V";
+                    sub: "Safe";
+                    active: MusicStudioState.voice-mode-index == 0;
+                    clicked => {
+                        root.pop = "";
+                        root.apply-voice-mode(0);
+                    }
+                }
+                RailFadeTick { }
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "6V";
+                    sub: "Dual";
+                    accent-blue: true;
+                    active: MusicStudioState.voice-mode-index == 1;
+                    clicked => {
+                        root.pop = "";
+                        root.apply-voice-mode(1);
+                    }
+                }
+                RailFadeTick { }
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "RMAP";
+                    sub: "9v";
+                    active: MusicStudioState.voice-mode-index == 2;
+                    clicked => {
+                        root.pop = "";
+                        root.apply-voice-mode(2);
+                    }
+                }
+
+                RailDivider { }
+                RailLabel { text: "MODE"; }
+
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "OMNI";
+                    sub: MusicStudioState.omni-mode ? "ON" : "OFF";
+                    accent-blue: true;
+                    active: MusicStudioState.omni-mode;
+                    clicked => {
+                        root.pop = "";
+                        MusicStudioState.omni-mode = !MusicStudioState.omni-mode;
+                        MusicStudioState.toggle-omni-mode(MusicStudioState.omni-mode);
+                    }
+                }
+                RailFadeTick { }
+                RailTile {
+                    compact: root.compact-pds;
+                    code: MusicStudioState.chip-model;
+                    sub: MusicStudioState.chip-model == "8580" ? "Clean" : "Warm";
+                    accent-blue: MusicStudioState.chip-model == "8580";
+                    active: true;
+                    clicked => {
+                        root.pop = "";
+                        MusicStudioState.select-chip-model(MusicStudioState.chip-model == "8580" ? "6581" : "8580");
+                    }
+                }
+            }
+
+            // ---------------- PRIMARY DISPLAY WORKSPACE ----------------
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 16px;
+                spacing: 12px;
+
+                // 1. Pipeline Header
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Music Studio — 2-Stage Audio -> MIDI -> C64 SID Translator";
+                        color: Theme.text-primary;
+                        font-family: "monospace";
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        letter-spacing: 0.6px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        width: 146px;
+                        height: 22px;
+                        border-radius: 5px;
+                        background: #14151DD8;
+                        border-width: 1px;
+                        border-color: Theme.refract-border;
+
+                        Text {
+                            text: (MusicStudioState.voice-mode-index == 1 ? "DUAL " : "MOS ") + MusicStudioState.chip-model + " · 1MHz";
+                            color: Theme.cd-glint-b;
+                            font-family: "monospace";
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    ms-help-btn := Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 5px;
+                        background: root.pop == "help_music" ? #2A121CCC : (ms-help-ta.has-hover ? #1B1D28CC : #0B0C1085);
+                        border-width: 1px;
+                        border-color: root.pop == "help_music" ? Theme.cd-glint-mid : (ms-help-ta.has-hover ? Theme.cd-glint-a : Theme.border-hairline);
+
+                        ms-help-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.toggle-dd("help_music", ms-help-btn.absolute-position.x, ms-help-btn.absolute-position.y + ms-help-btn.height, 300px);
+                            }
+                        }
+
+                        Text {
+                            text: "?";
+                            color: root.pop == "help_music" ? Theme.cd-glint-b : Theme.text-secondary;
+                            font-size: 11px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Scrollable Body
+                ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        spacing: 12px;
+                        alignment: LayoutAlignment.start;
+                        padding-right: 6px;
+
+                        // Source Selection Card
+                        Rectangle {
+                            border-radius: 9px;
+                            background: #14151D99;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            TutorialAnchor {
+                                anchor-id: "ms_source_card";
+                            }
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+
+                                Text {
+                                    text: "SOURCE AUDIO / MIDI";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.9px;
+                                }
+
+                                Text {
+                                    text: "Select Modern Audio/MIDI File (.wav, .mp3, .flac, .ogg, .opus, .m4a, .mid)";
+                                    color: Theme.text-secondary;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    SelectorRow {
+                                        horizontal-stretch: 1;
+                                        label: "Source File";
+                                        value: MusicStudioState.source-file;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_music_source", ax, ay, w); }
+                                    }
+                                    ActionBtn {
+                                        width: 168px;
+                                        label: "Import Audio / MIDI...";
+                                        clicked => { MusicStudioState.trigger-action("import_source"); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Collapsible Advanced SID & MIDI Transcription Options + Live Tech Summary Strip
+                        Rectangle {
+                            border-radius: 9px;
+                            background: #14151D99;
+                            border-width: 1px;
+                            border-color: MusicStudioState.advanced-open ? Theme.refract-border : Theme.border-hairline;
+
+                            TutorialAnchor {
+                                anchor-id: "ms_voices_card";
+                            }
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+
+                                // Collapsible header bar
+                                Rectangle {
+                                    height: 24px;
+                                    background: transparent;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: (MusicStudioState.advanced-open ? "v  " : ">  ") + "Advanced SID & MIDI Transcription Options";
+                                            color: MusicStudioState.advanced-open ? Theme.cd-glint-b : Theme.text-secondary;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        VerticalLayout {
+                                            alignment: LayoutAlignment.center;
+                                            Rectangle {
+                                                width: 112px;
+                                                height: 20px;
+                                                border-radius: 4px;
+                                                background: #0B0C10B0;
+                                                border-width: 1px;
+                                                border-color: Theme.border-hairline;
+
+                                                Text {
+                                                    text: MusicStudioState.voice-mode-label;
+                                                    color: Theme.cd-glint-b;
+                                                    font-family: "monospace";
+                                                    font-size: 9.5px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: MusicStudioState.advanced-open ? "Collapse" : "Expand";
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        mouse-cursor: pointer;
+                                        clicked => { MusicStudioState.advanced-open = !MusicStudioState.advanced-open; }
+                                    }
+                                }
+
+                                // Live Technical Summary Strip (always visible)
+                                Rectangle {
+                                    height: 30px;
+                                    border-radius: 6px;
+                                    background: #07080CE0;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+
+                                    Text {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        height: parent.height;
+                                        text: MusicStudioState.tech-summary;
+                                        color: Theme.cd-glint-b;
+                                        font-family: "monospace";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                if MusicStudioState.advanced-open: VerticalLayout {
+                                    spacing: 10px;
+
+                                    // Hardware Voices Mode selector
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Hardware Voices Mode";
+                                            color: Theme.text-muted;
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        SegBtn {
+                                            horizontal-stretch: 1;
+                                            label: "3-Voice (Safe)";
+                                            active: MusicStudioState.voice-mode-index == 0;
+                                            clicked => { root.apply-voice-mode(0); }
+                                        }
+                                        SegBtn {
+                                            horizontal-stretch: 1;
+                                            label: "6-Voice (Dual)";
+                                            active: MusicStudioState.voice-mode-index == 1;
+                                            clicked => { root.apply-voice-mode(1); }
+                                        }
+                                        SegBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Remapping";
+                                            active: MusicStudioState.voice-mode-index == 2;
+                                            clicked => { root.apply-voice-mode(2); }
+                                        }
+                                    }
+
+                                    // SID Chip Model selector (6581 / 8580)
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "SID Chip Model";
+                                            color: Theme.text-muted;
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        SegBtn {
+                                            horizontal-stretch: 1;
+                                            label: "MOS 6581 (Warm 1983)";
+                                            active: MusicStudioState.chip-model == "6581";
+                                            clicked => { MusicStudioState.select-chip-model("6581"); }
+                                        }
+                                        SegBtn {
+                                            horizontal-stretch: 1;
+                                            label: "MOS 8580 (Clean 1987)";
+                                            active: MusicStudioState.chip-model == "8580";
+                                            clicked => { MusicStudioState.select-chip-model("8580"); }
+                                        }
+                                    }
+
+                                    // Dynamic voice allocation description
+                                    Rectangle {
+                                        border-radius: 6px;
+                                        background: #0B0C1085;
+                                        border-width: 1px;
+                                        border-color: Theme.border-hairline;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            Text {
+                                                text: MusicStudioState.voice-mode-desc;
+                                                color: Theme.text-secondary;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    // SID Title
+                                    InputWell {
+                                        label: "SID TRACK TITLE";
+                                        placeholder: "Custom C64 3-Voice SID Title";
+                                        text <=> MusicStudioState.sid-title;
+                                    }
+
+                                    // Conversion Duration Steppers
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        StepperCell {
+                                            horizontal-stretch: 1;
+                                            label: "MAX CONV (S)";
+                                            val: MusicStudioState.max-conv-sec + " s";
+                                            dec => { MusicStudioState.max-conv-sec = max(10, MusicStudioState.max-conv-sec - 10); }
+                                            inc => { MusicStudioState.max-conv-sec = min(600, MusicStudioState.max-conv-sec + 10); }
+                                        }
+                                        StepperCell {
+                                            horizontal-stretch: 1;
+                                            label: "PLAYBACK (S)";
+                                            val: MusicStudioState.playback-sec + " s";
+                                            dec => { MusicStudioState.playback-sec = max(5, MusicStudioState.playback-sec - 5); }
+                                            inc => { MusicStudioState.playback-sec = min(600, MusicStudioState.playback-sec + 5); }
+                                        }
+                                    }
+
+                                    // Smoothing Steppers
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        StepperCell {
+                                            horizontal-stretch: 1;
+                                            label: "LEGATO GAP (MS)";
+                                            val: MusicStudioState.legato-gap-ms + " ms";
+                                            dec => { MusicStudioState.legato-gap-ms = max(0, MusicStudioState.legato-gap-ms - 5); }
+                                            inc => { MusicStudioState.legato-gap-ms = min(300, MusicStudioState.legato-gap-ms + 5); }
+                                        }
+                                        StepperCell {
+                                            horizontal-stretch: 1;
+                                            label: "MIN BLIP (MS)";
+                                            val: MusicStudioState.min-blip-ms + " ms";
+                                            dec => { MusicStudioState.min-blip-ms = max(0, MusicStudioState.min-blip-ms - 5); }
+                                            inc => { MusicStudioState.min-blip-ms = min(200, MusicStudioState.min-blip-ms + 5); }
+                                        }
+                                    }
+
+                                    // Transcription Toggles
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ToggleChip {
+                                            horizontal-stretch: 1;
+                                            label: "Omni-Transcription (Voice-to-MIDI)";
+                                            checked <=> MusicStudioState.omni-mode;
+                                            toggled(v) => { MusicStudioState.toggle-omni-mode(v); }
+                                        }
+                                        ToggleChip {
+                                            horizontal-stretch: 1;
+                                            label: "Keep Extracted MIDI";
+                                            checked <=> MusicStudioState.keep-midi;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Playable .mid Selector Card
+                        Rectangle {
+                            border-radius: 9px;
+                            background: #14151D99;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "PLAYABLE .MID FILES IN 'TRANSLATED/MUSIC/'";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.9px;
+                                }
+
+                                SelectorRow {
+                                    label: "Target .mid File";
+                                    value: MusicStudioState.mid-file;
+                                    pressed(ax, ay, w) => { root.toggle-dd("dd_music_mid", ax, ay, w); }
+                                }
+                            }
+                        }
+
+                        // Block 1 & Block 2 Two-Stage Extraction & C64 SID Pipeline Cards
+                        Rectangle {
+                            height: ms-pipe-row.preferred-height;
+                            background: transparent;
+
+                            TutorialAnchor {
+                                anchor-id: "ms_pipeline_cards";
+                            }
+
+                            ms-pipe-row := HorizontalLayout {
+                                spacing: 12px;
+
+                            // Block 1 — Modern Audio Extraction
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "BLOCK 1 — MODERN AUDIO EXTRACTION";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    Text {
+                                        text: "Extract clean polyphonic MIDI from the selected modern audio file with legato merge & blip filtering.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    ActionBtn {
+                                        primary: true;
+                                        label: "1. Extract Polyphonic MIDI";
+                                        clicked => { MusicStudioState.trigger-action("extract_midi"); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: MusicStudioState.output-format == ".mid";
+                                            label: "Export .mid...";
+                                            clicked => { MusicStudioState.trigger-action("export_mid"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: true;
+                                            label: "Play Selected MIDI";
+                                            clicked => { MusicStudioState.trigger-action("play_midi"); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Block 2 — C64 Commodore 64 Synthesis & Tape
+                            Rectangle {
+                                horizontal-stretch: 1.25;
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                TutorialAnchor {
+                                    anchor-id: "ms_output_card";
+                                }
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "BLOCK 2 — C64 COMMODORE 64 SYNTHESIS & TAPE";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    ActionBtn {
+                                        primary: true;
+                                        label: "2. Convert to C64 .PRG / .SID";
+                                        clicked => { MusicStudioState.trigger-action("convert_sid"); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "Format";
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        for fmt in [".mid", ".prg", ".sid", ".wav"]: SegBtn {
+                                            horizontal-stretch: 1;
+                                            label: fmt;
+                                            active: MusicStudioState.output-format == fmt;
+                                            clicked => { MusicStudioState.select-output-format(fmt); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: true;
+                                            active-live: MusicStudioState.is-playing;
+                                            label: MusicStudioState.is-playing ? "Stop" : "Play";
+                                            clicked => { MusicStudioState.trigger-action("play_sid"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: true;
+                                            label: "Encode to Tape";
+                                            clicked => { MusicStudioState.trigger-action("encode_tape"); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: MusicStudioState.output-format == ".prg";
+                                            label: "Export .prg...";
+                                            clicked => { MusicStudioState.trigger-action("export_prg"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: MusicStudioState.output-format == ".sid";
+                                            label: "Export .sid...";
+                                            clicked => { MusicStudioState.trigger-action("export_sid"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: MusicStudioState.output-format == ".wav";
+                                            label: "Export .wav...";
+                                            clicked => { MusicStudioState.trigger-action("export_wav"); }
+                                        }
+                                    }
+                                }
+                            }
+                            }
+                        }
+
+                        // Pipeline Progress & Telemetry Console
+                        Rectangle {
+                            border-radius: 9px;
+                            background: #14151D99;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: MusicStudioState.stage-label;
+                                    color: Theme.text-secondary;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+
+                                Rectangle {
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #0B0C10CC;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    clip: true;
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        height: parent.height;
+                                        width: parent.width * clamp(MusicStudioState.progress, 0.0, 1.0);
+                                        background: Theme.refract-ribbon;
+                                        animate width { duration: 180ms; }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 76px;
+                                    border-radius: 6px;
+                                    background: #07080CE0;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+                                    clip: true;
+
+                                    TextInput {
+                                        x: 10px;
+                                        y: 8px;
+                                        width: parent.width - 20px;
+                                        height: parent.height - 16px;
+                                        text: MusicStudioState.log-output;
+                                        color: Theme.cd-glint-b;
+                                        font-family: "monospace";
+                                        font-size: 11px;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Pinned Status Footer Bar
+                Rectangle {
+                    height: 42px;
+                    border-radius: 6px;
+                    background: #0B0C1085;
+                    border-width: 1px;
+                    border-color: MusicStudioState.status-is-error ? #F59E0B99 : Theme.border-hairline;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            alignment: LayoutAlignment.center;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: MusicStudioState.status-is-error
+                                    ? Theme.warn-amber
+                                    : (MusicStudioState.is-playing ? Theme.cd-glint-b : Theme.led-live);
+                            }
+                        }
+
+                        Text {
+                            preferred-width: 0px;
+                            text: MusicStudioState.status-line;
+                            color: MusicStudioState.status-is-error ? Theme.warn-amber : Theme.text-secondary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Popover Layer (outside-click catcher + static MenuOption dropdowns)
+    if root.pop != "": TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        clicked => { root.pop = ""; }
+    }
+
+    if root.pop == "dd_music_source": Rectangle {
+        width: clamp(root.pop-w, 280px, 380px);
+        height: 5 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Neon_Drive_Master.flac [Convert/]";
+                selected: MusicStudioState.source-file == "Neon_Drive_Master.flac [Convert/]";
+                clicked => {
+                    MusicStudioState.source-file = "Neon_Drive_Master.flac [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Analog_Synth_Stem.wav [Convert/]";
+                selected: MusicStudioState.source-file == "Analog_Synth_Stem.wav [Convert/]";
+                clicked => {
+                    MusicStudioState.source-file = "Analog_Synth_Stem.wav [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Chiptune_Demo.mp3 [Convert/]";
+                selected: MusicStudioState.source-file == "Chiptune_Demo.mp3 [Convert/]";
+                clicked => {
+                    MusicStudioState.source-file = "Chiptune_Demo.mp3 [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Ambient_Pads.opus [Convert/]";
+                selected: MusicStudioState.source-file == "Ambient_Pads.opus [Convert/]";
+                clicked => {
+                    MusicStudioState.source-file = "Ambient_Pads.opus [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "C64_Melody_Track.mid [Convert/]";
+                selected: MusicStudioState.source-file == "C64_Melody_Track.mid [Convert/]";
+                clicked => {
+                    MusicStudioState.source-file = "C64_Melody_Track.mid [Convert/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_music_mid": Rectangle {
+        width: clamp(root.pop-w, 280px, 380px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Neon_Drive_extracted.mid [Translated/Music/]";
+                selected: MusicStudioState.mid-file == "Neon_Drive_extracted.mid [Translated/Music/]";
+                clicked => {
+                    MusicStudioState.mid-file = "Neon_Drive_extracted.mid [Translated/Music/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Analog_Synth_poly.mid [Translated/Music/]";
+                selected: MusicStudioState.mid-file == "Analog_Synth_poly.mid [Translated/Music/]";
+                clicked => {
+                    MusicStudioState.mid-file = "Analog_Synth_poly.mid [Translated/Music/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "C64_Melody_Track.mid [Translated/Music/]";
+                selected: MusicStudioState.mid-file == "C64_Melody_Track.mid [Translated/Music/]";
+                clicked => {
+                    MusicStudioState.mid-file = "C64_Melody_Track.mid [Translated/Music/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "help_music": Rectangle {
+        width: 320px;
+        height: 142px;
+        x: clamp(root.pop-x - 280px, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 6px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 9px;
+        background: #1B1D28EB;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+
+            Text {
+                text: "2-Stage Audio -> MIDI -> SID Pipeline";
+                color: Theme.cd-glint-b;
+                font-size: 12px;
+                font-weight: 700;
+            }
+
+            Text {
+                text: "Block 1 extracts polyphonic MIDI from modern recordings, and Block 2 compiles voices onto MOS 6581 (warm analog filter) or MOS 8580 (clean precision filter) in .prg, .sid, or tape .wav form.";
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+                vertical-stretch: 1;
+            }
+
+            HorizontalLayout {
+                alignment: LayoutAlignment.end;
+                Rectangle {
+                    width: 112px;
+                    height: 24px;
+                    border-radius: 5px;
+                    background: ms-info-ta.has-hover ? Theme.crimson-hover : Theme.crimson;
+
+                    ms-info-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            InfoState.open-topic("music_studio", "6581");
+                            root.pop = "";
+                        }
+                    }
+
+                    Text {
+                        text: "Read in Info ->";
+                        color: #FFFFFF;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

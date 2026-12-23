@@ -1,0 +1,962 @@
+// Clean IPC-ready Slint global singletons for Milestone 0 & Phase 1 JSON-RPC bridge.
+
+export struct QueueItem {
+    id: string,
+    title: string,
+    status: string,
+    eta: string,
+    active: bool,
+}
+
+export struct PacketEntry {
+    id: string,
+    name: string,
+    version: string,
+    available-version: string,
+    description: string,
+    workspaces: string,
+    icon-kind: string,
+    is-core: bool,
+    installed: bool,
+    enabled: bool,
+    locked: bool,
+    update-ready: bool,
+    status-label: string,
+    modified: bool,
+    modified-reason: string,
+}
+
+export struct SelfTestStep {
+    id: string,
+    name: string,
+    detail: string,
+    status: string, // "IDLE" | "RUN" | "PASS" | "WARN" | "FAIL"
+    duration-ms: string,
+}
+
+export struct SystemLogEntry {
+    timestamp: string,
+    level: string, // "INFO" | "WARN" | "ERROR"
+    source: string,
+    message: string,
+}
+
+export struct InfoChapterNav {
+    id: string,
+    num-code: string,
+    title: string,
+    is-live: bool,
+    match-count: int,
+    has-matches: bool,
+}
+
+export struct InfoDocCard {
+    id: string,
+    chapter-id: string,
+    chapter-title: string,
+    tag: string,
+    heading: string,
+    lead: string,
+    bullet-1: string,
+    bullet-2: string,
+    bullet-3: string,
+    bullet-4: string,
+    bullet-5: string,
+    callout-kind: string, // "" | "tip" | "warning" | "tech"
+    callout-title: string,
+    callout-body: string,
+}
+
+export struct InfoFaqItem {
+    id: string,
+    chapter-id: string,
+    chapter-title: string,
+    category-tag: string,
+    question: string,
+    answer: string,
+    callout-kind: string, // "" | "tip" | "warning" | "tech"
+    callout-text: string,
+    expanded: bool,
+}
+
+export struct InfoDeckCard {
+    name: string,
+    is-active: bool,
+    is-playback-target: bool,
+    calibrated: bool,
+    bypassed: bool,
+    expired: bool,
+    status-badge: string,
+    health-tier: string, // "good" | "warn" | "muted" | "blue"
+    health-headline: string,
+    plain-narrative: string,
+    bias-summary: string,
+    ceiling-summary: string,
+    age-expiry-summary: string,
+    expanded: bool,
+    deep-telemetry-open: bool,
+    tel-capstan: string,
+    tel-wow: string,
+    tel-noise: string,
+    tel-snr: string,
+    tel-tbc: string,
+    tel-tx-gain: string,
+    tel-squelch: string,
+    tel-hpf: string,
+    tel-wpctl: string,
+}
+
+export global AppState {
+    in-out property <string> active-page: "dashboard";
+    in-out property <string> active-page-title: "Dashboard";
+    in-out property <bool> sidebar-collapsed: false;
+    in-out property <bool> cd-optical-mode: true;
+    in-out property <bool> eject-busy: false;
+    in-out property <bool> cal-active: false;
+    in-out property <float> volume: 0.80;
+    in-out property <bool> vol-show-pct: false;
+    in-out property <string> telemetry-pill: "CD_AUDIO | 44.1 kHz | IDLE";
+    in-out property <bool> telemetry-locked: true;
+    in-out property <string> app-version-label: "v0.7.0 · Slint";
+    in-out property <bool> sim-popover-open: false;
+    in-out property <bool> performance-mode: false;
+    in-out property <bool> always-crt-bluescreen: false;
+    in-out property <bool> developer-mode: false;
+    in-out property <bool> crt-scanlines-glow: true;
+    in-out property <bool> reduced-motion: false;
+    in-out property <bool> high-contrast-borders: false;
+    in-out property <bool> compact-density: false;
+    in-out property <bool> show-music-studio: true;
+    in-out property <bool> show-retro-sandbox: true;
+    in-out property <bool> show-tape-transport: true;
+    in-out property <bool> require-retro-confirm: true;
+    in-out property <bool> auto-focus-cal-deck: true;
+
+    callback navigate(string);
+    callback toggle-sidebar();
+    callback trigger-eject();
+    callback toggle-calibration();
+    callback set-volume(float);
+}
+
+export global DashboardState {
+    in-out property <bool> tips-popover-open: false;
+    in-out property <string> hovered-target-id: "";
+    // Live logical pixel geometry from Slint for exact 1:1 3D film-strip anchoring
+    in-out property <float> canvas-w: 900.0;
+    in-out property <float> canvas-h: 600.0;
+    in-out property <float> reel-cx: 300.0;
+    in-out property <float> reel-cy: 260.0;
+    in-out property <float> reel-radius: 96.0;
+    in-out property <float> target-px-x: 0.0;
+    in-out property <float> target-px-y: 260.0;
+    in-out property <bool> ribbon-active: false;
+    in-out property <angle> spool-angle: 0deg;
+    in-out property <image> aurora-image;
+    in-out property <image> film-strip-image;
+    in-out property <bool> film-strip-visible: false;
+    in-out property <length> strip-x: 0px;
+    in-out property <length> strip-y: 0px;
+    in-out property <length> strip-w: 0px;
+    in-out property <length> strip-h: 0px;
+
+    callback hover-nav-target(string, float);
+    callback clear-hover();
+    callback pointer-moved(float, float);
+    callback pointer-exited();
+}
+
+export global QueueState {
+    in-out property <[QueueItem]> items: [];
+    in-out property <bool> job-active: false;
+    in-out property <float> progress: 0.0;
+    in-out property <float> waveform-cursor: 0.0;
+    in-out property <string> active-job-label: "";
+    in-out property <string> window-readout: "";
+    in-out property <[float]> waveform-peaks: [];
+
+    callback toggle-mock-jobs();
+}
+
+export struct TutorialTrackEntry {
+    id: string,
+    title: string,
+    subtitle: string,
+    steps-label: string,
+    category: string,
+    completed: bool,
+}
+
+export global TutorialState {
+    in-out property <bool> drawer-open: false;
+    in-out property <string> active-track: "basics";
+    in-out property <string> track-title: "";
+    in-out property <bool> active: false;
+    in-out property <int> step: 0;
+    in-out property <int> total-steps: 4;
+    in-out property <string> target-id: "";
+    in-out property <bool> dry-run: true;
+    in-out property <string> title: "";
+    in-out property <string> body: "";
+    in-out property <string> action-hint: "";
+    in-out property <length> target-x: 0px;
+    in-out property <length> target-y: 0px;
+    in-out property <length> target-w: 0px;
+    in-out property <length> target-h: 0px;
+    in-out property <int> sync-seq: 0;
+    in-out property <int> completed-count: 0;
+    in-out property <[TutorialTrackEntry]> tracks;
+
+    callback start-demo();
+    callback start-track(string);
+    callback advance-step();
+    callback prev-step();
+    callback stop();
+    callback set-target-rect(length, length, length, length);
+}
+
+export global MediaStudioState {
+    in-out property <string> active-medium: "cassette";
+    in-out property <string> sub-mode: "encode";
+    in-out property <bool> advanced-open: false;
+    in-out property <string> source-file: "Gladiator_Clip_1080p.mp4";
+    in-out property <string> decode-source-wav: "dcd_autolock_20261209_161922_282.wav";
+    in-out property <string> decode-cd-source: "/dev/sr0 · Track 01 — NBSC+ Optical (44.1 kHz)";
+    in-out property <string> preset-name: "r10_standard (160x120 @ 8.5fps)";
+    in-out property <string> tape-tier: "Type II Chrome (CrO2)";
+    in-out property <string> audio-mode: "Video-First (VBI Digital)";
+    in-out property <int> channels: 1;
+    in-out property <bool> bw-mode: false;
+    in-out property <bool> movie-mode: false;
+    in-out property <int> movie-mode-index: 0;
+    in-out property <string> movie-mode-variant: "Standard (Off)";
+    in-out property <string> movie-resolution: "Auto (Best Fit for Video)";
+    in-out property <bool> movie-restore-dar: true;
+    in-out property <string> movie-v2-mode: "Mono Dirty-Row Skip (Variable FPS)";
+    in-out property <bool> movie-v2-auto-director: false;
+    in-out property <bool> movie-ch2-detail: false;
+    in-out property <bool> auto-crop: true;
+    in-out property <bool> auto-rotate: true;
+    in-out property <bool> override-limits: false;
+    in-out property <bool> freeform-enabled: false;
+    in-out property <int> custom-width: 160;
+    in-out property <int> custom-height: 120;
+    in-out property <float> target-fps: 8.5;
+    in-out property <string> encoding-target: "Like New / Hi-Fi (Max Bandwidth)";
+    in-out property <int> max-duration-sec: 0;
+    in-out property <float> audio-cap-db: -10.0;
+    in-out property <int> hs-samples: 10;
+    in-out property <int> porch-samples: 6;
+    in-out property <bool> preview-active: true;
+    in-out property <image> preview-frame;
+    in-out property <bool> has-preview-frame: false;
+    in-out property <string> telemetry-fps: "8.50 FPS (VFR)";
+    in-out property <string> telemetry-bw: "35 Hz - 14.5 kHz";
+    in-out property <string> telemetry-inband: "99.2% In-Band";
+    in-out property <string> telemetry-mode: "N2 CRC-16 · 4:3 CRT";
+    in-out property <string> status-line: "Ready — Cassette NBSC+ Encode Armed";
+
+    // Interactive 3D CRT Receiver Deck (LIVE mode)
+    in-out property <string> crt-grid-inner-cmds: "";
+    in-out property <string> crt-grid-outer-cmds: "";
+    in-out property <string> crt-axis-x-cmds: "";
+    in-out property <string> crt-axis-y-cmds: "";
+    in-out property <string> crt-axis-z-cmds: "";
+    in-out property <float> crt-axis-x-lx: 0.12;
+    in-out property <float> crt-axis-x-ly: 0.80;
+    in-out property <float> crt-axis-y-lx: 0.10;
+    in-out property <float> crt-axis-y-ly: 0.72;
+    in-out property <float> crt-axis-z-lx: 0.08;
+    in-out property <float> crt-axis-z-ly: 0.84;
+    in-out property <string> crt-back-cmds: "";
+    in-out property <string> crt-faces-lit-cmds: "";
+    in-out property <string> crt-faces-mid-cmds: "";
+    in-out property <string> crt-faces-dim-cmds: "";
+    in-out property <string> crt-faces-deck-cmds: "";
+    in-out property <string> crt-faces-shoebox-cmds: "";
+    in-out property <string> crt-faces-shoebox-recess-cmds: "";
+    in-out property <string> crt-cabinet-cmds: "";
+    in-out property <string> crt-specular-cmds: "";
+    in-out property <string> crt-screen-backing-cmds: "";
+    in-out property <string> crt-screen-grid-cmds: "";
+    in-out property <string> crt-screen-cmds: "";
+    in-out property <string> crt-controls-cmds: "";
+    in-out property <string> crt-knob-cap-cmds: "";
+    in-out property <string> crt-knob-notch-cmds: "";
+    in-out property <string> crt-engraving-cmds: "";
+    in-out property <string> crt-accent-cmds: "";
+    in-out property <string> crt-phosphor-cmds: "";
+    in-out property <string> crt-flip-disc-cmds: "";
+    in-out property <string> crt-screen-text-cmds: "";
+    in-out property <string> crt-screen-fx-cmds: "";
+    in-out property <string> crt-screen-err-cmds: "";
+    in-out property <string> crt-btn-ripple-cmds: "";
+    in-out property <bool> crt-bsod-active: false;
+    in-out property <string> crt-led-pwr-cmds: "";
+    in-out property <string> crt-led-sig-cmds: "";
+    in-out property <string> crt-led-dcd-cmds: "";
+    in-out property <string> crt-led-pwr-glow-cmds: "";
+    in-out property <string> crt-led-sig-glow-cmds: "";
+    in-out property <string> crt-led-dcd-glow-cmds: "";
+    in-out property <string> crt-crack-cmds: "";
+    in-out property <string> crt-bandaid-fill-cmds: "";
+    in-out property <string> crt-bandaid-cmds: "";
+    in-out property <string> crt-hand-fill-cmds: "";
+    in-out property <string> crt-hand-detail-cmds: "";
+    in-out property <string> crt-hand-cmds: "";
+    in-out property <float> crt-slap-x: 0.42;
+    in-out property <float> crt-slap-y: 0.04;
+    in-out property <float> crt-slap-w: 0.16;
+    in-out property <float> crt-slap-h: 0.09;
+    in-out property <float> crt-screen-fade: 1.0;
+    in-out property <float> crt-scr-cx: 0.50;
+    in-out property <float> crt-scr-cy: 0.36;
+    in-out property <float> crt-scr-w: 0.56;
+    in-out property <float> crt-scr-h: 0.42;
+    in-out property <float> crt-scr-cos: 1.0;
+    in-out property <float> crt-yaw-deg: 6.0;
+    in-out property <float> crt-knob1-x: 0.30;
+    in-out property <float> crt-knob1-y: 0.78;
+    in-out property <float> crt-knob1-w: 0.08;
+    in-out property <float> crt-knob1-h: 0.12;
+    in-out property <float> crt-knob2-x: 0.42;
+    in-out property <float> crt-knob2-y: 0.78;
+    in-out property <float> crt-knob2-w: 0.08;
+    in-out property <float> crt-knob2-h: 0.12;
+    in-out property <float> crt-knob3-x: 0.30;
+    in-out property <float> crt-knob3-y: 0.60;
+    in-out property <float> crt-knob3-w: 0.08;
+    in-out property <float> crt-knob3-h: 0.10;
+    in-out property <float> crt-knob4-x: 0.42;
+    in-out property <float> crt-knob4-y: 0.60;
+    in-out property <float> crt-knob4-w: 0.08;
+    in-out property <float> crt-knob4-h: 0.10;
+    in-out property <float> crt-slot-x: 0.65;
+    in-out property <float> crt-slot-y: 0.78;
+    in-out property <float> crt-slot-w: 0.14;
+    in-out property <float> crt-slot-h: 0.10;
+    in-out property <float> crt-cd-slot-x: 0.25;
+    in-out property <float> crt-cd-slot-y: 0.78;
+    in-out property <float> crt-cd-slot-w: 0.14;
+    in-out property <float> crt-cd-slot-h: 0.07;
+    in-out property <float> crt-pwr-x: 0.80;
+    in-out property <float> crt-pwr-y: 0.72;
+    in-out property <float> crt-pwr-w: 0.06;
+    in-out property <float> crt-pwr-h: 0.08;
+    in-out property <float> crt-svc-x: 0.72;
+    in-out property <float> crt-svc-y: 0.72;
+    in-out property <float> crt-svc-w: 0.06;
+    in-out property <float> crt-svc-h: 0.08;
+    in-out property <float> crt-vbi-x: 0.35;
+    in-out property <float> crt-vbi-y: 0.72;
+    in-out property <float> crt-vbi-w: 0.08;
+    in-out property <float> crt-vbi-h: 0.08;
+    in-out property <float> crt-deck-btn1-x: 0.10;
+    in-out property <float> crt-deck-btn1-y: 0.74;
+    in-out property <float> crt-deck-btn1-w: 0.05;
+    in-out property <float> crt-deck-btn1-h: 0.05;
+    in-out property <float> crt-deck-btn2-x: 0.16;
+    in-out property <float> crt-deck-btn2-y: 0.74;
+    in-out property <float> crt-deck-btn2-w: 0.05;
+    in-out property <float> crt-deck-btn2-h: 0.05;
+    in-out property <float> crt-deck-btn3-x: 0.22;
+    in-out property <float> crt-deck-btn3-y: 0.74;
+    in-out property <float> crt-deck-btn3-w: 0.05;
+    in-out property <float> crt-deck-btn3-h: 0.05;
+    in-out property <float> crt-disp-x: 0.56;
+    in-out property <float> crt-disp-y: 0.72;
+    in-out property <float> crt-disp-w: 0.18;
+    in-out property <float> crt-disp-h: 0.08;
+    in-out property <bool> crt-front-vis: true;
+    in-out property <bool> crt-right-panel-vis: false;
+    in-out property <bool> crt-deck-top-vis: false;
+    in-out property <bool> crt-deck-front-vis: false;
+    in-out property <float> crt-pwr-pulse: 0.0;
+    in-out property <float> crt-sync-tear: 0.0;
+    in-out property <bool> crt-power-on: true;
+    in-out property <bool> crt-side-view: false;
+    in-out property <int> crt-view-mode: 0;
+    in-out property <bool> crt-right-vis: false;
+    in-out property <int> live-sync-buf-ms: 0;
+    in-out property <int> live-trim-val: 0;
+    in-out property <float> live-cd-rate: 2.4;
+    in-out property <int> live-aux1-val: 50;
+    in-out property <int> live-aux2-val: 50;
+    in-out property <bool> live-slot-open: false;
+    in-out property <bool> live-dcd-armed: false;
+    in-out property <bool> live-paused: false;
+    in-out property <bool> live-streaming: false;
+    in-out property <string> live-lock-mode: "auto";
+    in-out property <string> live-active-lock-mode: "standby";
+    in-out property <int> live-idle-shutoff-sec: 60;
+    in-out property <bool> live-video-receiving: false;
+    in-out property <int> shelf-cassette-count: 0;
+    in-out property <bool> shelf-selected: false;
+    in-out property <string> shelf-selected-name: "";
+    in-out property <string> shelf-selected-meta: "";
+    in-out property <image> shelf-preview-thumb;
+    in-out property <bool> shelf-has-thumb: false;
+    in-out property <int> shelf-page: 0;
+    in-out property <int> shelf-page-count: 1;
+    in-out property <string> crt-hatch-cmds: "";
+    in-out property <string> crt-shelf-grey-fill-cmds: "";
+    in-out property <string> crt-shelf-grey-accent-cmds: "";
+    in-out property <string> crt-shelf-yellow-fill-cmds: "";
+    in-out property <string> crt-shelf-yellow-accent-cmds: "";
+    in-out property <string> crt-shelf-blue-fill-cmds: "";
+    in-out property <string> crt-shelf-blue-accent-cmds: "";
+    in-out property <string> crt-shelf-red-fill-cmds: "";
+    in-out property <string> crt-shelf-red-accent-cmds: "";
+    in-out property <string> crt-shelf-shade-light-cmds: "";
+    in-out property <string> crt-shelf-shade-dark-cmds: "";
+    in-out property <string> crt-shelf-user-text-cmds: "";
+    in-out property <string> crt-shelf-cal-fill-cmds: "";
+    in-out property <string> crt-shelf-cal-accent-cmds: "";
+    in-out property <string> crt-shelf-cal-text-cmds: "";
+    in-out property <string> crt-shelf-sel-fill-cmds: "";
+    in-out property <string> crt-shelf-sel-accent-cmds: "";
+    in-out property <string> crt-shelf-sel-text-cmds: "";
+    in-out property <int> crt-shelf-sel-tier: 0;
+    in-out property <int> crt-shelf-sel-shade: 0;
+    in-out property <string> crt-phantom-tape-wire-cmds: "";
+    in-out property <string> crt-phantom-tape-detail-cmds: "";
+    in-out property <bool> crt-shelf-visible: false;
+    in-out property <bool> shelf-selected-is-cal: false;
+    in-out property <bool> shelf-has-tier2: false;
+    in-out property <int> shelf-tier: 0;
+    in-out property <image> crt-video-frame;
+    in-out property <bool> crt-video-active: false;
+    in-out property <bool> crt-video-overlay-vis: false;
+    in-out property <float> crt-stage-opacity: 0.0;
+    in-out property <string> crt-joy-fill-cmds: "";
+    in-out property <string> crt-joy-wire-cmds: "";
+    in-out property <string> crt-joy-accent-cmds: "";
+    in-out property <bool> snake-active: false;
+    in-out property <bool> snake-rebinding: false;
+    in-out property <int> crt-video-test-mode: 0;
+    in-out property <string> crt-video-test-label: "OFF";
+
+    callback select-medium(string);
+    callback select-sub-mode(string);
+    callback pick-source();
+    callback cycle-preset();
+    callback cycle-tape-tier();
+    callback run-primary-action();
+    callback enqueue-action(string);
+    callback pick-source-for(string);
+    callback select-preset-option(int);
+    callback select-tape-tier-option(int);
+    callback reset-encode-defaults();
+    callback select-movie-mode(int);
+    callback select-movie-v2-mode(string);
+    callback crt-orbit(float, float);
+    callback crt-dragging(bool);
+    callback crt-zoom(float);
+    callback crt-reset();
+    callback crt-toggle-side();
+    callback crt-step-view(int);
+    callback crt-toggle-power();
+    callback crt-trigger-reset();
+    callback crt-trigger-soft-reset();
+    callback crt-btn-ripple(int);
+    callback crt-knob-delta(int, int);
+    callback crt-set-slot(bool);
+    callback crt-click-cd-slot();
+    callback crt-sync-signal(bool, bool, bool, bool);
+    callback set-live-lock-mode(string);
+    callback set-live-idle-shutoff(int);
+    callback disarm-live-dcd();
+    callback crt-toggle-shelf();
+    callback crt-shelf-click(float, float);
+    callback crt-shelf-page(int);
+    callback crt-shelf-tier(int);
+    callback crt-hit-test-front(float, float) -> int;
+    callback crt-shelf-load-selected();
+    callback crt-shelf-close-preview();
+    callback crt-set-video-test(int);
+    callback crt-activate-snake();
+    callback crt-snake-input(string);
+    callback crt-snake-key(string) -> bool;
+}
+
+export global DataArchivalState {
+    in-out property <string> active-tab: "text_data";
+
+    // Tab 1: Text & Data (Two-Way FSK Block-Packing)
+    in-out property <string> doc-name: "offline_notes.txt";
+    in-out property <int> block-size: 256;
+    in-out property <string> text-input-body: "Reely Field Log #01 — Offline UTF-8 FSK block test.";
+    in-out property <string> text-file-source: "offline_notes.txt [Formatted/Loop_folder/]";
+    in-out property <string> text-wav-source: "fsk_offline_notes_256b.wav [Export/]";
+    in-out property <string> text-console-output: "Ready — select a modulated FSK WAV or encode text above.";
+
+    // Tab 2: Bulk Files (All Formats & Images Archiver)
+    in-out property <string> bulk-source-file: "FieldNotes_2026.pdf (412 KB) [Convert/]";
+    in-out property <string> bulk-baud-profile: "Standard Fast (KC2-2400 Baud)";
+    in-out property <bool> bulk-voice-announce: true;
+    in-out property <string> bulk-output-wav: "";
+    in-out property <int> bulk-file-count: 4;
+
+    // Tab 3: Video Archival (10-Stage Crusher & Image Format Converter)
+    in-out property <string> crush-video-file: "Gladiator_Clip_1080p.mp4 [Convert/]";
+    in-out property <int> crush-increments: 0;
+    in-out property <string> crush-baud-profile: "Standard Fast (KC2-2400 Baud)";
+    in-out property <string> crush-image-file: "Schematic_Rev4.png [Convert/]";
+
+    // Tab 4: Decode WAV (Restore Files from Tape Audio)
+    in-out property <string> decode-wav-file: "tape_FieldNotes_2026.wav [Export/]";
+    in-out property <string> decode-baud-profile: "Standard Fast (KC2-2400 Baud)";
+    in-out property <string> decode-integrity-note: "CRC32 & SHA-256 verification armed -> Formatted/";
+
+    // Tab 5: Export File (Playable WAV Exporter)
+    in-out property <string> export-source-wav: "Gladiator_Clip.wav.NBSC_plus.t2_8.5fps_mono";
+    in-out property <string> export-dest-dir: "~/Downloads";
+    in-out property <string> export-preview-name: "Gladiator_Clip_[NBSC+_t2_8.5fps_mono].wav";
+
+    in-out property <bool> status-is-error: false;
+    in-out property <string> status-line: "Ready — Data & Archival suite armed (Text & Data FSK)";
+
+    callback select-tab(string);
+    callback trigger-action(string);
+    callback select-export-source(string);
+    callback choose-export-folder();
+    callback reset-export-folder();
+}
+
+export global MusicStudioState {
+    in-out property <string> source-file: "Neon_Drive_Master.flac [Convert/]";
+    in-out property <string> mid-file: "Neon_Drive_extracted.mid [Translated/Music/]";
+    in-out property <bool> advanced-open: false;
+    in-out property <int> voice-mode-index: 0;
+    in-out property <string> voice-mode-label: "3-Voice (Safe)";
+    in-out property <string> voice-mode-desc: "Conservative 1-note-per-voice allocation (3 MOS 6581 voices max), clean Pulse/Sawtooth/Triangle waveforms, gentle low-pass filter resonance ($23), and zero register overdrive.";
+    in-out property <string> tech-summary: "1MHz CPU • 6581 • 3-Voice Poly Packing • Filtering • 4-Bit Saturation • VBI/NMI Sync";
+    in-out property <string> sid-title: "";
+    in-out property <int> max-conv-sec: 120;
+    in-out property <int> playback-sec: 60;
+    in-out property <int> legato-gap-ms: 80;
+    in-out property <int> min-blip-ms: 30;
+    in-out property <bool> omni-mode: false;
+    in-out property <bool> keep-midi: true;
+    in-out property <string> chip-model: "6581";
+    in-out property <string> output-format: ".sid";
+    in-out property <float> progress: 0.0;
+    in-out property <string> stage-label: "Conversion Stage: Idle (0%) — Ready: Audio -> Polyphonic MIDI -> MOS 6581 SID";
+    in-out property <string> log-output: "[MUSIC STUDIO] Ready — select an Audio/MIDI source and run Stage 1 or Stage 2.";
+    in-out property <bool> is-playing: false;
+    in-out property <bool> status-is-error: false;
+    in-out property <string> status-line: "Ready — Music Studio 2-Stage Translator armed (3-Voice Safe)";
+
+    callback select-voice-mode(int);
+    callback select-chip-model(string);
+    callback select-output-format(string);
+    callback toggle-omni-mode(bool);
+    callback trigger-action(string);
+}
+
+export global TapeTransportState {
+    in-out property <string> active-station: "record"; // "monitor" | "record" | "play"
+
+    // Route labels & animated meters
+    in-out property <string> monitor-route: "USB DAC Headphones [Monitor]";
+    in-out property <string> record-route: "Line-In (Pioneer CT-770) [ID:42]";
+    in-out property <string> play-route: "Line-Out (Pioneer CT-770) [ID:18]";
+    in-out property <float> monitor-level: 0.0;
+    in-out property <float> record-level: 0.0;
+    in-out property <float> play-level: 0.0;
+    in-out property <string> monitor-db-text: "IDLE";
+    in-out property <string> record-db-text: "IDLE (-inf dBFS)";
+    in-out property <string> play-db-text: "IDLE";
+
+    // Record from Deck controls
+    in-out property <bool> recording: false;
+    in-out property <int> record-duration-sec: 15;
+    in-out property <string> record-output-name: "";
+    in-out property <bool> dcd-armed: false;
+    in-out property <string> dcd-buffer-text: "Standby · Rolling Buffer: 0.0s / 5.0s · 48 kHz Mono PCM";
+    in-out property <bool> sound-filter-enabled: true;
+    in-out property <string> sound-filter-profile: "Tape Passband (30 Hz - 12 kHz)";
+
+    // Play to Deck + Optical Disc controls
+    in-out property <string> play-source-wav: "Gladiator_Clip_NBSC.wav [Export/]";
+    in-out property <int> play-countdown-sec: 5;
+    in-out property <string> play-state: "stopped"; // "stopped" | "playing" | "paused"
+    in-out property <bool> optical-disc-mode: true;
+    in-out property <bool> optical-busy: false;
+    in-out property <string> optical-burner-summary: "Red Book CD-DA · 44.1 kHz · 4x DAO · Burner: cdrdao (Auto)";
+
+    // Monitor controls
+    in-out property <bool> monitor-passthrough: false;
+    in-out property <bool> monitor-can-passthrough: true;
+    in-out property <bool> record-device-available: true;
+    in-out property <bool> play-device-available: true;
+    in-out property <string> record-meter-short: "IDLE";
+    in-out property <float> monitor-gain: 0.75;
+    in-out property <bool> loopback-testing: false;
+    in-out property <string> feedback-guard-text: "Feedback Loop Guard: CLEAR (Distinct Monitor & Deck Output)";
+    in-out property <bool> feedback-guard-warn: false;
+
+    in-out property <string> status-line: "Ready — Click Monitor, Record, or Play icon to expand controls";
+
+    callback select-station(string);
+    callback cycle-route(string, int);
+    callback toggle-recording();
+    callback toggle-dcd(bool);
+    callback set-play-state(string);
+    callback toggle-optical-disc(bool);
+    callback toggle-monitor-passthrough(bool);
+    callback set-monitor-gain(float);
+    callback toggle-loopback-test();
+    callback trigger-action(string);
+}
+
+export global CalibrationState {
+    // Mode & Active Deck Profile Bar
+    in-out property <bool> two-deck-split: false;
+    in-out property <string> active-deck-name: "Pioneer CT-770";
+    in-out property <string> active-deck-status: "CALIBRATED · VALID";
+    in-out property <bool> deck-calibrated: true;
+    in-out property <bool> deck-expired: false;
+    in-out property <string> playback-deck-name: "Sony TC-K611S";
+    in-out property <string> custom-deck-name: "";
+    in-out property <int> deck-count: 4;
+    in-out property <float> deck-name-nudge-strength: 0.0;
+    in-out property <string> deck-opt-0: "Pioneer CT-770";
+    in-out property <string> deck-opt-1: "Sony TC-K611S";
+    in-out property <string> deck-opt-2: "Nakamichi BX-300";
+    in-out property <string> deck-opt-3: "Tascam 112 MkII";
+    in-out property <string> deck-opt-4: "";
+    in-out property <string> deck-opt-5: "";
+    in-out property <string> deck-opt-6: "";
+    in-out property <string> deck-opt-7: "";
+
+    // Concise Human-Readable Summary Strip
+    in-out property <string> summary-deck: "Pioneer CT-770";
+    in-out property <string> summary-bias: "Type II (Chrome)";
+    in-out property <string> summary-ceiling: "14.6 kHz (-3 dB)";
+    in-out property <string> summary-age: "2 days old · Valid (28d left)";
+
+    // Deep Telemetry Popover ("?" Smartypants Details)
+    in-out property <string> tel-capstan: "1.0008x (+0.08%)";
+    in-out property <string> tel-wow: "0.11% WRMS";
+    in-out property <string> tel-noise: "-55.4 dBFS";
+    in-out property <string> tel-snr: "48.2 dB";
+    in-out property <string> tel-tbc: "0.08 (Buf: 42 ms)";
+    in-out property <string> tel-tx-gain: "0.94x (-0.5 dB)";
+    in-out property <string> tel-squelch: "-38.5 dBFS";
+    in-out property <string> tel-hpf: "35 Hz (Hum 60 Hz)";
+    in-out property <string> tel-wpctl: "Sink=0.80 / Src=0.72";
+
+    // Guided 4-Part Sweep & Tape Bias (NO Encoding Target!)
+    in-out property <int> tape-bias-index: 1; // 0 = Type I, 1 = Type II, 2 = Type IV
+    in-out property <string> tape-bias-label: "Type II (Chrome)";
+    in-out property <string> tape-bias-spec: "70 µs EQ · ~14.5 kHz nominal";
+    in-out property <bool> sweep-playing: false;
+    in-out property <bool> sweep-analyzing: false;
+    in-out property <string> sweep-status: "Ready · 14-pt Log EQ + 3.5s Pilot + ALC + 2s Silence";
+
+    // High-Resolution Frequency Response Curve SVG Paths (viewbox 0..640 x 0..190)
+    in-out property <bool> has-curve: true;
+    in-out property <string> curve-passband-cmds: "";
+    in-out property <string> curve-passband-fill-cmds: "";
+    in-out property <string> curve-rolloff-cmds: "";
+    in-out property <string> curve-rolloff-fill-cmds: "";
+    in-out property <string> curve-spectrum-green-cmds: "";
+    in-out property <string> curve-spectrum-red-cmds: "";
+    in-out property <string> curve-pre-emph-cmds: "";
+    in-out property <string> curve-de-emph-cmds: "";
+    in-out property <float> curve-cutoff-x-frac: 0.96;
+    in-out property <string> curve-cutoff-label: "Passband -3 dB @ 14.6 kHz";
+
+    // Collapsible Drawer 1: Deck Preferences & Bypass
+    in-out property <bool> prefs-open: false;
+    in-out property <string> deck-label-input: "Pioneer CT-770";
+    in-out property <int> expiry-days: 30;
+    in-out property <bool> bypass-calibration: false;
+
+    // Collapsible Drawer 2: Offline Sweep WAV Analysis & Virtual Deck Emulation
+    in-out property <bool> tools-open: false;
+    in-out property <string> offline-sweep-wav: "cal_sweep_pioneer_ct770_20261212.wav [Convert/Loop_folder/]";
+    in-out property <string> virtual-deck-preset: "Pioneer CT-770 (Healthy Type II Chrome)";
+
+    in-out property <string> status-line: "Ready — Pioneer CT-770 profile active (Type II Chrome · 14.6 kHz ceiling)";
+
+    callback select-mode(bool);
+    callback select-deck(string);
+    callback select-playback-deck(string);
+    callback rename-active-deck();
+    callback add-new-deck();
+    callback delete-active-deck();
+    callback select-tape-bias(int);
+    callback play-sweep();
+    callback record-and-analyze();
+    callback toggle-bypass(bool);
+    callback save-preferences();
+    callback analyze-offline-wav();
+    callback run-virtual-cal();
+    callback reset-profile();
+}
+
+export global PacketsState {
+    // Updates & Packet Sync Header Card
+    in-out property <string> sync-state: "updates_available"; // "up_to_date" | "updates_available" | "offline" | "checking"
+    in-out property <string> sync-badge-text: "Updates Available";
+    in-out property <string> channel-branch: "main · 7a4c9e2";
+    in-out property <string> last-checked: "2m ago";
+    in-out property <string> sync-detail: "2 packet updates ready (NBSC_Plus v2.5.2, Music v2.2.1).";
+    in-out property <bool> auto-updates: true;
+    in-out property <int> pending-updates: 2;
+    in-out property <bool> checking-updates: false;
+
+    // Edition, Restart Notice & Status
+    in-out property <string> edition-badge: "Edition: Reely (All Packets Active)";
+    in-out property <bool> edition-is-lite: false;
+    in-out property <string> restart-banner: "";
+    in-out property <string> status-line: "Ready — 6 packets loaded · 2 updates ready";
+
+    // Status Filter Bar, Live Counts & Search
+    in-out property <string> active-filter: "all"; // "all" | "installed" | "uninstalled" | "modified"
+    in-out property <string> search-query: "";
+    in-out property <int> count-all: 6;
+    in-out property <int> count-installed: 6;
+    in-out property <int> count-uninstalled: 0;
+    in-out property <int> count-modified: 0;
+    in-out property <int> installed-feature-count: 4;
+    in-out property <int> filtered-count: 6;
+
+    // Grouped (for "all") & Filtered Packet Models
+    in-out property <[PacketEntry]> packets;
+    in-out property <[PacketEntry]> core-packets;
+    in-out property <[PacketEntry]> installed-feature-packets;
+    in-out property <[PacketEntry]> uninstalled-packets;
+    in-out property <[PacketEntry]> filtered-packets;
+
+    callback select-filter(string);
+    callback update-search(string);
+    callback clear-search();
+    callback toggle-auto-updates(bool);
+    callback check-updates();
+    callback update-all();
+    callback rescan-packets();
+    callback toggle-packet(string);
+    callback packet-action(string);
+    callback verify-packet(string);
+    callback install-packet(string);
+    callback uninstall-packet(string);
+}
+
+export global SystemState {
+    // Card 1: System Health & Recovery
+    in-out property <string> backend-status: "Standby"; // "Standby" | "Connected" | "Degraded"
+    in-out property <string> backend-detail: "Phase 0 UI shell · JSON-RPC IPC worker ready";
+    in-out property <string> hardware-status: "Ready"; // "Ready" | "No Device"
+    in-out property <string> hardware-detail: "PipeWire 48 kHz Duplex · /dev/sr0 Optical CD-RW";
+    in-out property <string> fallback-status: "Tkinter Fallback: Ready | CLI: Active";
+    in-out property <string> fallback-detail: "Emergency '--cli' reachable · Safe recovery armed";
+    in-out property <bool> health-checking: false;
+    in-out property <string> last-health-check: "Not run yet";
+
+    // Card 2: Self-Test & Loopback Integrity
+    in-out property <bool> test-running: false;
+    in-out property <string> test-summary: "Idle — run full self-test or audio loopback verification";
+    in-out property <[SelfTestStep]> test-steps;
+
+    // Card 3: Live Activity & System Logs
+    in-out property <string> log-filter: "all"; // "all" | "info" | "warn" | "error"
+    in-out property <string> log-tag-filter: "ALL"; // "ALL" | "UI" | "NAV" | "VIDEO" | "DATA" | "MUSIC" | "RETRO" | "TRANSPORT" | "CAL" | "PACKETS" | "SYSTEM" | "SETTINGS" | "INFO"
+    in-out property <int> log-count-all: 0;
+    in-out property <int> log-count-info: 0;
+    in-out property <int> log-count-warn: 0;
+    in-out property <int> log-count-error: 0;
+    in-out property <int> log-buffer-cap: 750;
+    in-out property <bool> log-viewport-capped: false;
+    in-out property <int> filtered-log-count: 0;
+    in-out property <[SystemLogEntry]> filtered-logs;
+
+    in-out property <string> status-line: "System Ready — diagnostics, self-test & activity console online";
+
+    callback run-health-check();
+    callback reset-ui-cache();
+    callback open-recovery-log();
+    callback run-full-self-test();
+    callback run-loopback-test();
+    callback select-log-filter(string);
+    callback select-log-tag-filter(string);
+    callback copy-logs();
+    callback export-log-file();
+    callback clear-logs();
+}
+
+export global RetroSandboxState {
+    in-out property <string> active-tab: "mystery_sandbox"; // "mystery_sandbox" | "legacy_games"
+    in-out property <string> active-platform: "c64"; // "c64" | "atari" | "zx" | "apple2"
+
+    // Tab 1: Mystery Sandbox (Safe Header Parser)
+    in-out property <string> sandbox-source: "Convert/mystery_cassette_64.wav";
+    in-out property <[string]> sandbox-source-options;
+    in-out property <bool> sandbox-inspected: false;
+    in-out property <string> sandbox-format: "UNINSPECTED";
+    in-out property <string> sandbox-payload-type: "Locked until header parsed";
+    in-out property <string> sandbox-integrity: "Pending";
+    in-out property <string> sandbox-safety-status: "Auto-Boot DISABLED (Sandbox Armed)";
+    in-out property <string> sandbox-recommended-action: ""; // "" | "parse_text" | "play_sid" | "extract_files" | "boot_game" | "decode_nbsc" | "play_retro_tape"
+    in-out property <bool> can-parse-text: false;
+    in-out property <bool> can-play-sid: false;
+    in-out property <bool> can-extract-files: false;
+    in-out property <bool> can-boot-game: false;
+    in-out property <bool> can-decode-nbsc: false;
+    in-out property <bool> can-play-retro-tape: false;
+    in-out property <string> sandbox-report: "";
+
+    // Tab 2: Legacy / Games (Retro Emulation & Hardware Inspector)
+    in-out property <string> legacy-binary: "Export/Retro/a_mind_is_born.prg";
+    in-out property <[string]> legacy-binary-options;
+    in-out property <string> legacy-tape-wav: "Export/Retro/a_mind_is_born_c64_tape.wav";
+    in-out property <[string]> legacy-tape-options;
+    in-out property <bool> emu-running: false;
+    in-out property <bool> emu-paused: false;
+    in-out property <int> emu-channel: 0;
+    in-out property <string> emu-channel-label: "CH 1: Live Raster";
+    in-out property <string> emu-system-badge: "C64 · MOS 6510 / VIC-II";
+    in-out property <string> emu-timing-badge: "50.1 Hz PAL";
+    in-out property <string> emu-audio-badge: "MOS 6581 SID";
+    in-out property <string> emu-state-label: "STANDBY";
+    in-out property <image> emu-frame;
+    in-out property <string> hardware-confidence: "Exact PRG Header";
+    in-out property <string> hardware-report: "";
+
+    // Manual Confirmation Guard Overlay (double-click & shortcut safe)
+    in-out property <bool> confirm-guard-open: false;
+    in-out property <string> confirm-guard-action: "";
+    in-out property <string> confirm-guard-title: "";
+    in-out property <string> confirm-guard-detail: "";
+    in-out property <string> confirm-guard-confirm-label: "Confirm & Proceed";
+    in-out property <bool> confirm-guard-danger: false;
+
+    in-out property <string> status-line: "Retro Sandbox ready — auto-boot & auto-execution disabled";
+    in-out property <bool> status-is-error: false;
+
+    callback select-tab(string);
+    callback select-target-platform(string);
+    callback select-sandbox-source(string);
+    callback inspect-sandbox-header();
+    callback confirm-sandbox-action(string);
+    callback accept-confirm-guard();
+    callback cancel-confirm-guard();
+    callback sandbox-import();
+    callback sandbox-export();
+
+    callback select-legacy-binary(string);
+    callback select-legacy-tape(string);
+    callback inspect-hardware();
+    callback boot-emulate();
+    callback stop-reset-emulate();
+    callback cycle-emu-channel();
+    callback encode-cassette-wav();
+    callback inspect-tape-in-sandbox();
+    callback legacy-import();
+    callback legacy-export();
+}
+
+export global SettingsState {
+    // Collapsible Drawer States
+    in-out property <bool> appearance-open: true;
+    in-out property <bool> audio-open: true;
+    in-out property <bool> workspace-open: false;
+    in-out property <bool> storage-open: false;
+
+    // Audio, Tape & Hardware Defaults
+    in-out property <string> default-sample-rate: "48 kHz";
+    in-out property <int> default-tape-bias-index: 1;
+    in-out property <string> default-tape-bias-label: "Type II (Chrome)";
+    in-out property <int> clip-threshold-tenths: -10;
+    in-out property <string> clip-threshold-label: "-1.0 dBFS";
+    in-out property <bool> auto-gain-guard: true;
+    in-out property <string> monitor-passthrough-mode: "Disabled (Safe Default)";
+    in-out property <[string]> monitor-passthrough-options;
+    in-out property <string> fallback-ui-stack: "Slint Primary -> Tkinter Fallback -> CLI";
+    in-out property <[string]> fallback-ui-options;
+
+    // Workspace & Logging
+    in-out property <bool> session-logging-enabled: true;
+
+    // Storage, Paths & Maintenance
+    in-out property <string> export-dir-display: "Export/";
+    in-out property <string> translated-dir-display: "Translated/";
+    in-out property <string> loop-dir-display: "Loop_folder/";
+    in-out property <string> config-dir-display: "Export/reely_settings_export.json";
+    in-out property <bool> reset-confirm-armed: false;
+    in-out property <string> status-line: "Settings ready — preferences organized into collapsible drawers";
+
+    callback toggle-developer-mode();
+    callback toggle-crt-scanlines-glow();
+    callback toggle-performance-mode();
+    callback toggle-always-crt-bluescreen();
+    callback toggle-reduced-motion();
+    callback toggle-high-contrast-borders();
+    callback toggle-compact-density();
+
+    callback select-sample-rate(string);
+    callback select-default-tape-bias(int);
+    callback step-clip-threshold(int);
+    callback toggle-auto-gain-guard();
+    callback select-monitor-passthrough(string);
+    callback select-fallback-ui-stack(string);
+
+    callback toggle-show-music-studio();
+    callback toggle-show-retro-sandbox();
+    callback toggle-show-tape-transport();
+    callback toggle-require-retro-confirm();
+    callback toggle-auto-focus-cal-deck();
+    callback toggle-session-logging();
+
+    callback open-config-folder();
+    callback export-settings-json();
+    callback arm-reset-confirm();
+    callback cancel-reset-confirm();
+    callback confirm-reset-defaults();
+    callback set-all-drawers(bool);
+}
+
+export global InfoState {
+    in-out property <string> active-chapter: "quickstart";
+    in-out property <string> chapter-num: "01";
+    in-out property <string> chapter-title: "Quickstart & Overview";
+    in-out property <string> chapter-subtitle: "Digital -> Analog Cassette / Optical -> Digital workflow, audio headroom rules & UI fallback stack";
+    in-out property <string> chapter-badge: "BUILT-IN MANUAL";
+    in-out property <string> chapter-workspace-id: "";
+    in-out property <string> chapter-workspace-label: "";
+
+    // Top Keyword Search & Filter Bar
+    in-out property <string> search-query: "";
+    in-out property <bool> search-active: false;
+    in-out property <int> search-total-matches: 0;
+    in-out property <string> search-summary: "";
+
+    // Dynamic "Info on Your Deck" Live Registry Summary
+    in-out property <bool> show-deck-section: false;
+    in-out property <int> deck-count: 4;
+    in-out property <string> active-deck-banner: "Active Deck: Pioneer CT-770";
+    in-out property <string> deck-mode-summary: "Single Deck (Rec & Play) · Calibration Active";
+
+    // Live-projected models
+    in-out property <[InfoChapterNav]> chapters;
+    in-out property <[InfoDocCard]> visible-cards;
+    in-out property <[InfoDeckCard]> visible-decks;
+    in-out property <[InfoFaqItem]> visible-faqs;
+
+    in-out property <string> status-line: "Info & Manual ready — 10 chapters, live deck inspector & troubleshooting FAQ loaded";
+
+    callback select-chapter(string);
+    callback update-search(string);
+    callback commit-search(string);
+    callback clear-search();
+    callback apply-search-chip(string);
+    callback toggle-faq(string);
+    callback set-all-faqs(bool);
+    callback toggle-deck-card(string);
+    callback toggle-deck-telemetry(string);
+    callback activate-deck(string);
+    callback jump-to-workspace(string);
+    callback open-topic(string, string);
+}

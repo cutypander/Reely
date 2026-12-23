@@ -1,0 +1,304 @@
+import { Theme } from "theme.slint";
+import { TutorialState } from "state.slint";
+
+// Reusable 4-panel cutout overlay providing true click-passthrough over the highlighted target control.
+export component SpotlightOverlay inherits Rectangle {
+    in property <length> pad: 6px;
+
+    property <bool> has-target: TutorialState.target-w > 2px && TutorialState.target-h > 2px;
+    property <length> hole-x: max(0px, TutorialState.target-x - root.pad);
+    property <length> hole-y: max(0px, TutorialState.target-y - root.pad);
+    property <length> hole-w: max(12px, TutorialState.target-w + root.pad * 2);
+    property <length> hole-h: max(12px, TutorialState.target-h + root.pad * 2);
+    property <length> hole-r: root.hole-x + root.hole-w;
+    property <length> hole-b: root.hole-y + root.hole-h;
+
+    visible: TutorialState.active;
+    background: transparent;
+
+    // Fallback full-screen scrim while awaiting live target bounds (prevents 12x12 corner flash)
+    if !root.has-target: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #050608C8;
+        TouchArea { }
+    }
+
+    if root.has-target: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+
+        // 1. Top Dark Panel
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: root.hole-y;
+            background: #050608C8;
+            TouchArea { }
+        }
+
+        // 2. Bottom Dark Panel
+        Rectangle {
+            x: 0px;
+            y: root.hole-b;
+            width: parent.width;
+            height: max(0px, parent.height - root.hole-b);
+            background: #050608C8;
+            TouchArea { }
+        }
+
+        // 3. Left Dark Panel
+        Rectangle {
+            x: 0px;
+            y: root.hole-y;
+            width: root.hole-x;
+            height: root.hole-h;
+            background: #050608C8;
+            TouchArea { }
+        }
+
+        // 4. Right Dark Panel
+        Rectangle {
+            x: root.hole-r;
+            y: root.hole-y;
+            width: max(0px, parent.width - root.hole-r);
+            height: root.hole-h;
+            background: #050608C8;
+            TouchArea { }
+        }
+
+        // Specular Cutout Frame (does NOT block clicks inside the hole)
+        Rectangle {
+            x: root.hole-x;
+            y: root.hole-y;
+            width: root.hole-w;
+            height: root.hole-h;
+            border-radius: 8px;
+            border-width: 1.5px;
+            border-color: Theme.refract-border;
+            background: transparent;
+        }
+    }
+
+    // Floating Tooltip Callout Card
+    Rectangle {
+        property <bool> space-below-ok: (parent.height - root.hole-b) >= (self.height + 24px);
+        property <bool> space-above-ok: root.hole-y >= (self.height + 24px);
+        property <length> desired-y: space-below-ok
+            ? (root.hole-b + 14px)
+            : (space-above-ok
+                ? (root.hole-y - self.height - 14px)
+                : (parent.height - self.height - 20px));
+
+        width: min(500px, max(340px, parent.width - 40px));
+        height: max(184px, tip-col.preferred-height);
+        x: root.has-target
+            ? clamp(root.hole-x, 20px, max(20px, parent.width - self.width - 20px))
+            : (parent.width - self.width) / 2;
+        y: clamp(
+            root.has-target ? desired-y : (parent.height - self.height) / 2,
+            20px,
+            max(20px, parent.height - self.height - 20px)
+        );
+        clip: true;
+        border-radius: 12px;
+        background: #1B1D28F4;
+        border-width: 1.5px;
+        border-color: Theme.refract-border;
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+        }
+
+        tip-col := VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+
+            // Track eyebrow + Step counter + DRY RUN pill
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: TutorialState.track-title;
+                    color: Theme.cd-glint-b;
+                    font-family: "monospace";
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.7px;
+                    horizontal-stretch: 1;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if TutorialState.dry-run: VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: max(68px, dry-lbl.preferred-width + 14px);
+                        height: 20px;
+                        border-radius: 4px;
+                        background: Theme.crimson-dim;
+                        border-width: 1px;
+                        border-color: Theme.crimson;
+                        dry-lbl := Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "DRY RUN";
+                            color: Theme.cd-glint-b;
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: TutorialState.title;
+                color: Theme.text-primary;
+                font-size: 17px;
+                font-weight: 700;
+                horizontal-alignment: left;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: TutorialState.body;
+                color: Theme.text-secondary;
+                font-size: 13px;
+                horizontal-alignment: left;
+                wrap: word-wrap;
+            }
+
+            // Footer Navigation Strip (Progress + Hint + Back / Skip / Next-or-Finish)
+            HorizontalLayout {
+                spacing: 8px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: LayoutAlignment.center;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Step " + TutorialState.step + " of " + TutorialState.total-steps;
+                        color: Theme.cd-glint-mid;
+                        font-family: "monospace";
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        horizontal-alignment: left;
+                    }
+
+                    if TutorialState.action-hint != "": Text {
+                        text: TutorialState.action-hint;
+                        color: Theme.text-muted;
+                        font-size: 10.5px;
+                        horizontal-alignment: left;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if TutorialState.step > 1: VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: 68px;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: bk-ta.has-hover ? #25293B : Theme.surface;
+                        border-width: 1px;
+                        border-color: bk-ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline;
+
+                        bk-ta := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: pointer;
+                            clicked => { TutorialState.prev-step(); }
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "← Back";
+                            color: Theme.text-primary;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: 64px;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: sk-ta.has-hover ? Theme.crimson-dim : Theme.surface;
+                        border-width: 1px;
+                        border-color: sk-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                        sk-ta := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: pointer;
+                            clicked => { TutorialState.stop(); }
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: "Skip";
+                            color: Theme.text-secondary;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: TutorialState.step >= TutorialState.total-steps ? 86px : 74px;
+                        height: 30px;
+                        border-radius: 6px;
+                        background: nx-ta.has-hover ? Theme.crimson-hover : Theme.crimson;
+                        border-width: 1px;
+                        border-color: Theme.refract-border;
+
+                        nx-ta := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: pointer;
+                            clicked => { TutorialState.advance-step(); }
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: TutorialState.step >= TutorialState.total-steps ? "Finish ✓" : "Next →";
+                            color: #FFFFFF;
+                            font-size: 11.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,44 @@
+// Reusable transient "Contextual Next-Step" border-only flash overlay.
+// Renders a crisp amber perimeter highlight + subtle outer halo driven by a 0.0..=1.0
+// strength envelope, fading smoothly back to the control's idle border on completion
+// or early cancellation with zero interior fill and zero idle animation cost.
+
+import { Theme } from "theme.slint";
+
+export component NudgeBorderFlash inherits Rectangle {
+    in property <float> strength: 0.0;
+    in property <length> radius: 6px;
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    opacity: clamp(root.strength, 0.0, 1.0);
+    animate opacity { duration: 180ms; }
+
+    // Subtle outer perimeter halo
+    Rectangle {
+        x: -1.5px;
+        y: -1.5px;
+        width: parent.width + 3px;
+        height: parent.height + 3px;
+        border-radius: root.radius + 1.5px;
+        background: transparent;
+        border-width: 1.5px;
+        border-color: Theme.nudge-glow;
+        opacity: 0.55;
+    }
+
+    // Crisp 1.5px amber border flush with host control
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.radius;
+        background: transparent;
+        border-width: 1.5px;
+        border-color: Theme.nudge-border;
+    }
+}

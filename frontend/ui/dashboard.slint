@@ -1,0 +1,582 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, DashboardState, InfoState, MediaStudioState, QueueState, TutorialState } from "state.slint";
+
+component TipRow inherits Rectangle {
+    in property <string> body;
+    in property <string> dest-label;
+    callback clicked();
+
+    height: 68px;
+    border-radius: 7px;
+    background: ta.has-hover ? Theme.surface : transparent;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.border-hairline : transparent;
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+
+        Rectangle {
+            width: 3px;
+            border-radius: 1.5px;
+            background: ta.has-hover ? Theme.cd-glint-mid : Theme.crimson;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 2px;
+            Text {
+                text: root.body;
+                color: Theme.text-primary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Open " + root.dest-label + " ->";
+                color: ta.has-hover ? Theme.cd-glint-b : Theme.text-muted;
+                font-size: 10.5px;
+                font-weight: 600;
+            }
+        }
+    }
+}
+
+export component DashboardView inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    function sync-metrics() {
+        DashboardState.canvas-w = root.width / 1px;
+        DashboardState.canvas-h = root.height / 1px;
+        DashboardState.reel-cx = (spool-wrap.x + spool-wrap.width / 2) / 1px;
+        DashboardState.reel-cy = (spool-wrap.y + spool-wrap.height / 2) / 1px;
+        DashboardState.reel-radius = (spool-wrap.width * 0.44) / 1px;
+    }
+
+    init => { root.sync-metrics(); }
+    changed width => { root.sync-metrics(); }
+    changed height => { root.sync-metrics(); }
+
+    // 0. Static 640x360 4x4 Bayer-Dithered Crimson-to-CD-Blue Aurora
+    Image {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        source: DashboardState.aurora-image;
+        image-fit: fill;
+    }
+
+    // True free-hover cursor tracking layer (lowest interactive layer, non-blocking)
+    cursor-track := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.move {
+                DashboardState.pointer-moved(self.mouse-x / 1px, self.mouse-y / 1px);
+            }
+        }
+        changed has-hover => {
+            if !self.has-hover {
+                DashboardState.pointer-exited();
+            }
+        }
+    }
+
+    // 1. Native-Resolution Cropped 3D Film Strip (behind outer reel flange)
+    if DashboardState.film-strip-visible: Image {
+        x: DashboardState.strip-x;
+        y: DashboardState.strip-y;
+        width: DashboardState.strip-w;
+        height: DashboardState.strip-h;
+        source: DashboardState.film-strip-image;
+        image-fit: fill;
+    }
+
+    // 2. Center-Left Reely Tape Spool (real asset + subtle drop shadow)
+    spool-wrap := Rectangle {
+        property <length> spool-size: min(228px, min(parent.width, parent.height) * 0.42);
+        width: spool-size;
+        height: spool-size;
+        x: parent.width * 0.27 - self.width / 2;
+        y: parent.height * 0.42 - self.height / 2;
+        background: transparent;
+
+        Rectangle {
+            width: parent.width * 0.92;
+            height: parent.height * 0.92;
+            x: (parent.width - self.width) / 2 + 4px;
+            y: (parent.height - self.height) / 2 + 8px;
+            border-radius: self.width / 2;
+            background: #030407B8;
+        }
+
+        if DashboardState.ribbon-active || QueueState.job-active: Rectangle {
+            width: parent.width * 0.94;
+            height: parent.height * 0.94;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            background: transparent;
+            border-width: 1px;
+            border-color: Theme.refract-border;
+        }
+
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: @image-url("../assets/cass_spool.png");
+            image-fit: contain;
+            transform-rotation: DashboardState.spool-angle;
+        }
+    }
+
+    // 3. Slim Tapered Crescent TIPS Button hugging the right flank of the tape spool
+    crescent-wrap := Rectangle {
+        property <bool> hot: crescent-ta.has-hover || DashboardState.tips-popover-open;
+        width: 108px;
+        height: 210px;
+        x: spool-wrap.x + spool-wrap.width / 2 + spool-wrap.width * 0.28 - 4px + (hot ? 4.5px : 0px);
+        y: spool-wrap.y + spool-wrap.height / 2 - self.height / 2;
+        background: transparent;
+
+        animate x { duration: AppState.reduced-motion ? 0ms : 150ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: 108.0;
+            viewbox-height: 210.0;
+            fill: crescent-wrap.hot ? Theme.elevated : Theme.surface;
+            stroke: crescent-wrap.hot ? Theme.refract-border : Theme.border-hairline;
+            stroke-width: 1px;
+
+            // Smooth rounded top horn cap -> outer arc (36px belly) -> rounded bottom horn cap -> inner concentric arc
+            MoveTo { x: 12.0; y: 9.0; }
+            CubicTo {
+                control-1-x: 13.5;
+                control-1-y: 3.5;
+                control-2-x: 17.5;
+                control-2-y: 3.5;
+                x: 20.0;
+                y: 7.0;
+            }
+            CubicTo {
+                control-1-x: 116.0;
+                control-1-y: 40.0;
+                control-2-x: 116.0;
+                control-2-y: 170.0;
+                x: 20.0;
+                y: 203.0;
+            }
+            CubicTo {
+                control-1-x: 17.5;
+                control-1-y: 206.5;
+                control-2-x: 13.5;
+                control-2-y: 206.5;
+                x: 12.0;
+                y: 201.0;
+            }
+            CubicTo {
+                control-1-x: 70.0;
+                control-1-y: 168.0;
+                control-2-x: 70.0;
+                control-2-y: 42.0;
+                x: 12.0;
+                y: 9.0;
+            }
+            Close { }
+        }
+
+        // Tracked upright stacked TIPS label centered inside the 36px belly
+        VerticalLayout {
+            x: 61px;
+            y: (parent.height - self.height) / 2;
+            width: 26px;
+            height: 76px;
+            alignment: LayoutAlignment.center;
+            spacing: 2px;
+
+            for ch in ["T", "I", "P", "S"]: Text {
+                text: ch;
+                color: crescent-wrap.hot ? Theme.cd-glint-b : Theme.text-secondary;
+                font-family: Theme.label-font-family;
+                font-size: 12px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+        }
+
+        crescent-ta := TouchArea {
+            x: 46px;
+            y: 18px;
+            width: 56px;
+            height: 174px;
+            mouse-cursor: pointer;
+            clicked => {
+                DashboardState.tips-popover-open = !DashboardState.tips-popover-open;
+            }
+        }
+    }
+
+    // 4. Isolated Right-Hand Queue Dock (Curved Bevel L-shaped Crimson -> CD-Blue Accent Border)
+    queue-dock := Rectangle {
+        property <bool> has-items: QueueState.items.length > 0;
+        property <bool> wide-standby: root.width >= 1500px;
+        opacity: (has-items || wide-standby) ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        x: parent.width - self.width - 20px;
+        y: 18px;
+        width: min(350px, parent.width * 0.36);
+        height: max(140px, parent.height - 154px);
+        background: #101119CC;
+        border-radius: 8px;
+
+        animate opacity { duration: AppState.reduced-motion ? 0ms : 5000ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        Path {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            stroke-width: 2px;
+            stroke: @linear-gradient(135deg, #A8183466 0%, #3E1D4B66 50%, #5BC0EB66 100%);
+            fill: transparent;
+
+            MoveTo { x: 1.0; y: 8.0; }
+            LineTo { x: 1.0; y: max(12.0, parent.height / 1px - 11.0); }
+            QuadraticTo {
+                control-x: 1.0;
+                control-y: parent.height / 1px - 1.0;
+                x: 11.0;
+                y: parent.height / 1px - 1.0;
+            }
+            LineTo { x: max(12.0, parent.width / 1px - 8.0); y: parent.height / 1px - 1.0; }
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            alignment: LayoutAlignment.start;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "ACTIVE QUEUE & TICKETS";
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 1.1px;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: QueueState.items.length == 1
+                        ? "1 job in queue."
+                        : (QueueState.items.length + " jobs in queue.");
+                    color: Theme.cd-glint-mid;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+            }
+
+            for job in QueueState.items: Rectangle {
+                height: 62px;
+                border-radius: 8px;
+                background: job.active ? Theme.elevated : Theme.surface;
+                border-width: 1px;
+                border-color: job.active ? Theme.refract-border : Theme.border-hairline;
+
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 9px;
+                        height: 9px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4.5px;
+                        background: job.status == "Encoding"
+                            ? Theme.crimson-hover
+                            : (job.status == "Settling 10s"
+                                ? Theme.warn-amber
+                                : (job.status == "Burning" ? Theme.cd-glint-mid : Theme.text-muted));
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: LayoutAlignment.center;
+                        spacing: 3px;
+                        Text {
+                            text: job.title;
+                            color: Theme.text-primary;
+                            font-size: 12.5px;
+                            font-weight: job.active ? 700 : 500;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: job.status + " · " + job.eta;
+                            color: job.active ? Theme.cd-glint-b : Theme.text-secondary;
+                            font-size: 11px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Taller, Denser, Time-Windowed Source Waveform Strip (104px, 180 slim bars + ghost preview)
+    waveform-strip := Rectangle {
+        property <bool> wide-standby: root.width >= 1500px;
+        opacity: (QueueState.job-active || wide-standby) ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        x: 20px;
+        y: parent.height - self.height - 18px;
+        width: max(220px, parent.width - 40px);
+        height: 104px;
+        border-radius: 10px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border-hairline;
+
+        animate opacity { duration: AppState.reduced-motion ? 0ms : 5000ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 7px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: QueueState.job-active ? QueueState.active-job-label : "AUDIO SIGNAL MONITOR · STANDBY";
+                    color: QueueState.job-active ? Theme.text-primary : Theme.text-muted;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: QueueState.window-readout;
+                    color: Theme.text-secondary;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: Math.round(QueueState.progress * 100) + "%";
+                    color: Theme.cd-glint-b;
+                    font-size: 12.5px;
+                    font-weight: 700;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 1px;
+                vertical-stretch: 1;
+
+                for peak[idx] in QueueState.waveform-peaks: Rectangle {
+                    property <float> norm-pos: idx / max(1, QueueState.waveform-peaks.length - 1);
+                    property <bool> is-done: QueueState.job-active && norm-pos <= QueueState.waveform-cursor;
+                    property <bool> is-head: QueueState.job-active && Math.abs(norm-pos - QueueState.waveform-cursor) < 0.014;
+
+                    horizontal-stretch: 1;
+                    background: transparent;
+
+                    if is-done: Rectangle {
+                        width: parent.width;
+                        height: max(1px, parent.height * clamp(peak, 0.0, 1.0));
+                        y: parent.height - self.height;
+                        border-radius: 1px;
+                        background: is-head
+                            ? @linear-gradient(0deg, #A81834 0%, #7AD7F0 100%)
+                            : @linear-gradient(0deg, #6E1025 0%, #D42A49 100%);
+                    }
+
+                    if !is-done: Rectangle {
+                        width: parent.width;
+                        height: max(1px, parent.height * clamp(peak, 0.0, 1.0));
+                        y: parent.height - self.height;
+                        border-radius: 1px;
+                        background: @linear-gradient(0deg, #1B1D28 0%, #313548 100%);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Quick-Tips Popover Menu + Outside-Click Dismiss Backdrop
+    if DashboardState.tips-popover-open: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+
+        TouchArea {
+            clicked => { DashboardState.tips-popover-open = false; }
+        }
+
+        Rectangle {
+            width: 380px;
+            height: 396px;
+            x: min(parent.width - self.width - 20px, crescent-wrap.x + crescent-wrap.width + 10px);
+            y: clamp(crescent-wrap.y + crescent-wrap.height / 2 - self.height / 2, 16px, max(16px, parent.height - self.height - 16px));
+            border-radius: 10px;
+            background: Theme.elevated;
+            border-width: 1px;
+            border-color: Theme.refract-border;
+
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                // Top Featured Tip + Primary Tutorial Action (pinned)
+                Rectangle {
+                    height: 92px;
+                    border-radius: 8px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+
+                    VerticalLayout {
+                        padding: 11px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Hey! You should take the tutorial if you're new to Reely!";
+                            color: Theme.text-primary;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: LayoutAlignment.end;
+                            Rectangle {
+                                width: 126px;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: tut-ta.has-hover ? Theme.crimson-hover : Theme.crimson;
+
+                                tut-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        DashboardState.tips-popover-open = false;
+                                        TutorialState.drawer-open = true;
+                                    }
+                                }
+
+                                Text {
+                                    text: "Start Tutorial";
+                                    color: #FFFFFF;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: 344px;
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        padding-right: 6px;
+
+                        TipRow {
+                            body: "Did you install your packets yet? You might need them to get the software started...";
+                            dest-label: "Installed Packets";
+                            clicked => {
+                                DashboardState.tips-popover-open = false;
+                                AppState.navigate("packets");
+                            }
+                        }
+
+                        TipRow {
+                            body: "Hopefully you have your audio setup correctly—the daemon can only do so much!";
+                            dest-label: "Tape Transport";
+                            clicked => {
+                                DashboardState.tips-popover-open = false;
+                                AppState.navigate("tape_transport");
+                            }
+                        }
+
+                        TipRow {
+                            body: "Reely accepts a variety of formats, though you might want to check if yours is listed in Information.";
+                            dest-label: "Info";
+                            clicked => {
+                                DashboardState.tips-popover-open = false;
+                                InfoState.open-topic("quickstart", "formats");
+                            }
+                        }
+
+                        TipRow {
+                            body: "Is your tape type correct? Might want to make sure it is before using the wrong option!";
+                            dest-label: "Video Studio";
+                            clicked => {
+                                DashboardState.tips-popover-open = false;
+                                MediaStudioState.active-medium = "cassette";
+                                MediaStudioState.sub-mode = "encode";
+                                AppState.navigate("video_studio");
+                            }
+                        }
+
+                        TipRow {
+                            body: "Try and reduce RF, EMF and EMI near your cassette deck or player, the picture will come through better if you do!";
+                            dest-label: "Calibration";
+                            clicked => {
+                                DashboardState.tips-popover-open = false;
+                                AppState.navigate("calibration");
+                            }
+                        }
+
+                        TipRow {
+                            body: "Are you using the right CDs or drive? If it's read only, Reely can't burn anything!";
+                            dest-label: "Video Studio";
+                            clicked => {
+                                DashboardState.tips-popover-open = false;
+                                MediaStudioState.active-medium = "optical_cd";
+                                MediaStudioState.sub-mode = "encode";
+                                AppState.navigate("video_studio");
+                            }
+                        }
+
+                        TipRow {
+                            body: "Having trouble with playback? Make sure the daemon is on and listening!";
+                            dest-label: "Tape Transport";
+                            clicked => {
+                                DashboardState.tips-popover-open = false;
+                                AppState.navigate("tape_transport");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

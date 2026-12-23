@@ -338,6 +338,7 @@ SECTION_ICON_KEY: Dict[str, str] = {
     "games": "games",
     "play": "audio",
     "record": "microphone",
+    "optical_disc": "play_icon",
     "decode": "checkmark",
     "hardware": "volume_knob",
     "calibration": "volume_knob",
@@ -395,6 +396,7 @@ SIDEBAR_CATEGORIES: Tuple[Dict[str, Any], ...] = (
         "items": (
             ("Play to Deck", "play", "Countdown & stream cassette WAV to analog deck"),
             ("Record from Deck", "record", "Capture 48kHz WAV & Auto-Decode Squelch (DCD)"),
+            ("Optical Disc", "optical_disc", "Burn single/multi-track Audio CDs, queue in-progress encodes & swipe discs"),
             ("Audio Hardware", "hardware", "Configure PipeWire/Pulse jacks & test cable meter"),
         ),
         "extra_pills": (
@@ -591,6 +593,9 @@ class SettingsManager:
         "cd_optical_mode": False,
         "cd_buffer_profile": "live",
         "cd_device": "",
+        "cd_burner_backend": "auto",
+        "cd_write_speed": 4,
+        "cd_burn_settle_sec": 10,
         "suppress_packet_install_prompt": False,
         "shortcut_prompted": False,
         "sim_missing_ffmpeg": False,
@@ -1050,6 +1055,12 @@ class CassetteGUIBridge:
         self._eject_lock = threading.Lock()
         self._eject_debounce_until: float = 0.0
         self._active_live_controller: Optional[Any] = None
+        self._encode_tickets_lock = threading.Lock()
+        self._encode_tickets: List[Any] = []
+        self._burn_queue: Optional[Any] = None
+        self._burn_queue_lock = threading.Lock()
+        self._burn_queue_listeners: List[Callable[[Dict[str, Any]], None]] = []
+        self._ticket_listeners: List[Callable[[], None]] = []
 
     def register_live_controller(self, ctrl: Any) -> None:
         """Register the active `NBSCLiveController` so global eject stops CD-DA feeds cleanly."""
@@ -1082,6 +1093,11 @@ class CassetteGUIBridge:
         if ctrl is not None and hasattr(ctrl, "stop_local_playback"):
             try:
                 ctrl.stop_local_playback()
+            except Exception:
+                pass
+        if self._burn_queue is not None:
+            try:
+                self._burn_queue.cancel_all()
             except Exception:
                 pass
 
@@ -1136,11 +1152,257 @@ class CassetteGUIBridge:
             self.settings[key] = k_cd if k_cd in ("live", "quiet_cruise", "eco_burst") else "live"
         elif key == "cd_device":
             self.settings[key] = str(value or "").strip()
+        elif key == "cd_burner_backend":
+            self.settings[key] = str(value or "auto").strip().lower() or "auto"
+        elif key == "cd_write_speed":
+            try:
+                self.settings[key] = max(0, min(52, int(value)))
+            except (TypeError, ValueError):
+                self.settings[key] = 4
+        elif key == "cd_burn_settle_sec":
+            try:
+                self.settings[key] = max(0, min(60, int(value)))
+            except (TypeError, ValueError):
+                self.settings[key] = 10
         elif key == "last_active_view":
             self.settings[key] = str(value or "")
         else:
             self.settings[key] = bool(value)
         SettingsManager.save(self.settings)
+
+    def add_ticket_listener(self, cb: Callable[[], None]) -> None:
+        if cb not in self._ticket_listeners:
+            self._ticket_listeners.append(cb)
+
+    def _notify_ticket_listeners(self) -> None:
+        for cb in list(self._ticket_listeners):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _finalize_ticket(
+        self,
+        ticket: Optional[Any],
+        out_path: str,
+        err_msg: str,
+    ) -> None:
+        if ticket is None:
+            return
+        if out_path and os.path.isfile(out_path):
+            ticket.complete(out_path)
+        else:
+            ticket.fail(err_msg)
+        self._notify_ticket_listeners()
+
+    def _wrap_ticket_task(
+        self,
+        body_fn: Callable[[], str],
+        ticket: Optional[Any],
+        default_err: str,
+    ) -> Callable[[], None]:
+        def task() -> None:
+            ticket_out = ""
+            ticket_err = default_err
+            try:
+                ticket_out = str(body_fn() or "")
+            except Exception as exc:
+                ticket_err = str(exc)
+                raise
+            finally:
+                self._finalize_ticket(ticket, ticket_out, ticket_err)
+
+        return task
+
+    def register_encode_ticket(self, category: str, label: str) -> Any:
+        from Reely_Core.NBSC_Plus.optical_burn import EncodeTicket
+
+        tkt = EncodeTicket(category=category, label=label)
+        with self._encode_tickets_lock:
+            self._encode_tickets.append(tkt)
+            if len(self._encode_tickets) > 20:
+                pending = [t for t in self._encode_tickets if t.is_pending()]
+                finished = [t for t in self._encode_tickets if not t.is_pending()][-10:]
+                self._encode_tickets = pending + finished
+        self._notify_ticket_listeners()
+        return tkt
+
+    def list_encode_tickets(
+        self,
+        category: Optional[str] = None,
+        *,
+        include_ready: bool = True,
+    ) -> List[Any]:
+        with self._encode_tickets_lock:
+            items = list(self._encode_tickets)
+        out: List[Any] = []
+        for t in items:
+            if category and t.category != category:
+                continue
+            if not t.is_pending():
+                if (not include_ready) or (not t.ok):
+                    continue
+            out.append(t)
+        return out
+
+    def add_burn_queue_listener(self, cb: Callable[[Dict[str, Any]], None]) -> None:
+        if cb not in self._burn_queue_listeners:
+            self._burn_queue_listeners.append(cb)
+
+    def get_burn_queue(self) -> Any:
+        with self._burn_queue_lock:
+            if self._burn_queue is None:
+                from Reely_Core.NBSC_Plus.optical_burn import OpticalBurnQueue
+
+                def _on_q_update(snap: Dict[str, Any]) -> None:
+                    if snap.get("detail"):
+                        self.status_cb(str(snap["detail"]))
+                    for cb in list(self._burn_queue_listeners):
+                        try:
+                            cb(snap)
+                        except Exception:
+                            pass
+
+                self._burn_queue = OpticalBurnQueue(
+                    on_update=_on_q_update,
+                    log_cb=self.log_cb,
+                    activity_logger=getattr(self.app, "logger", None),
+                )
+            return self._burn_queue
+
+    def queue_optical_burn(
+        self,
+        items: Sequence[Dict[str, Any]],
+        *,
+        device: Optional[str] = None,
+        category: str = "nbsc",
+        backend_key: Optional[str] = None,
+        speed_x: Optional[int] = None,
+        blank_rw_confirmed: bool = False,
+        settle_sec: Optional[float] = None,
+        disc_title: str = "REELY_DISC",
+        export_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Enqueue one or more WAV paths or pending `EncodeTicket`s to burn to Optical Disc."""
+        from Reely_Core.NBSC_Plus.optical_burn import OpticalBurnJob
+
+        item_list = list(items)
+        if not item_list:
+            return {"ok": False, "message": "No WAV files or pending tickets armed."}
+
+        target_dev = str(device if device is not None else (self.settings.get("cd_device") or "")).strip()
+        target_be = str(backend_key if backend_key is not None else (self.settings.get("cd_burner_backend") or "auto")).strip().lower()
+        eff_spd = int(speed_x if speed_x is not None else self.settings.get("cd_write_speed", 4))
+        eff_settle = float(settle_sec if settle_sec is not None else self.settings.get("cd_burn_settle_sec", 10))
+        job = OpticalBurnJob(
+            items=item_list,
+            device=target_dev,
+            category=category,
+            backend_key=target_be,
+            speed_x=eff_spd,
+            blank_rw_confirmed=bool(blank_rw_confirmed),
+            settle_sec=eff_settle,
+            disc_title=str(disc_title or "REELY_DISC"),
+            export_dir=export_dir,
+        )
+        jid = self.get_burn_queue().enqueue(job)
+        return {"ok": True, "job_id": jid, "device": target_dev, "backend": target_be}
+
+    def export_optical_cue_bundle(
+        self,
+        wav_paths: Sequence[str],
+        *,
+        dest_dir: Optional[str] = None,
+        bundle_name: str = "reely_audio_cd",
+    ) -> None:
+        """Prepare a sector-aligned 44.1 kHz `.cue` + `.toc` + WAV burn bundle in the background."""
+        paths = [str(p) for p in wav_paths if p and os.path.isfile(p)]
+        if not paths:
+            self.status_cb("No existing WAV file(s) selected to export as .CUE bundle.")
+            return
+
+        def task() -> None:
+            from Reely_Core.NBSC_Plus.optical_burn import export_cue_bundle
+
+            target_dir = dest_dir or os.path.expanduser("~/Downloads")
+            res = export_cue_bundle(paths, target_dir, bundle_name=bundle_name)
+            print(f"\n[OPTICAL CUE EXPORT] Ready -> {res['cue_path']} ({len(res['tracks'])} track(s))")
+            self.status_cb(f"Exported Audio CD CUE/WAV bundle -> {res['bundle_dir']}")
+
+        self.run_in_background(task, activity_label="Exporting Red Book .CUE / WAV Bundle...")
+
+    def decode_optical_disc_tracks(
+        self,
+        tab_scope: str,
+        *,
+        device: Optional[str] = None,
+        track_numbers: Optional[Sequence[int]] = None,
+        out_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """
+        Decode selected optical disc tracks (or Full Disc Swipe when `track_numbers is None`),
+        strictly scoped to the calling tab (`"nbsc"` vs `"archival"`).
+        """
+        scope = "nbsc" if str(tab_scope).lower() == "nbsc" else "archival"
+        target_dev = str(device if device is not None else (self.settings.get("cd_device") or "")).strip()
+
+        def task() -> None:
+            from Reely_Core.NBSC_Plus.optical_burn import decode_disc_tracks
+            from Reely_Core.NBSC_Plus.optical_cd import enumerate_optical_drives
+
+            dev_eff = target_dev
+            if not dev_eff:
+                drives = enumerate_optical_drives()
+                if drives:
+                    dev_eff = drives[0].device
+            if not dev_eff:
+                print("\n[Warning] No optical drive detected for Disc Swipe.\n")
+                self.status_cb("No optical drive detected.")
+                return
+
+            out_dir = (
+                getattr(self.app, "formatted_video_dir", None) or self.app.converted_dir
+                if scope == "nbsc"
+                else self.app.converted_dir
+            )
+            print(f"\n[*] Starting Full Disc Swipe ({scope.upper()} tab scope) on {dev_eff}...")
+            res = decode_disc_tracks(
+                dev_eff,
+                tab_scope=scope,
+                track_numbers=track_numbers,
+                output_dir=out_dir,
+                progress_cb=lambda f, txt: self.progress_cb(f, txt),
+            )
+            n_dec = len(res.get("decoded", []))
+            n_skip = len(res.get("skipped", []))
+            n_fail = len(res.get("failed", []))
+            summary = f"Disc Swipe ({scope}) complete on {dev_eff}: {n_dec} decoded, {n_skip} skipped, {n_fail} failed."
+            print(f"\n[OPTICAL SWIPE] {summary}")
+            for sk in res.get("skipped", []):
+                print(f"  - Track {sk['track']:02d}: {sk['reason']}")
+            for fl in res.get("failed", []):
+                print(f"  ! Track {fl['track']:02d} failed: {fl['error']}")
+            if out_cb is not None:
+                out_cb(summary)
+            if getattr(self.app, "logger", None) is not None and hasattr(self.app.logger, "log"):
+                try:
+                    self.app.logger.log(
+                        "OPTICAL_SWIPE",
+                        "SUCCESS" if n_fail == 0 else "PARTIAL",
+                        {
+                            "Device": dev_eff,
+                            "Scope": scope,
+                            "Decoded": n_dec,
+                            "Skipped": n_skip,
+                            "Failed": n_fail,
+                        },
+                    )
+                except Exception:
+                    pass
+            self.refresh_cb()
+            self.status_cb(summary)
+
+        self.run_in_background(task, activity_label=f"Full Disc Swipe ({scope.upper()})...")
 
     def _emit_status_from_log(self, msg: str) -> None:
         """Extracts the most recent non-empty line for the bottom status bar."""
@@ -1235,6 +1497,7 @@ class CassetteGUIBridge:
         profile_key: str,
         voice_on: bool,
         out_name: str,
+        ticket: Optional[Any] = None,
     ) -> None:
         """
         Delegates file/video duration verification, video downscaling, archive
@@ -1244,9 +1507,19 @@ class CassetteGUIBridge:
         if not selected_files:
             self.log_cb("\n[Warning] Please select at least one file from 'Convert/'.\n")
             self.status_cb("Select at least one file from 'Convert/' to convert.")
+            if ticket is not None:
+                ticket.fail("No files selected for encoding.")
+                self._notify_ticket_listeners()
             return
 
-        def task() -> None:
+        label_src = (
+            os.path.basename(selected_files[0])
+            if len(selected_files) == 1
+            else f"{len(selected_files)} archive files"
+        )
+        active_ticket = ticket if ticket is not None else self.register_encode_ticket("archival", out_name.strip() or label_src)
+
+        def _run_body() -> str:
             baud = PROFILES.get(profile_key, PROFILES["standard"])["baud"]
             processed_files: List[str] = []
 
@@ -1279,7 +1552,7 @@ class CassetteGUIBridge:
 
             if not processed_files:
                 print("No files remain to encode.")
-                return
+                return ""
 
             print("\nAnalyzing files and estimating tape duration...")
             track_estimates: List[Dict[str, Any]] = []
@@ -1313,7 +1586,7 @@ class CassetteGUIBridge:
                 ).strip().lower()
                 if prune_ans == "n":
                     print("Bulk export cancelled to prevent tape overflow.")
-                    return
+                    return ""
 
                 sorted_by_size = sorted(track_estimates, key=lambda x: x["raw_size"])
                 while total_seconds > SAFE_LIMIT_SEC and sorted_by_size:
@@ -1324,7 +1597,7 @@ class CassetteGUIBridge:
 
                 if not processed_files:
                     print("No files remain after pruning.")
-                    return
+                    return ""
 
             elif total_seconds > SAFE_LIMIT_SEC:
                 bypass_ans = input(
@@ -1333,7 +1606,7 @@ class CassetteGUIBridge:
                 ).strip().lower()
                 if bypass_ans == "n":
                     print("Operation cancelled by user.")
-                    return
+                    return ""
 
             final_name = out_name.strip()
             if not final_name:
@@ -1387,8 +1660,12 @@ class CassetteGUIBridge:
                 "Audio Duration": f"{int(actual_dur_s // 60)}m {int(actual_dur_s % 60):02d}s",
                 "Baud Profile": profile_key,
             })
+            return out_path
 
-        self.run_in_background(task, activity_label="Modulating Cassette Audio...")
+        self.run_in_background(
+            self._wrap_ticket_task(_run_body, active_ticket, "Archive encode cancelled or produced no output."),
+            activity_label="Modulating Cassette Audio...",
+        )
 
     def crush_video(
         self,
@@ -1550,11 +1827,15 @@ class CassetteGUIBridge:
         movie_audio_mode: str = "fdm_4k_guarded",
         movie_mode_v2: bool = False,
         movie_v2_transport: str = "mono_base",
+        ticket: Optional[Any] = None,
     ) -> None:
         """Encode any video or still image to NBSC / NBSC+ analog cassette WAV."""
         if not video_path or not os.path.isfile(video_path):
             self.log_cb("\n[Warning] Select a video or image file in 'Convert/' to encode as NBSC+.\n")
             self.status_cb("No media file selected for NBSC+ encoding.")
+            if ticket is not None:
+                ticket.fail("No media file selected for NBSC+ encoding.")
+                self._notify_ticket_listeners()
             return
 
         use_override = (
@@ -1562,8 +1843,9 @@ class CassetteGUIBridge:
             if override_empirical_limits is None
             else bool(override_empirical_limits)
         )
+        active_ticket = ticket if ticket is not None else self.register_encode_ticket("nbsc", os.path.basename(video_path))
 
-        def task() -> None:
+        def _run_body() -> str:
             from Reely_Core.NBSC_Plus.nbsc_protocol import get_preset
             from Reely_Core.core.video_crush import NBSCVideoCodec, CassetteTapeSimulator
             out_dir = getattr(self.app, "export_videos_dir", None) or self.app.export_dir
@@ -1770,8 +2052,12 @@ class CassetteGUIBridge:
             self.status_cb(
                 f"NBSC+ encoded ({dim_label} @ {fps_summary}): {os.path.basename(out_wav)}"
             )
+            return out_wav
 
-        self.run_in_background(task, activity_label="Encoding NBSC+ Video WAV...")
+        self.run_in_background(
+            self._wrap_ticket_task(_run_body, active_ticket, "NBSC+ encode cancelled or produced no output."),
+            activity_label="Encoding NBSC+ Video WAV...",
+        )
 
     def decode_nbsc_wav(self, wav_path: str, movie_restore_dar: bool = True) -> None:
         """Demodulate an NBSC analog video cassette WAV back into a playable .mp4."""
@@ -2142,6 +2428,7 @@ class CassetteGUIBridge:
         block_size: int = 256,
         voice_on: bool = False,
         out_cb: Optional[Callable[[str], None]] = None,
+        ticket: Optional[Any] = None,
     ) -> None:
         """
         Encodes raw text (from GUI text box or a `.txt`/`.md` file) into a
@@ -2157,14 +2444,22 @@ class CassetteGUIBridge:
                 resolved_doc = os.path.basename(file_path)
             except Exception as e:
                 self.log_cb(f"\n[Error] Failed to read text file: {e}\n")
+                if ticket is not None:
+                    ticket.fail(f"Failed to read text file: {e}")
+                    self._notify_ticket_listeners()
                 return
 
         if not text_payload:
             self.log_cb("\n[Warning] Please enter text in the text box or select a .txt/.md file to encode.\n")
             self.status_cb("Enter raw text or select a .txt/.md file first.")
+            if ticket is not None:
+                ticket.fail("No text payload provided.")
+                self._notify_ticket_listeners()
             return
 
-        def task() -> None:
+        active_ticket = ticket if ticket is not None else self.register_encode_ticket("archival", resolved_doc)
+
+        def _run_body() -> str:
             safe_doc = os.path.basename(resolved_doc)
             if not safe_doc.lower().endswith((".txt", ".md")):
                 safe_doc += ".txt"
@@ -2213,8 +2508,12 @@ class CassetteGUIBridge:
                 "FSK Blocks": meta["block_count"],
                 "Output WAV": wav_name,
             })
+            return export_wav
 
-        self.run_in_background(task, activity_label="Encoding Text to FSK Blocks...")
+        self.run_in_background(
+            self._wrap_ticket_task(_run_body, active_ticket, "Text FSK encode cancelled or produced no output."),
+            activity_label="Encoding Text to FSK Blocks...",
+        )
 
     def decode_wav_to_text_console(
         self,
@@ -3341,14 +3640,32 @@ def render_tk_header_decor(
     }
 
 
-def _apply_tk_optical_header_visibility(eject_btn: Any, enabled: bool) -> None:
-    """Show or hide the persistent Tkinter top-header Eject button when `cd_optical_mode` toggles."""
-    if eject_btn is None:
-        return
-    if bool(enabled):
-        eject_btn.pack(side="right", padx=(6, 0))
-    elif hasattr(eject_btn, "pack_forget"):
-        eject_btn.pack_forget()
+def _apply_tk_optical_header_visibility(
+    eject_btn: Any,
+    enabled: bool,
+    *,
+    nav_btn: Any = None,
+    shortcuts: Sequence[Any] = (),
+) -> None:
+    """Show or hide persistent Tkinter optical controls when `cd_optical_mode` toggles."""
+    on = bool(enabled)
+    if eject_btn is not None:
+        if on:
+            eject_btn.pack(side="right", padx=(6, 0))
+        elif hasattr(eject_btn, "pack_forget"):
+            eject_btn.pack_forget()
+    if nav_btn is not None:
+        if on:
+            nav_btn.pack(fill="x", pady=1)
+        elif hasattr(nav_btn, "pack_forget"):
+            nav_btn.pack_forget()
+    for btn in shortcuts or ():
+        if btn is None:
+            continue
+        if on:
+            btn.pack(side="left", padx=(0, 6))
+        elif hasattr(btn, "pack_forget"):
+            btn.pack_forget()
 
 
 def _apply_tk_settings_state(
@@ -3362,7 +3679,10 @@ def _apply_tk_settings_state(
     dev_frame: Any = None,
     video_enc_ui: Optional[Dict[str, Any]] = None,
     nbsc_live_ui: Optional[Dict[str, Any]] = None,
+    optical_disc_ui: Optional[Dict[str, Any]] = None,
     tk_eject_btn: Any = None,
+    tk_optical_nav_btn: Any = None,
+    tk_optical_shortcuts: Sequence[Any] = (),
     mtrans_play_dur_var: Any = None,
     mtrans_conv_dur_var: Any = None,
     mtrans_legato_gap_var: Any = None,
@@ -3392,11 +3712,20 @@ def _apply_tk_settings_state(
     if video_enc_ui is not None and "set_override" in video_enc_ui:
         video_enc_ui["set_override"](bool(settings.get("override_empirical_limits", False)))
     cd_opt_on = bool(settings.get("cd_optical_mode", False))
-    _apply_tk_optical_header_visibility(tk_eject_btn, cd_opt_on)
+    _apply_tk_optical_header_visibility(
+        tk_eject_btn,
+        cd_opt_on,
+        nav_btn=tk_optical_nav_btn,
+        shortcuts=tk_optical_shortcuts,
+    )
     if video_enc_ui is not None and "set_optical_mode" in video_enc_ui:
         video_enc_ui["set_optical_mode"](cd_opt_on)
     if nbsc_live_ui is not None and "set_optical_mode" in nbsc_live_ui:
         nbsc_live_ui["set_optical_mode"](cd_opt_on)
+    if optical_disc_ui is not None and "set_optical_mode" in optical_disc_ui:
+        optical_disc_ui["set_optical_mode"](cd_opt_on)
+        if "sync_hardware" in optical_disc_ui:
+            optical_disc_ui["sync_hardware"]()
     if mtrans_play_dur_var is not None and "sid_playback_duration" in settings:
         mtrans_play_dur_var.set(int(settings["sid_playback_duration"]))
     if mtrans_conv_dur_var is not None and "music_conversion_max_duration" in settings:
@@ -4278,6 +4607,7 @@ def _run_tkinter_gui(
         "export_file",
         "play",
         "record",
+        "optical_disc",
         "decode",
         "hardware",
         "calibration",
@@ -4307,7 +4637,13 @@ def _run_tkinter_gui(
             return
         cat_hdr_title_var.set(cat_spec["label"])
         cat_hdr_sub_var.set(cat_spec["subtitle"])
-        pills: List[Tuple[str, str]] = [(lbl, k) for lbl, k, _desc in cat_spec["items"]]
+        br_cur = bridge_holder.get("bridge")
+        cd_opt_active = bool(br_cur.settings.get("cd_optical_mode", False)) if br_cur is not None else False
+        pills: List[Tuple[str, str]] = [
+            (lbl, k)
+            for lbl, k, _desc in cat_spec["items"]
+            if not (k == "optical_disc" and not cd_opt_active)
+        ]
         pills.extend(list(cat_spec.get("extra_pills", ())))
         for p_lbl, p_key in pills:
             is_cur = p_key == active_page
@@ -4399,6 +4735,12 @@ def _run_tkinter_gui(
             set_status(f"Workspace '{name}' is locked by disabled packet '{reg_now.packet_for_view(name)}'.")
             return
 
+        prev_page = active_tk_page.get("name", "")
+        if prev_page == "optical_disc" and name != "optical_disc":
+            opt_ui = tk_optical_disc_holder.get("ui")
+            if opt_ui is not None and "on_leave_page" in opt_ui:
+                opt_ui["on_leave_page"]()
+
         if name == "dashboard":
             active_tk_page["name"] = "dashboard"
             active_tk_page["cat"] = ""
@@ -4448,6 +4790,13 @@ def _run_tkinter_gui(
             f.pack_forget()
         if name in pages:
             pages[name].pack(fill="both", expand=True)
+        if name == "optical_disc":
+            opt_ui = tk_optical_disc_holder.get("ui")
+            if opt_ui is not None:
+                if "refresh_sources" in opt_ui:
+                    opt_ui["refresh_sources"]()
+                if "sync_hardware" in opt_ui:
+                    opt_ui["sync_hardware"]()
         for k, btn_w in tk_nav_buttons.items():
             if k == name:
                 btn_w.configure(bg="#b91c1c", fg="#ffffff")
@@ -5173,6 +5522,8 @@ def _run_tkinter_gui(
     _tk_folder_snapshot: Dict[str, Any] = {"sig": None}
     tk_video_enc_holder: Dict[str, Any] = {"ui": None}
     tk_export_holder: Dict[str, Any] = {"ui": None}
+    tk_optical_disc_holder: Dict[str, Any] = {"ui": None}
+    tk_optical_shortcuts: List[Any] = []
 
     def refresh_lists() -> None:
         def _do() -> None:
@@ -5340,6 +5691,8 @@ def _run_tkinter_gui(
                 tk_video_enc_holder["ui"]["refresh_media"]()
             if tk_export_holder["ui"] is not None:
                 tk_export_holder["ui"]["refresh_files"]()
+            if tk_optical_disc_holder["ui"] is not None:
+                tk_optical_disc_holder["ui"]["refresh_sources"]()
             tk_cal_ui["refresh_wavs"]()
             _tk_folder_snapshot["sig"] = WorkspaceFolderWatcher.compute_snapshot(app)
         ui_queue.put(_do)
@@ -5468,13 +5821,20 @@ def _run_tkinter_gui(
             dev_frame=dev_frame,
             video_enc_ui=tk_video_enc_holder["ui"],
             nbsc_live_ui=tk_live_holder["ui"],
+            optical_disc_ui=tk_optical_disc_holder["ui"],
             tk_eject_btn=tk_eject_btn,
+            tk_optical_nav_btn=tk_nav_buttons.get("optical_disc"),
+            tk_optical_shortcuts=tk_optical_shortcuts,
             mtrans_play_dur_var=mtrans_play_dur_var,
             mtrans_conv_dur_var=mtrans_conv_dur_var,
             mtrans_legato_gap_var=mtrans_legato_gap_var,
             mtrans_min_blip_var=mtrans_min_blip_var,
             evaluate_diagnostics_cb=lambda: evaluate_diagnostics(switch_on_issue=trigger_diag),
         )
+        cur_cat = active_tk_page.get("cat", "")
+        cur_page = active_tk_page.get("name", "")
+        if cur_cat == "cat_transport" and cur_page != "dashboard":
+            _rebuild_tk_cat_pills(cur_cat, cur_page)
 
     for s_key, s_desc in setting_defs:
         var = tk.BooleanVar(value=bool(bridge.settings.get(s_key, False)))
@@ -5726,6 +6086,65 @@ def _run_tkinter_gui(
                     return matched
         return find_latest_file_in_dirs(search_w, (".wav",)) or ""
 
+    def _tk_confirm_and_encode_to_disc(label: str, launch_fn: Callable[[Any], None]) -> None:
+        from tkinter import messagebox as _tk_mb
+        from Reely_Core.ui.gui_optical_disc import _probe_drive_and_media
+
+        dev = str(bridge.settings.get("cd_device", "") or "").strip()
+        be_key = str(bridge.settings.get("cd_burner_backend", "auto") or "auto")
+        spd = int(bridge.settings.get("cd_write_speed", 4) or 4)
+        settle = int(bridge.settings.get("cd_burn_settle_sec", 10) or 10)
+        _drives, media = _probe_drive_and_media(dev)
+        rw_note = ""
+        rw_blank = False
+        if media and media.get("needs_blank"):
+            rw_blank = True
+            rw_note = f"\n\n[!] Disc in drive is not blank ({media.get('disc_type')}). Quick-blanking will be required."
+        ok = bool(_tk_mb.askyesno(
+            "Confirm Encode to Optical Disc",
+            f"Encode '{label}' -> Data & Archival WAV, wait {settle}s for OS settle, "
+            f"and burn via '{be_key}' @ {spd}x ({dev or 'Auto-detect'})?{rw_note}",
+        ))
+        if not ok:
+            return
+        blank_ok = False
+        if rw_blank:
+            blank_ok = bool(_tk_mb.askyesno(
+                "Confirm CD-RW Quick Blank",
+                "Erase existing tracks on the CD-RW before burning?",
+            ))
+            if not blank_ok:
+                set_status("CD-RW blanking not confirmed — Encode to Disc cancelled.")
+                return
+        tkt = bridge.register_encode_ticket("archival", label)
+        launch_fn(tkt)
+        bridge.queue_optical_burn(
+            [{"ticket": tkt, "label": label, "category": "archival"}],
+            category="archival",
+            blank_rw_confirmed=blank_ok,
+        )
+
+    def _on_tk_txt_encode_to_disc() -> None:
+        raw_t = txt_input_box.get("1.0", "end").strip()
+        sel_tf = _tk_list_sel("text_files", txt_file_list)
+        if not raw_t and not sel_tf:
+            set_status("Enter text or select a .txt/.md file before Encode to Disc.")
+            return
+        lbl = os.path.basename(sel_tf) if (not raw_t and sel_tf) else (txt_doc_var.get().strip() or "offline_note.txt")
+        _tk_confirm_and_encode_to_disc(
+            lbl,
+            lambda tkt: bridge.encode_text_blocks(
+                txt_input_box.get("1.0", "end") if raw_t else "",
+                "" if raw_t else sel_tf,
+                txt_doc_var.get(),
+                prof_var.get(),
+                txt_blk_var.get(),
+                voice_var.get(),
+                out_cb=set_tk_text_console,
+                ticket=tkt,
+            ),
+        )
+
     # Buttons for Page 1: Text & Data Storage
     txt_btn_ribbon = _make_tk_ribbon(p_txt)
     ttk.Button(
@@ -5760,7 +6179,12 @@ def _run_tkinter_gui(
             prof_var.get(),
             out_cb=set_tk_text_console,
         )
-    ).pack(side="left")
+    ).pack(side="left", padx=(0, 6))
+    tk_btn_txt_disc = ttk.Button(
+        txt_btn_ribbon, text="Encode to Disc", style="Secondary.TButton",
+        command=_on_tk_txt_encode_to_disc,
+    )
+    tk_optical_shortcuts.append(tk_btn_txt_disc)
 
     txt_io_ribbon = _make_tk_ribbon(p_txt, pad_top=4)
     ttk.Button(
@@ -6016,7 +6440,30 @@ def _run_tkinter_gui(
     ttk.Button(
         conv_ribbon, text="Open Output Folder", style="Secondary.TButton",
         command=lambda: _tk_open_folder(app.export_dir, "Export/"),
-    ).pack(side="left")
+    ).pack(side="left", padx=(0, 6))
+
+    def _on_tk_conv_encode_to_disc() -> None:
+        sel_files = [state_files["to_convert"][i] for i in conv_list.curselection()]
+        if not sel_files:
+            set_status("Select at least one file from 'Convert/' before Encode to Disc.")
+            return
+        lbl = os.path.basename(sel_files[0]) if len(sel_files) == 1 else f"{len(sel_files)} archive files"
+        _tk_confirm_and_encode_to_disc(
+            lbl,
+            lambda tkt: bridge.encode_files(
+                sel_files,
+                prof_var.get(),
+                voice_var.get(),
+                out_wav_var.get(),
+                ticket=tkt,
+            ),
+        )
+
+    tk_btn_conv_disc = ttk.Button(
+        conv_ribbon, text="Encode to Disc", style="Secondary.TButton",
+        command=_on_tk_conv_encode_to_disc,
+    )
+    tk_optical_shortcuts.append(tk_btn_conv_disc)
 
     crush_ribbon = _make_tk_ribbon(p_crush)
     ttk.Button(
@@ -6519,6 +6966,17 @@ def _run_tkinter_gui(
         tk_live_ui = _tk_live_stub
     tk_live_holder["ui"] = tk_live_ui
 
+    from Reely_Core.ui.gui_optical_disc import build_tk_optical_disc_page
+    tk_optical_disc_ui = _safe_build_tk_page(
+        "optical_disc",
+        pages["optical_disc"],
+        lambda: build_tk_optical_disc_page(bridge, app, pages["optical_disc"]),
+        fallback={"refresh_sources": lambda *_a: None, "sync_hardware": lambda *_a: None, "on_leave_page": lambda *_a: None, "set_optical_mode": lambda *_a: None},
+        bg_card=BG_CARD,
+        append_log=append_log,
+    )
+    tk_optical_disc_holder["ui"] = tk_optical_disc_ui
+
     def _update_tk_cal_badge(prof: CalibrationProfile) -> None:
         kind, short_lbl, _detail = DeckRegistry.load().status_badge()
         if kind == "active":
@@ -6614,7 +7072,12 @@ def _run_tkinter_gui(
     ttk.Button(
         dec_ribbon, text="Open Formatted Folder", style="Secondary.TButton",
         command=lambda: _tk_open_folder(app.converted_dir, "Formatted/"),
-    ).pack(side="left")
+    ).pack(side="left", padx=(0, 6))
+    tk_btn_dec_swipe = ttk.Button(
+        dec_ribbon, text="Full Disc Swipe (Archival)", style="Secondary.TButton",
+        command=lambda: bridge.decode_optical_disc_tracks("archival"),
+    )
+    tk_optical_shortcuts.append(tk_btn_dec_swipe)
 
     hw_ribbon = _make_tk_ribbon(p_hw)
     ttk.Button(
@@ -7788,6 +8251,8 @@ def _run_gtk4_gui(
         }
         video_enc_holder: Dict[str, Any] = {"ui": None}
         export_holder: Dict[str, Any] = {"ui": None}
+        optical_disc_holder: Dict[str, Any] = {"ui": None}
+        gtk_optical_shortcuts: List[Any] = []
         win.set_title(packet_registry.edition_name)
         win.set_default_size(1040, 660)
         win.add_css_class("main-window")
@@ -8510,6 +8975,8 @@ def _run_gtk4_gui(
         btn_txt_dec_wav = make_gtk_action_button("Decode Selected WAV -> Plain Text Console", "checkmark", "action-btn")
         btn_txt_imp = make_gtk_action_button("Import Text / WAV...", "file", "secondary-btn")
         btn_txt_exp = make_gtk_action_button("Export Text / WAV...", "cassette", "secondary-btn")
+        btn_txt_disc = make_gtk_action_button("Encode to Disc", "play_icon", "secondary-btn")
+        gtk_optical_shortcuts.append(btn_txt_disc)
         append_gtk_ribbon(
             v_txt,
             btn_txt_enc_box,
@@ -8517,6 +8984,7 @@ def _run_gtk4_gui(
             btn_txt_dec_wav,
             btn_txt_imp,
             btn_txt_exp,
+            btn_txt_disc,
         )
 
         txt_out_scroll = Gtk.ScrolledWindow()
@@ -8894,7 +9362,9 @@ def _run_gtk4_gui(
         btn_conv_all = make_gtk_action_button("Bulk Convert ALL Files in 'Convert/'", "circle_dots", "secondary-btn")
         btn_conv_imp = make_gtk_action_button("Import Files...", "file", "secondary-btn")
         btn_conv_exp = make_gtk_action_button("Export Archive WAV...", "cassette", "secondary-btn")
-        append_gtk_ribbon(v_conv, btn_conv_one, btn_conv_all, btn_conv_imp, btn_conv_exp)
+        btn_conv_disc = make_gtk_action_button("Encode to Disc", "play_icon", "secondary-btn")
+        gtk_optical_shortcuts.append(btn_conv_disc)
+        append_gtk_ribbon(v_conv, btn_conv_one, btn_conv_all, btn_conv_imp, btn_conv_exp, btn_conv_disc)
         stack.add_named(v_conv, "convert")
 
         # VIEW 2: Video Archival (10-Stage Video Crusher & Image Format Converter)
@@ -9235,6 +9705,11 @@ def _run_gtk4_gui(
         v_rec.append(dcd_panel)
         stack.add_named(v_rec, "record")
 
+        # VIEW 4b: Optical Disc (Red Book CD-R / CD-RW Burn & Queue)
+        v_optical_disc = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        v_optical_disc.add_css_class("card-panel")
+        stack.add_named(v_optical_disc, "optical_disc")
+
         # VIEW 5: Decode & Restore
         v_dec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         v_dec.add_css_class("card-panel")
@@ -9263,7 +9738,9 @@ def _run_gtk4_gui(
         btn_dec_run = make_gtk_action_button("Demodulate & Restore Files", "checkmark", "action-btn")
         btn_dec_imp = make_gtk_action_button("Import WAV...", "audio", "secondary-btn")
         btn_dec_exp = make_gtk_action_button("Export Restored File...", "checkmark", "secondary-btn")
-        append_gtk_ribbon(v_dec, btn_dec_run, btn_dec_imp, btn_dec_exp)
+        btn_dec_swipe = make_gtk_action_button("Full Disc Swipe (Archival)", "play_icon", "secondary-btn")
+        gtk_optical_shortcuts.append(btn_dec_swipe)
+        append_gtk_ribbon(v_dec, btn_dec_run, btn_dec_imp, btn_dec_exp, btn_dec_swipe)
         stack.add_named(v_dec, "decode")
 
         # VIEW 6: Audio Hardware
@@ -9586,6 +10063,8 @@ def _run_gtk4_gui(
                     video_enc_holder["ui"]["refresh_media"]()
                 if export_holder["ui"] is not None:
                     export_holder["ui"]["refresh_files"]()
+                if optical_disc_holder["ui"] is not None:
+                    optical_disc_holder["ui"]["refresh_sources"]()
                 nbsc_live_ui["refresh_wavs"]()
                 cal_ui["refresh_wavs"]()
                 _gtk_folder_snapshot["sig"] = WorkspaceFolderWatcher.compute_snapshot(app)
@@ -9632,7 +10111,12 @@ def _run_gtk4_gui(
                 return
             cat_hdr_title.set_text(cat_spec["label"])
             cat_hdr_sub.set_text(cat_spec["subtitle"])
-            pills: List[Tuple[str, str]] = [(lbl, k) for lbl, k, _d in cat_spec["items"]]
+            cd_opt_active = bool(bridge.settings.get("cd_optical_mode", False))
+            pills: List[Tuple[str, str]] = [
+                (lbl, k)
+                for lbl, k, _d in cat_spec["items"]
+                if not (k == "optical_disc" and not cd_opt_active)
+            ]
             pills.extend(list(cat_spec.get("extra_pills", ())))
             for p_lbl, p_key in pills:
                 pb = Gtk.Button(label=p_lbl)
@@ -9683,6 +10167,12 @@ def _run_gtk4_gui(
         shortcut_prompt_holder: Dict[str, Any] = {"fn": None}
 
         def switch_section(target_key: str, persist_last: bool = True) -> bool:
+            prev_page = active_gtk_state.get("page", "")
+            if prev_page == "optical_disc" and target_key != "optical_disc":
+                opt_ui = optical_disc_holder.get("ui")
+                if opt_ui is not None and "on_leave_page" in opt_ui:
+                    opt_ui["on_leave_page"]()
+
             if target_key == "dashboard":
                 active_gtk_state["page"] = "dashboard"
                 active_gtk_state["cat"] = ""
@@ -9720,6 +10210,13 @@ def _run_gtk4_gui(
             _sync_gtk_categories(cat_key)
             _rebuild_gtk_cat_pills(cat_key, target_key)
             stack.set_visible_child_name(target_key)
+            if target_key == "optical_disc":
+                opt_ui = optical_disc_holder.get("ui")
+                if opt_ui is not None:
+                    if "refresh_sources" in opt_ui:
+                        opt_ui["refresh_sources"]()
+                    if "sync_hardware" in opt_ui:
+                        opt_ui["sync_hardware"]()
             for k, b in nav_buttons.items():
                 if k == target_key:
                     b.add_css_class("nav-btn-active")
@@ -9960,6 +10457,14 @@ def _run_gtk4_gui(
             dev_box.set_visible(bool(bridge.settings.get("dev_mode", False)))
             cd_opt_on = bool(bridge.settings.get("cd_optical_mode", False))
             gtk_eject_btn.set_visible(cd_opt_on)
+            if "optical_disc" in nav_buttons:
+                nav_buttons["optical_disc"].set_visible(cd_opt_on)
+            for _sb_opt in gtk_optical_shortcuts:
+                _sb_opt.set_visible(cd_opt_on)
+            cur_gtk_cat = active_gtk_state.get("cat", "")
+            cur_gtk_page = active_gtk_state.get("page", "")
+            if cur_gtk_cat == "cat_transport" and cur_gtk_page != "dashboard":
+                _rebuild_gtk_cat_pills(cur_gtk_cat, cur_gtk_page)
             if video_enc_holder["ui"] is not None:
                 video_enc_holder["ui"]["set_override"](
                     bool(bridge.settings.get("override_empirical_limits", False))
@@ -9968,6 +10473,10 @@ def _run_gtk4_gui(
                     video_enc_holder["ui"]["set_optical_mode"](cd_opt_on)
             if nbsc_live_holder["ui"] is not None and "set_optical_mode" in nbsc_live_holder["ui"]:
                 nbsc_live_holder["ui"]["set_optical_mode"](cd_opt_on)
+            if optical_disc_holder["ui"] is not None and "set_optical_mode" in optical_disc_holder["ui"]:
+                optical_disc_holder["ui"]["set_optical_mode"](cd_opt_on)
+                if "sync_hardware" in optical_disc_holder["ui"]:
+                    optical_disc_holder["ui"]["sync_hardware"]()
             evaluate_diagnostics(reveal_banner=reveal_diag)
 
         set_pref_card = make_gtk_subcard("AUTOMATION & WORKFLOW PREFERENCES")
@@ -10183,6 +10692,87 @@ def _run_gtk4_gui(
             end_it = txt_in_buf.get_end_iter()
             return txt_in_buf.get_text(start_it, end_it, False)
 
+        def _gtk_confirm_and_encode_to_disc(label: str, launch_fn: Callable[[Any], None]) -> None:
+            from Reely_Core.ui.gui_optical_disc import _probe_drive_and_media
+
+            dev = str(bridge.settings.get("cd_device", "") or "").strip()
+            be_key = str(bridge.settings.get("cd_burner_backend", "auto") or "auto")
+            spd = int(bridge.settings.get("cd_write_speed", 4) or 4)
+            settle = int(bridge.settings.get("cd_burn_settle_sec", 10) or 10)
+            _drives, media = _probe_drive_and_media(dev)
+            rw_blank = bool(media and media.get("needs_blank"))
+            msg = (
+                f"Encode '{label}' -> Data & Archival WAV, wait {settle}s for OS settle, "
+                f"and burn via '{be_key}' @ {spd}x ({dev or 'Auto-detect'})?"
+            )
+            if rw_blank:
+                msg += f"\n\n[!] Disc is not blank ({media.get('disc_type')}). Quick-blank CD-RW will erase existing tracks."
+
+            dlg = Gtk.Window(title="Confirm Encode to Optical Disc", transient_for=win, modal=True)
+            dlg.set_default_size(460, 220)
+            dbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            dbox.set_margin_top(14)
+            dbox.set_margin_bottom(14)
+            dbox.set_margin_start(14)
+            dbox.set_margin_end(14)
+            dlbl = Gtk.Label(label=msg, xalign=0)
+            dlbl.set_wrap(True)
+            dbox.append(dlbl)
+            rw_chk = Gtk.CheckButton(label="Confirm quick-blank CD-RW before burning (destructive)")
+            rw_chk.set_visible(rw_blank)
+            dbox.append(rw_chk)
+            brow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            brow.set_halign(Gtk.Align.END)
+            cb_btn = Gtk.Button(label="Cancel")
+            cb_btn.add_css_class("secondary-btn")
+            ok_btn = Gtk.Button(label="Confirm Encode & Burn")
+            ok_btn.add_css_class("action-btn")
+            ok_btn.set_sensitive(not rw_blank)
+            if rw_blank:
+                rw_chk.connect("toggled", lambda b: ok_btn.set_sensitive(bool(b.get_active())))
+            cb_btn.connect("clicked", lambda _b: dlg.close())
+
+            def _go(_b) -> None:
+                blank_ok = bool(rw_chk.get_active()) if rw_blank else False
+                dlg.close()
+                tkt = bridge.register_encode_ticket("archival", label)
+                launch_fn(tkt)
+                bridge.queue_optical_burn(
+                    [{"ticket": tkt, "label": label, "category": "archival"}],
+                    category="archival",
+                    blank_rw_confirmed=blank_ok,
+                )
+
+            ok_btn.connect("clicked", _go)
+            brow.append(cb_btn)
+            brow.append(ok_btn)
+            dbox.append(brow)
+            dlg.set_child(dbox)
+            dlg.present()
+
+        def _on_gtk_txt_encode_to_disc(*_a) -> None:
+            raw_t = get_gtk_text_box_str().strip()
+            sel_tf = get_sel("text_files", txt_file_dd)
+            if not raw_t and not sel_tf:
+                set_status("Enter text or select a .txt/.md file before Encode to Disc.")
+                return
+            lbl = os.path.basename(sel_tf) if (not raw_t and sel_tf) else (txt_doc_entry.get_text().strip() or "offline_note.txt")
+            _gtk_confirm_and_encode_to_disc(
+                lbl,
+                lambda tkt: bridge.encode_text_blocks(
+                    get_gtk_text_box_str() if raw_t else "",
+                    "" if raw_t else sel_tf,
+                    txt_doc_entry.get_text(),
+                    prof_keys[conv_prof_dd.get_selected()],
+                    int(txt_blk_spin.get_value()),
+                    conv_voice_chk.get_active(),
+                    out_cb=set_gtk_text_console,
+                    ticket=tkt,
+                ),
+            )
+
+        btn_txt_disc.connect("clicked", _on_gtk_txt_encode_to_disc)
+
         # Signal Connections for VIEW 1: Text & Data Storage
         btn_txt_enc_box.connect(
             "clicked",
@@ -10334,6 +10924,24 @@ def _run_gtk4_gui(
                 conv_out_entry.get_text(),
             ),
         )
+
+        def _on_gtk_conv_encode_to_disc(*_a) -> None:
+            sel_f = get_sel("to_convert", conv_dd)
+            if not sel_f:
+                set_status("Select a file from 'Convert/' before Encode to Disc.")
+                return
+            _gtk_confirm_and_encode_to_disc(
+                os.path.basename(sel_f),
+                lambda tkt: bridge.encode_files(
+                    [sel_f],
+                    prof_keys[conv_prof_dd.get_selected()],
+                    conv_voice_chk.get_active(),
+                    conv_out_entry.get_text(),
+                    ticket=tkt,
+                ),
+            )
+
+        btn_conv_disc.connect("clicked", _on_gtk_conv_encode_to_disc)
         btn_conv_all.connect(
             "clicked",
             lambda *_: bridge.encode_files(
@@ -10687,6 +11295,14 @@ def _run_gtk4_gui(
             }
         nbsc_live_holder["ui"] = nbsc_live_ui
 
+        from Reely_Core.ui.gui_optical_disc import build_gtk4_optical_disc_page
+        optical_disc_holder["ui"] = build_gtk4_optical_disc_page(
+            bridge=bridge,
+            app=app,
+            page_box=v_optical_disc,
+            main_window=win,
+        )
+
         def _update_gtk_cal_badge(prof: CalibrationProfile) -> None:
             kind, short_lbl, detail_tip = DeckRegistry.load().status_badge()
             gtk_cal_badge_btn.set_label(short_lbl)
@@ -10827,6 +11443,10 @@ def _run_gtk4_gui(
                 get_sel("rx", dec_dd),
                 prof_keys[dec_prof_dd.get_selected()],
             ),
+        )
+        btn_dec_swipe.connect(
+            "clicked",
+            lambda *_: bridge.decode_optical_disc_tracks("archival"),
         )
 
         # Self-sufficient per-packet Import / Export handlers

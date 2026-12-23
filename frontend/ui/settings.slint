@@ -1,0 +1,1331 @@
+// Settings — Suite Preferences, Hardware Defaults & Developer Mode
+// Organized into scannable collapsible subsection drawers plus a prominent Developer Mode toggle.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, SettingsState } from "state.slint";
+
+component SettingsCard inherits Rectangle {
+    border-radius: 9px;
+    background: #14151DC4;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+}
+
+component SettingsBadge inherits Rectangle {
+    in property <string> label;
+    in property <color> text-color: Theme.text-secondary;
+    in property <color> fill-color: #0B0C10B8;
+    in property <color> stroke-color: Theme.border-hairline;
+
+    height: 20px;
+    width: txt.preferred-width + 14px;
+    border-radius: 4px;
+    background: fill-color;
+    border-width: 1px;
+    border-color: stroke-color;
+
+    txt := Text {
+        text: root.label;
+        color: root.text-color;
+        font-family: "monospace";
+        font-size: 9px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component SettingsSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> amber-accent: false;
+    in property <bool> blue-accent: false;
+
+    width: 48px;
+    height: 24px;
+    border-radius: 12px;
+    background: checked
+        ? (amber-accent ? #3D240AE8 : (blue-accent ? #102B46E8 : #4A1020E8))
+        : #141620;
+    border-width: 1px;
+    border-color: checked
+        ? (amber-accent ? #F59E0B : (blue-accent ? Theme.cd-glint-mid : Theme.crimson-hover))
+        : Theme.border-hairline;
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 120ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 120ms; }
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        x: root.checked ? (parent.width - self.width - 4px) : 4px;
+        border-radius: 8px;
+        background: root.checked
+            ? (root.amber-accent ? #FBBF24 : (root.blue-accent ? Theme.cd-glint-b : #FFFFFF))
+            : Theme.text-muted;
+
+        animate x { duration: AppState.reduced-motion ? 0ms : 120ms; }
+    }
+}
+
+component SettingsToggleRow inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle: "";
+    in property <string> tag: "";
+    in property <bool> checked: false;
+    in property <bool> blue-accent: false;
+    callback toggled();
+
+    height: max(AppState.compact-density ? 48px : 56px, row-lay.preferred-height);
+    border-radius: 7px;
+    background: ta.has-hover ? #1B1D28CC : #0B0C1098;
+    border-width: 1px;
+    border-color: checked
+        ? (blue-accent ? #5BC0EB66 : Theme.refract-border)
+        : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline);
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+
+    row-lay := HorizontalLayout {
+        padding-left: AppState.compact-density ? 12px : 14px;
+        padding-right: AppState.compact-density ? 12px : 14px;
+        padding-top: AppState.compact-density ? 7px : 9px;
+        padding-bottom: AppState.compact-density ? 7px : 9px;
+        spacing: 12px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 2px;
+
+            HorizontalLayout {
+                spacing: 7px;
+
+                Text {
+                    preferred-width: 0px;
+                    horizontal-stretch: 1;
+                    text: root.title;
+                    color: Theme.text-primary;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.tag != "": VerticalLayout {
+                    alignment: LayoutAlignment.center;
+                    SettingsBadge {
+                        label: root.tag;
+                        text-color: root.blue-accent ? Theme.cd-glint-b : Theme.text-secondary;
+                        fill-color: root.blue-accent ? #102438B8 : #181A24CC;
+                        stroke-color: root.blue-accent ? #5BC0EB66 : Theme.border-hairline;
+                    }
+                }
+            }
+
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                color: Theme.text-secondary;
+                font-size: 10.5px;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            SettingsSwitch {
+                checked: root.checked;
+                blue-accent: root.blue-accent;
+            }
+        }
+    }
+}
+
+component SettingsSegmentBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> accent-blue: false;
+    callback clicked();
+
+    height: AppState.compact-density ? 28px : 31px;
+    border-radius: 6px;
+    background: active
+        ? (accent-blue
+            ? @linear-gradient(90deg, #4895EF44 0%, #3E1D4B28 75%, #14151D18 100%)
+            : Theme.active-pill-bg)
+        : (ta.has-hover ? #1B1D28B8 : #0B0C1080);
+    border-width: 1px;
+    border-color: active
+        ? (accent-blue ? Theme.cd-glint-mid : Theme.refract-border)
+        : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline);
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.label;
+        color: active ? #FFFFFF : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+        font-size: 11px;
+        font-weight: active ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SettingsDropdownWell inherits Rectangle {
+    in property <string> value;
+    callback pressed(length, length, length);
+
+    height: AppState.compact-density ? 32px : 36px;
+    border-radius: 6px;
+    background: ta.has-hover ? #171A26DD : #0B0C1098;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline;
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            preferred-width: 0px;
+            text: root.value;
+            color: Theme.text-primary;
+            font-family: "monospace";
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        Text {
+            text: "▾";
+            color: Theme.cd-glint-mid;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => {
+            root.pressed(root.absolute-position.x, root.absolute-position.y + root.height, root.width);
+        }
+    }
+}
+
+component SettingsActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-blue: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    background: primary
+        ? (ta.has-hover
+            ? @linear-gradient(90deg, #D42A4978 0%, #3E1D4B44 68%, #14151D26 100%)
+            : @linear-gradient(90deg, #A8183458 0%, #3E1D4B34 68%, #14151D18 100%))
+        : (accent-blue
+            ? (ta.has-hover ? #16324DCC : #10243899)
+            : (danger
+                ? (ta.has-hover ? #3D101BE0 : #240B12B0)
+                : (ta.has-hover ? #1B1D28E8 : #181A24CC)));
+    border-width: 1px;
+    border-color: primary
+        ? Theme.refract-border
+        : (accent-blue
+            ? (ta.has-hover ? Theme.cd-glint-b : #5BC0EB88)
+            : (danger
+                ? (ta.has-hover ? #F87171 : #A8183470)
+                : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline)));
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: primary
+            ? #FFFFFF
+            : (accent-blue
+                ? Theme.cd-glint-b
+                : (danger ? #FCA5A5 : Theme.text-primary));
+        font-size: 11px;
+        font-weight: (primary || accent-blue || danger) ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SettingsMenuOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 5px;
+    background: ta.has-hover ? #2A121CCC : (selected ? #1F2433CC : transparent);
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 100ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            preferred-width: 0px;
+            text: root.label;
+            color: selected ? Theme.cd-glint-b : Theme.text-primary;
+            font-family: "monospace";
+            font-size: 11px;
+            font-weight: selected ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if selected: Text {
+            text: "✓";
+            color: Theme.cd-glint-b;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DrawerHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> summary;
+    in property <bool> open: false;
+    in property <bool> summary-accent: false;
+    callback toggled();
+
+    height: 26px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 10px;
+
+        Text {
+            preferred-width: 0px;
+            text: (root.open ? "▾  " : "▸  ") + root.title;
+            color: ta.has-hover ? #FFFFFF : Theme.text-primary;
+            font-size: 12.5px;
+            font-weight: 700;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        Text {
+            preferred-width: 0px;
+            text: root.summary;
+            color: root.summary-accent ? Theme.cd-glint-b : Theme.text-muted;
+            font-family: "monospace";
+            font-size: 10px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+component PathRow inherits Rectangle {
+    in property <string> path-label;
+    in property <string> role-desc;
+
+    height: AppState.compact-density ? 36px : 40px;
+    border-radius: 6px;
+    background: #0B0C1098;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 112px;
+                height: 22px;
+                border-radius: 4px;
+                background: #141824CC;
+                border-width: 1px;
+                border-color: #5BC0EB44;
+
+                Text {
+                    text: root.path-label;
+                    color: Theme.cd-glint-b;
+                    font-family: "monospace";
+                    font-size: 10.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            preferred-width: 0px;
+            text: root.role-desc;
+            color: Theme.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+}
+
+export component SettingsWorkspace inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    property <string> open-menu: "";
+    property <length> pop-x: 0px;
+    property <length> pop-y: 0px;
+    property <length> pop-w: 320px;
+
+    property <bool> any-drawer-open: SettingsState.appearance-open
+        || SettingsState.audio-open
+        || SettingsState.workspace-open
+        || SettingsState.storage-open;
+
+    function toggle-dd(key: string, ax: length, ay: length, w: length) {
+        if (root.open-menu == key) {
+            root.open-menu = "";
+        } else {
+            root.open-menu = key;
+            root.pop-x = ax - root.absolute-position.x;
+            root.pop-y = ay - root.absolute-position.y;
+            root.pop-w = w;
+        }
+    }
+
+    // Seam-free two-layer radial aurora (Crimson top-left bloom + Optical CD-Blue tail)
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A818345E 0%,
+            #D42A4934 26%,
+            #3E1D4B24 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.15;
+        x: parent.width * 0.48 - tail-d * 0.35;
+        y: parent.height * 0.50 - tail-d * 0.42;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF24 0%,
+            #5BC0EB14 32%,
+            #3E1D4B0C 56%,
+            #0B0C1000 75%
+        );
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                padding: AppState.compact-density ? 14px : 20px;
+                spacing: AppState.compact-density ? 9px : 12px;
+                alignment: LayoutAlignment.start;
+
+                // Top Header Strip
+                HorizontalLayout {
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+
+                        Text {
+                            text: "Settings — Suite Preferences & Hardware Defaults";
+                            color: Theme.text-primary;
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "Organized into collapsible drawers · All changes logged under [SETTINGS]";
+                            color: Theme.text-secondary;
+                            font-size: 10.5px;
+                            overflow: elide;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: LayoutAlignment.center;
+                        SettingsActionBtn {
+                            width: 118px;
+                            height: 28px;
+                            label: root.any-drawer-open ? "Collapse All" : "Expand All";
+                            clicked => {
+                                root.open-menu = "";
+                                SettingsState.set-all-drawers(!root.any-drawer-open);
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Prominent Developer Mode Card
+                // -----------------------------------------------------------
+                Rectangle {
+                    height: dev-col.preferred-height;
+                    border-radius: 9px;
+                    background: AppState.developer-mode
+                        ? @linear-gradient(90deg, #331B0CC8 0%, #24101AC4 55%, #14151DC8 100%)
+                        : #14151DD0;
+                    border-width: 1px;
+                    border-color: AppState.developer-mode ? #F59E0B88 : Theme.refract-border;
+
+                    animate border-color { duration: AppState.reduced-motion ? 0ms : 140ms; }
+
+                    dev-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.open-menu = "";
+                            SettingsState.toggle-developer-mode();
+                        }
+                    }
+
+                    dev-col := VerticalLayout {
+                        padding: AppState.compact-density ? 12px : 14px;
+                        spacing: 7px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "Developer Mode";
+                                        color: Theme.text-primary;
+                                        font-size: 13.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        SettingsBadge {
+                                            label: AppState.developer-mode ? "ON · DEV CONTROLS ACTIVE" : "OFF · STANDARD WORKSPACE";
+                                            text-color: AppState.developer-mode ? #FBBF24 : Theme.text-muted;
+                                            fill-color: AppState.developer-mode ? #291808E6 : #0B0C10C0;
+                                            stroke-color: AppState.developer-mode ? #F59E0B88 : Theme.border-hairline;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: "Shows testing, simulation, and raw diagnostic controls across the suite. Nothing is hidden—just tucked away for cleaner everyday use.";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                SettingsSwitch {
+                                    checked: AppState.developer-mode;
+                                    amber-accent: true;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 24px;
+                            border-radius: 5px;
+                            background: #0B0C1088;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "GATED CONTROLS:";
+                                    color: AppState.developer-mode ? #FBBF24 : Theme.text-muted;
+                                    font-family: "monospace";
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "Top-bar Sim F9 & DEV badge · Calibration Offline WAV & Virtual Deck Lab · Video Studio Tape Sim Lab";
+                                    color: Theme.text-secondary;
+                                    font-size: 9.5px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Drawer 1: Appearance & Accessibility
+                // -----------------------------------------------------------
+                SettingsCard {
+                    VerticalLayout {
+                        padding: AppState.compact-density ? 11px : 13px;
+                        spacing: SettingsState.appearance-open ? (AppState.compact-density ? 8px : 10px) : 0px;
+
+                        DrawerHeader {
+                            title: "Appearance & Accessibility";
+                            open: SettingsState.appearance-open;
+                            summary-accent: AppState.high-contrast-borders || AppState.reduced-motion || AppState.compact-density;
+                            summary: "CRT Glow " + (AppState.crt-scanlines-glow ? "ON" : "OFF")
+                                + " · Perf " + (AppState.performance-mode ? "ON" : "OFF")
+                                + " · Motion " + (AppState.reduced-motion ? "REDUCED" : "FULL")
+                                + " · Borders " + (AppState.high-contrast-borders ? "HIGH" : "STD");
+                            toggled => {
+                                root.open-menu = "";
+                                SettingsState.appearance-open = !SettingsState.appearance-open;
+                            }
+                        }
+
+                        if SettingsState.appearance-open: VerticalLayout {
+                            spacing: AppState.compact-density ? 6px : 8px;
+
+                            Text {
+                                text: "CRT VIEWPORT & VISUAL EFFECTS";
+                                color: Theme.text-muted;
+                                font-size: 9px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                            }
+
+                            SettingsToggleRow {
+                                title: "CRT Scanlines & Phosphor Glow";
+                                tag: "CRT";
+                                blue-accent: true;
+                                checked: AppState.crt-scanlines-glow;
+                                subtitle: "Render phosphor reticle lines, bloom halo, and emulator scanline pass in Video Studio & Retro Sandbox";
+                                toggled => { SettingsState.toggle-crt-scanlines-glow(); }
+                            }
+
+                            SettingsToggleRow {
+                                title: "Performance Mode (3D CRT Screen Cutoff)";
+                                tag: "3D";
+                                blue-accent: true;
+                                checked: AppState.performance-mode;
+                                subtitle: "Pause live 4:3 screen projection when orbited past 20°";
+                                toggled => { SettingsState.toggle-performance-mode(); }
+                            }
+
+                            SettingsToggleRow {
+                                title: "Always Trigger CRT Bluescreen";
+                                tag: "EASTER EGG";
+                                checked: AppState.always-crt-bluescreen;
+                                subtitle: "Force the rare CRT bluescreen easter egg on every percussive hand slap";
+                                toggled => { SettingsState.toggle-always-crt-bluescreen(); }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                            Text {
+                                text: "ACCESSIBILITY & LAYOUT DENSITY";
+                                color: Theme.text-muted;
+                                font-size: 9px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                            }
+
+                            SettingsToggleRow {
+                                title: "Reduced Motion";
+                                tag: "A11Y";
+                                blue-accent: true;
+                                checked: AppState.reduced-motion;
+                                subtitle: "Tones down ambient phosphor sweeps, border flashes, and UI transitions";
+                                toggled => { SettingsState.toggle-reduced-motion(); }
+                            }
+
+                            SettingsToggleRow {
+                                title: "High-Contrast Borders";
+                                tag: "A11Y";
+                                blue-accent: true;
+                                checked: AppState.high-contrast-borders;
+                                subtitle: "Strengthens card outlines, muted label legibility, and panel boundaries across all views";
+                                toggled => { SettingsState.toggle-high-contrast-borders(); }
+                            }
+
+                            SettingsToggleRow {
+                                title: "Compact Density";
+                                tag: "LAYOUT";
+                                checked: AppState.compact-density;
+                                subtitle: "Tightens sidebar rows, Settings drawers, and padding for smaller desktop windows";
+                                toggled => { SettingsState.toggle-compact-density(); }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Drawer 2: Audio, Tape & Hardware Defaults
+                // -----------------------------------------------------------
+                SettingsCard {
+                    VerticalLayout {
+                        padding: AppState.compact-density ? 11px : 13px;
+                        spacing: SettingsState.audio-open ? (AppState.compact-density ? 8px : 10px) : 0px;
+
+                        DrawerHeader {
+                            title: "Audio, Tape & Hardware Defaults";
+                            open: SettingsState.audio-open;
+                            summary-accent: true;
+                            summary: SettingsState.default-sample-rate
+                                + " · " + SettingsState.default-tape-bias-label
+                                + " · Clip " + SettingsState.clip-threshold-label;
+                            toggled => {
+                                root.open-menu = "";
+                                SettingsState.audio-open = !SettingsState.audio-open;
+                            }
+                        }
+
+                        if SettingsState.audio-open: VerticalLayout {
+                            spacing: AppState.compact-density ? 8px : 10px;
+
+                            // Sample Rate + Tape Bias Row
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    Text {
+                                        text: "DEFAULT SAMPLE RATE";
+                                        color: Theme.text-muted;
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        SettingsSegmentBtn {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            label: "44.1 kHz (Red Book)";
+                                            accent-blue: true;
+                                            active: SettingsState.default-sample-rate == "44.1 kHz";
+                                            clicked => { SettingsState.select-sample-rate("44.1 kHz"); }
+                                        }
+                                        SettingsSegmentBtn {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            label: "48 kHz (Duplex Master)";
+                                            accent-blue: true;
+                                            active: SettingsState.default-sample-rate == "48 kHz";
+                                            clicked => { SettingsState.select-sample-rate("48 kHz"); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 2;
+                                    spacing: 5px;
+                                    Text {
+                                        text: "DEFAULT TAPE BIAS";
+                                        color: Theme.text-muted;
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        SettingsSegmentBtn {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            label: "Type I (Ferric)";
+                                            active: SettingsState.default-tape-bias-index == 0;
+                                            clicked => { SettingsState.select-default-tape-bias(0); }
+                                        }
+                                        SettingsSegmentBtn {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            label: "Type II (Chrome)";
+                                            active: SettingsState.default-tape-bias-index == 1;
+                                            clicked => { SettingsState.select-default-tape-bias(1); }
+                                        }
+                                        SettingsSegmentBtn {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            label: "Type IV (Metal)";
+                                            active: SettingsState.default-tape-bias-index == 2;
+                                            clicked => { SettingsState.select-default-tape-bias(2); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Auto-Gain Guard + Clipping Warning Threshold Row
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                Rectangle {
+                                    width: 248px;
+                                    height: AppState.compact-density ? 48px : 56px;
+                                    border-radius: 7px;
+                                    background: #0B0C1098;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+
+                                    HorizontalLayout {
+                                        padding-left: 11px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: LayoutAlignment.center;
+                                            spacing: 2px;
+                                            Text {
+                                                text: "CLIP WARNING THRESHOLD";
+                                                color: Theme.text-muted;
+                                                font-size: 8.5px;
+                                                font-weight: 700;
+                                                letter-spacing: 0.6px;
+                                            }
+                                            Text {
+                                                text: SettingsState.clip-threshold-label;
+                                                color: SettingsState.clip-threshold-tenths >= -5 ? Theme.warn-amber : Theme.cd-glint-b;
+                                                font-family: "monospace";
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: LayoutAlignment.center;
+                                            Rectangle {
+                                                width: 28px;
+                                                height: 28px;
+                                                border-radius: 5px;
+                                                background: dec-ta.has-hover ? #1B1D28 : #14151D;
+                                                border-width: 1px;
+                                                border-color: dec-ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline;
+                                                Text {
+                                                    text: "−";
+                                                    color: Theme.text-primary;
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                dec-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { SettingsState.step-clip-threshold(-5); }
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: LayoutAlignment.center;
+                                            Rectangle {
+                                                width: 28px;
+                                                height: 28px;
+                                                border-radius: 5px;
+                                                background: inc-ta.has-hover ? #1B1D28 : #14151D;
+                                                border-width: 1px;
+                                                border-color: inc-ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline;
+                                                Text {
+                                                    text: "+";
+                                                    color: Theme.text-primary;
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                inc-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { SettingsState.step-clip-threshold(5); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SettingsToggleRow {
+                                    horizontal-stretch: 1;
+                                    title: "Auto-Gain Ceiling & Clipping Warning";
+                                    tag: "AUDIO";
+                                    blue-accent: true;
+                                    checked: SettingsState.auto-gain-guard;
+                                    subtitle: "Warn when input peaks exceed threshold and attenuate hot analog line-in modulation";
+                                    toggled => { SettingsState.toggle-auto-gain-guard(); }
+                                }
+                            }
+
+                            // Dropdown Selectors: Monitor Pass-Through + Fallback UI Stack
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    Text {
+                                        text: "DEFAULT MONITOR PASS-THROUGH BEHAVIOR";
+                                        color: Theme.text-muted;
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    SettingsDropdownWell {
+                                        value: SettingsState.monitor-passthrough-mode;
+                                        pressed(ax, ay, w) => {
+                                            root.toggle-dd("monitor_passthrough", ax, ay, w);
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    Text {
+                                        text: "FALLBACK UI STACK PREFERENCE";
+                                        color: Theme.text-muted;
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    SettingsDropdownWell {
+                                        value: SettingsState.fallback-ui-stack;
+                                        pressed(ax, ay, w) => {
+                                            root.toggle-dd("fallback_ui", ax, ay, w);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Drawer 3: Feature Modules & Workspace
+                // -----------------------------------------------------------
+                SettingsCard {
+                    VerticalLayout {
+                        padding: AppState.compact-density ? 11px : 13px;
+                        spacing: SettingsState.workspace-open ? (AppState.compact-density ? 8px : 10px) : 0px;
+
+                        DrawerHeader {
+                            title: "Feature Modules & Workspace";
+                            open: SettingsState.workspace-open;
+                            summary: "Studios: "
+                                + ((AppState.show-music-studio ? 1 : 0) + (AppState.show-retro-sandbox ? 1 : 0) + (AppState.show-tape-transport ? 1 : 0))
+                                + "/3 visible · Retro Guard " + (AppState.require-retro-confirm ? "ON" : "RELAXED")
+                                + " · Log " + (SettingsState.session-logging-enabled ? "ON" : "PAUSED");
+                            toggled => {
+                                root.open-menu = "";
+                                SettingsState.workspace-open = !SettingsState.workspace-open;
+                            }
+                        }
+
+                        if SettingsState.workspace-open: VerticalLayout {
+                            spacing: AppState.compact-density ? 6px : 8px;
+
+                            Text {
+                                text: "OPTIONAL SIDEBAR STUDIOS";
+                                color: Theme.text-muted;
+                                font-size: 9px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                SettingsToggleRow {
+                                    preferred-width: 0px;
+                                    horizontal-stretch: 1;
+                                    title: "Show Music Studio";
+                                    subtitle: "SID / MIDI translator in sidebar";
+                                    checked: AppState.show-music-studio;
+                                    toggled => { SettingsState.toggle-show-music-studio(); }
+                                }
+
+                                SettingsToggleRow {
+                                    preferred-width: 0px;
+                                    horizontal-stretch: 1;
+                                    title: "Show Retro Sandbox";
+                                    subtitle: "Header parser & retro TV dock";
+                                    checked: AppState.show-retro-sandbox;
+                                    toggled => { SettingsState.toggle-show-retro-sandbox(); }
+                                }
+
+                                SettingsToggleRow {
+                                    preferred-width: 0px;
+                                    horizontal-stretch: 1;
+                                    title: "Show Tape Transport";
+                                    subtitle: "Audio routing & deck console";
+                                    checked: AppState.show-tape-transport;
+                                    toggled => { SettingsState.toggle-show-tape-transport(); }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                            Text {
+                                text: "CONFIRMATION GUARDS & DIAGNOSTIC CAPTURE";
+                                color: Theme.text-muted;
+                                font-size: 9px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                            }
+
+                            SettingsToggleRow {
+                                title: "Require Manual Confirm in Retro Sandbox";
+                                tag: "SAFETY";
+                                checked: AppState.require-retro-confirm;
+                                subtitle: "Enforces explicit user confirmation after header parsing; auto-boot remains disabled";
+                                toggled => { SettingsState.toggle-require-retro-confirm(); }
+                            }
+
+                            SettingsToggleRow {
+                                title: "Auto-Focus New Deck Name in Calibration";
+                                tag: "UX";
+                                blue-accent: true;
+                                checked: AppState.auto-focus-cal-deck;
+                                subtitle: "Automatically focuses and highlights the top-bar Deck Name field when creating a custom profile";
+                                toggled => { SettingsState.toggle-auto-focus-cal-deck(); }
+                            }
+
+                            SettingsToggleRow {
+                                title: "Enable Session Event Logging";
+                                tag: "SYSTEM";
+                                blue-accent: true;
+                                checked: SettingsState.session-logging-enabled;
+                                subtitle: "Record suite-wide navigation, hardware, and [SETTINGS] activity to the System console buffer";
+                                toggled => { SettingsState.toggle-session-logging(); }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Drawer 4: Storage, Paths & Maintenance
+                // -----------------------------------------------------------
+                SettingsCard {
+                    VerticalLayout {
+                        padding: AppState.compact-density ? 11px : 13px;
+                        spacing: SettingsState.storage-open ? (AppState.compact-density ? 8px : 10px) : 0px;
+
+                        DrawerHeader {
+                            title: "Storage, Paths & Maintenance";
+                            open: SettingsState.storage-open;
+                            summary: SettingsState.export-dir-display + " · " + SettingsState.translated-dir-display + " · " + SettingsState.loop-dir-display;
+                            toggled => {
+                                root.open-menu = "";
+                                SettingsState.storage-open = !SettingsState.storage-open;
+                            }
+                        }
+
+                        if SettingsState.storage-open: VerticalLayout {
+                            spacing: AppState.compact-density ? 7px : 9px;
+
+                            Text {
+                                text: "DEFAULT WORKING DIRECTORIES";
+                                color: Theme.text-muted;
+                                font-size: 9px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                            }
+
+                            PathRow {
+                                path-label: SettingsState.export-dir-display;
+                                role-desc: "Encoded NBSC+ WAVs, Red Book masters, diagnostic logs & exported settings JSON";
+                            }
+                            PathRow {
+                                path-label: SettingsState.translated-dir-display;
+                                role-desc: "2-stage Audio -> MIDI -> Commodore 64 SID translated musical compositions";
+                            }
+                            PathRow {
+                                path-label: SettingsState.loop-dir-display;
+                                role-desc: "Live DCD capture ring buffers, return calibration sweeps & hardware loopback captures";
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                SettingsActionBtn {
+                                    horizontal-stretch: 1;
+                                    label: "Open Config Folder";
+                                    clicked => {
+                                        root.open-menu = "";
+                                        SettingsState.open-config-folder();
+                                    }
+                                }
+
+                                SettingsActionBtn {
+                                    horizontal-stretch: 1;
+                                    accent-blue: true;
+                                    label: "Export Settings JSON";
+                                    clicked => {
+                                        root.open-menu = "";
+                                        SettingsState.export-settings-json();
+                                    }
+                                }
+
+                                SettingsActionBtn {
+                                    horizontal-stretch: 1;
+                                    danger: true;
+                                    label: "Reset All Settings to Default";
+                                    clicked => {
+                                        root.open-menu = "";
+                                        SettingsState.arm-reset-confirm();
+                                    }
+                                }
+                            }
+
+                            // Inline Reset Confirmation Guard
+                            if SettingsState.reset-confirm-armed: Rectangle {
+                                height: max(46px, rst-row.preferred-height);
+                                border-radius: 7px;
+                                background: #2A0E16E6;
+                                border-width: 1px;
+                                border-color: #F8717188;
+
+                                rst-row := HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 10px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "Reset Appearance, Audio/Hardware, Workspace, and Developer Mode to defaults?";
+                                        color: #FECACA;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+
+                                    SettingsActionBtn {
+                                        width: 118px;
+                                        height: 28px;
+                                        danger: true;
+                                        label: "Confirm Reset";
+                                        clicked => { SettingsState.confirm-reset-defaults(); }
+                                    }
+
+                                    SettingsActionBtn {
+                                        width: 78px;
+                                        height: 28px;
+                                        label: "Cancel";
+                                        clicked => { SettingsState.cancel-reset-confirm(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pinned Status Footer Bar
+        Rectangle {
+            height: 30px;
+            background: #0D0E15EB;
+            border-width: 1px;
+            border-color: Theme.border-hairline;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: SettingsState.reset-confirm-armed
+                            ? #F87171
+                            : (AppState.developer-mode ? #FBBF24 : Theme.led-live);
+                    }
+                }
+
+                Text {
+                    preferred-width: 0px;
+                    text: SettingsState.status-line;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // Floating Dropdown Overlay Backdrop
+    if root.open-menu != "": Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #05060A44;
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.open-menu = ""; }
+        }
+    }
+
+    // Monitor Pass-Through Dropdown
+    if root.open-menu == "monitor_passthrough": Rectangle {
+        width: clamp(root.pop-w, 240px, 420px);
+        height: min(max(1, SettingsState.monitor-passthrough-options.length) * 30px + 10px, 220px);
+        x: clamp(root.pop-x, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 38px));
+        border-radius: 8px;
+        background: #1B1D28F7;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+        clip: true;
+
+        TouchArea { }
+
+        ScrollView {
+            width: parent.width;
+            height: parent.height;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                padding: 5px;
+                spacing: 0px;
+
+                for opt in SettingsState.monitor-passthrough-options: SettingsMenuOption {
+                    label: opt;
+                    selected: SettingsState.monitor-passthrough-mode == opt;
+                    clicked => {
+                        root.open-menu = "";
+                        SettingsState.select-monitor-passthrough(opt);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback UI Stack Dropdown
+    if root.open-menu == "fallback_ui": Rectangle {
+        width: clamp(root.pop-w, 260px, 440px);
+        height: min(max(1, SettingsState.fallback-ui-options.length) * 30px + 10px, 220px);
+        x: clamp(root.pop-x, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 38px));
+        border-radius: 8px;
+        background: #1B1D28F7;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+        clip: true;
+
+        TouchArea { }
+
+        ScrollView {
+            width: parent.width;
+            height: parent.height;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                padding: 5px;
+                spacing: 0px;
+
+                for opt in SettingsState.fallback-ui-options: SettingsMenuOption {
+                    label: opt;
+                    selected: SettingsState.fallback-ui-stack == opt;
+                    clicked => {
+                        root.open-menu = "";
+                        SettingsState.select-fallback-ui-stack(opt);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -319,6 +319,20 @@ def parse_launch_args(argv: Optional[Sequence[str]] = None) -> Tuple[List[str], 
     return sim_issues, pass_args, dry_run
 
 
+def detect_rust_frontend_binary(root_dir: str = ROOT_DIR) -> Optional[str]:
+    """Detect the compiled Rust/Slint splash or main binary inside `Reely/frontend/`."""
+    root = os.path.abspath(root_dir)
+    exe_suffix = ".exe" if os.name == "nt" else ""
+    for rel in (
+        ("frontend", "target", "release", f"reely-splash{exe_suffix}"),
+        ("frontend", "target", "release", f"reely{exe_suffix}"),
+    ):
+        cand = os.path.join(root, *rel)
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return None
+
+
 def build_launch_command(
     pass_args: Sequence[str],
     *,
@@ -328,7 +342,7 @@ def build_launch_command(
     python_exe: Optional[str] = None,
     base_env: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[str], Dict[str, str]]:
-    """Construct the subprocess command + environment (`PYTHONDONTWRITEBYTECODE=1`, `-B`) for `main.py`."""
+    """Construct the subprocess command + environment (`PYTHONDONTWRITEBYTECODE=1`, `-B`) cleanly."""
     root = os.path.abspath(root_dir)
     main_py = os.path.join(root, "main.py")
     use_py = os.path.abspath(python_exe or detect_venv_python(root) or sys.executable)
@@ -336,6 +350,7 @@ def build_launch_command(
     env = dict(os.environ if base_env is None else base_env)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.setdefault("REELY_ROOT_DIR", root)
+    env.setdefault("REELY_ROOT", root)
 
     venv_dir = _resolve_venv_dir_from_python(use_py)
     if venv_dir:
@@ -349,17 +364,24 @@ def build_launch_command(
     has_cli_flag = "--cli" in args_list
     has_subcmd = any((not a.startswith("-")) and (a in CLI_SUBCOMMANDS) for a in args_list)
     has_help = any(a in ("-h", "--help") for a in args_list)
+    use_legacy_gui = "--legacy-gui" in args_list
+    rust_bin = detect_rust_frontend_binary(root)
 
     if has_cli_flag or has_subcmd or has_help:
         cmd = [use_py, "-B", main_py, *args_list]
     elif issues:
         report = "\n".join(str(x) for x in issues)
-        rest_args = [a for a in args_list if a != "--gui"]
+        rest_args = [a for a in args_list if a not in ("--gui", "--legacy-gui")]
         cmd = [use_py, "-B", main_py, "--gui", "--preflight-issue", report, *rest_args]
+    elif not use_legacy_gui and not dry_run and "--dry-run" not in args_list and rust_bin:
+        fwd_args = [a for a in args_list if a != "--gui"]
+        cmd = [rust_bin, *fwd_args]
     elif "--gui" in args_list:
-        cmd = [use_py, "-B", main_py, *args_list]
+        rest_args = [a for a in args_list if a != "--legacy-gui"]
+        cmd = [use_py, "-B", main_py, *rest_args]
     else:
-        cmd = [use_py, "-B", main_py, "--gui", *args_list]
+        rest_args = [a for a in args_list if a != "--legacy-gui"]
+        cmd = [use_py, "-B", main_py, "--gui", *rest_args]
 
     return cmd, env
 
@@ -406,6 +428,7 @@ __all__ = [
     "DEFAULT_GUI_SETTINGS",
     "REQUIRED_ASSET_ICONS",
     "build_launch_command",
+    "detect_rust_frontend_binary",
     "detect_venv_python",
     "main",
     "parse_launch_args",

@@ -1099,8 +1099,10 @@ def build_gtk4_video_encoding_page(
 
     # Encode Action Ribbon
     btn_nbsc_encode = make_gtk_action_button("Encode -> NBSC+ WAV", "video", "action-btn")
+    btn_nbsc_encode_disc = make_gtk_action_button("Encode to Disc", "play_icon", "secondary-btn")
+    btn_nbsc_encode_disc.set_visible(bool(state["optical_mode"]))
     btn_crush_nbsc = make_gtk_action_button("10-Stage Crush -> NBSC+", "dots_h", "secondary-btn")
-    append_gtk_ribbon(enc_card, btn_nbsc_encode, btn_crush_nbsc, sep=False)
+    append_gtk_ribbon(enc_card, btn_nbsc_encode, btn_nbsc_encode_disc, btn_crush_nbsc, sep=False)
     left_col.append(enc_card)
 
     mid_spacer = Gtk.Box()
@@ -1213,12 +1215,15 @@ def build_gtk4_video_encoding_page(
     wav_tags_lbl.set_wrap(True)
     dec_card.append(wav_tags_lbl)
     btn_nbsc_decode = make_gtk_action_button("Decode NBSC+ WAV -> .mp4", "checkmark", "secondary-btn")
+    btn_nbsc_full_swipe = make_gtk_action_button("Full Disc Swipe (NBSC+)", "play_icon", "secondary-btn")
+    btn_nbsc_full_swipe.set_visible(bool(state["optical_mode"]))
     btn_nbsc_imp_wav = make_gtk_action_button("Import WAV...", "audio", "secondary-btn")
     btn_nbsc_exp_wav = make_gtk_action_button("Export Playable .wav...", "cassette", "secondary-btn")
     btn_nbsc_exp_mp4 = make_gtk_action_button("Export Decoded .mp4...", "video", "secondary-btn")
     append_gtk_ribbon(
         dec_card,
         btn_nbsc_decode,
+        btn_nbsc_full_swipe,
         btn_nbsc_imp_wav,
         btn_nbsc_exp_wav,
         btn_nbsc_exp_mp4,
@@ -1940,6 +1945,8 @@ def build_gtk4_video_encoding_page(
 
     def set_optical_mode(enabled: bool) -> None:
         new_opt = bool(enabled)
+        btn_nbsc_encode_disc.set_visible(new_opt)
+        btn_nbsc_full_swipe.set_visible(new_opt)
         if bool(state["optical_mode"]) == new_opt:
             return
         state["optical_mode"] = new_opt
@@ -2187,12 +2194,15 @@ def build_gtk4_video_encoding_page(
     cap_db_spin.connect("value-changed", _on_spin_changed)
     btn_fix_safe.connect("clicked", select_safe_preset)
 
-    def _on_click_encode(*_a: Any) -> None:
+    def _launch_gtk_encode(*, ticket: Optional[Any] = None, tape_type_override: Optional[str] = None) -> None:
+        eff_tape_type = tape_type_override or state["tape_type"]
+        if tape_type_override and tape_type_override != state["tape_type"]:
+            set_tape_type(tape_type_override)
         _persist_current_prefs()
         is_mov_v2 = bool(movie_mode_v2_chk.get_active())
         is_mov = bool(movie_mode_chk.get_active()) and (not is_mov_v2)
         eff_w, eff_h = (
-            _resolve_movie_eval_geom(state["tape_type"])[:2]
+            _resolve_movie_eval_geom(eff_tape_type)[:2]
             if is_mov
             else (int(state["width"]), int(state["height"]))
         )
@@ -2202,7 +2212,7 @@ def build_gtk4_video_encoding_page(
             color=bool(nbsc_color_chk.get_active()),
             tape_sim_profile=_current_sim_key(),
             encoding_mode=_current_enc_mode(),
-            tape_type=state["tape_type"],
+            tape_type=eff_tape_type,
             audio_mode=state["audio_mode"],
             hs_samples=int(round(hs_spin.get_value())),
             porch_samples=int(round(porch_spin.get_value())),
@@ -2227,7 +2237,75 @@ def build_gtk4_video_encoding_page(
                 state["movie_v2_transport"],
                 auto_director=bool(movie_v2_auto_chk.get_active()),
             ),
+            ticket=ticket,
         )
+
+    def _on_click_encode(*_a: Any) -> None:
+        _launch_gtk_encode()
+
+    def _on_click_encode_to_disc(*_a: Any) -> None:
+        from Reely_Core.ui.gui_optical_disc import _probe_drive_and_media
+
+        src_p = _selected_src_media()
+        if not src_p or not os.path.isfile(src_p):
+            set_status("Select a valid video or image before Encode to Disc.")
+            return
+        dev = str(bridge.settings.get("cd_device", "") or "").strip()
+        be_key = str(bridge.settings.get("cd_burner_backend", "auto") or "auto")
+        spd = int(bridge.settings.get("cd_write_speed", 4) or 4)
+        settle = int(bridge.settings.get("cd_burn_settle_sec", 10) or 10)
+        _drives, media = _probe_drive_and_media(dev)
+        rw_blank = bool(media and media.get("needs_blank"))
+        msg = (
+            f"Encode '{os.path.basename(src_p)}' using CD AUDIO (44.1 kHz) Red Book profile, "
+            f"wait {settle}s for OS file finalization, and burn via '{be_key}' @ {spd}x ({dev or 'Auto-detect'})?"
+        )
+        if rw_blank:
+            msg += f"\n\n[!] Disc is not blank ({media.get('disc_type')}). Quick-blank CD-RW will erase existing tracks."
+
+        dlg = Gtk.Window(title="Confirm NBSC+ Encode to Optical Disc", transient_for=parent_window, modal=True)
+        dlg.set_default_size(460, 220)
+        dbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        dbox.set_margin_top(14)
+        dbox.set_margin_bottom(14)
+        dbox.set_margin_start(14)
+        dbox.set_margin_end(14)
+        dlbl = Gtk.Label(label=msg, xalign=0)
+        dlbl.set_wrap(True)
+        dbox.append(dlbl)
+        rw_chk = Gtk.CheckButton(label="Confirm quick-blank CD-RW before burning (destructive)")
+        rw_chk.set_visible(rw_blank)
+        dbox.append(rw_chk)
+        brow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        brow.set_halign(Gtk.Align.END)
+        cb_btn = Gtk.Button(label="Cancel")
+        cb_btn.add_css_class("secondary-btn")
+        ok_btn = Gtk.Button(label="Confirm Encode & Burn")
+        ok_btn.add_css_class("action-btn")
+        ok_btn.set_sensitive(not rw_blank)
+        if rw_blank:
+            rw_chk.connect("toggled", lambda b: ok_btn.set_sensitive(bool(b.get_active())))
+        cb_btn.connect("clicked", lambda _b: dlg.close())
+
+        def _commit_disc(_b) -> None:
+            blank_ok = bool(rw_chk.get_active()) if rw_blank else False
+            dlg.close()
+            if not bool(state["optical_mode"]):
+                set_optical_mode(True)
+            tkt = bridge.register_encode_ticket("nbsc", os.path.basename(src_p))
+            _launch_gtk_encode(ticket=tkt, tape_type_override="cd_audio")
+            bridge.queue_optical_burn(
+                [{"ticket": tkt, "label": os.path.basename(src_p), "category": "nbsc"}],
+                category="nbsc",
+                blank_rw_confirmed=blank_ok,
+            )
+
+        ok_btn.connect("clicked", _commit_disc)
+        brow.append(cb_btn)
+        brow.append(ok_btn)
+        dbox.append(brow)
+        dlg.set_child(dbox)
+        dlg.present()
 
     def _on_click_crush_nbsc(*_a: Any) -> None:
         _persist_current_prefs()
@@ -2274,6 +2352,7 @@ def build_gtk4_video_encoding_page(
         )
 
     btn_nbsc_encode.connect("clicked", _on_click_encode)
+    btn_nbsc_encode_disc.connect("clicked", _on_click_encode_to_disc)
     btn_crush_nbsc.connect("clicked", _on_click_crush_nbsc)
     btn_nbsc_decode.connect(
         "clicked",
@@ -2282,6 +2361,7 @@ def build_gtk4_video_encoding_page(
             movie_restore_dar=bool(movie_restore_dar_chk.get_active()),
         ),
     )
+    btn_nbsc_full_swipe.connect("clicked", lambda *_: bridge.decode_optical_disc_tracks("nbsc"))
 
     def _emit_io_log(msg: str) -> None:
         if append_log is not None:
@@ -2998,6 +3078,9 @@ def build_tk_video_encoding_page(
     ribbon = make_tk_ribbon(parent_page)
     btn_encode = ttk.Button(ribbon, text="Encode -> NBSC+ WAV")
     btn_encode.pack(side="left", padx=(0, 10), pady=(4, 4))
+    btn_encode_disc = ttk.Button(ribbon, text="Encode to Disc", style="Secondary.TButton")
+    if bool(state["optical_mode"]):
+        btn_encode_disc.pack(side="left", padx=(0, 10), pady=(4, 4))
     btn_crush_nbsc = ttk.Button(ribbon, text="10-Stage Crush -> NBSC+", style="Secondary.TButton")
     btn_crush_nbsc.pack(side="left", padx=(0, 10), pady=(4, 4))
     btn_fix_safe = ttk.Button(ribbon, text="Use Safe Preset", style="Secondary.TButton")
@@ -3024,7 +3107,10 @@ def build_tk_video_encoding_page(
     btn_exp_mp4 = ttk.Button(dec_io_row, text="Export Decoded .mp4...", style="Secondary.TButton")
     btn_exp_mp4.pack(side="left", padx=(0, 8))
     btn_open_fmt = ttk.Button(dec_io_row, text="Open Formatted Folder", style="Secondary.TButton")
-    btn_open_fmt.pack(side="left")
+    btn_open_fmt.pack(side="left", padx=(0, 8))
+    btn_full_swipe_tk = ttk.Button(dec_io_row, text="Full Disc Swipe (NBSC+)", style="Secondary.TButton")
+    if bool(state["optical_mode"]):
+        btn_full_swipe_tk.pack(side="left")
 
     wav_hint_var = tk.StringVar(value="")
     _tk_sub_lbl(dec_box, textvariable=wav_hint_var, muted=True, wraplength=760).pack(anchor="w", pady=(4, 2))
@@ -3464,6 +3550,12 @@ def build_tk_video_encoding_page(
 
     def set_optical_mode(enabled: bool) -> None:
         new_opt = bool(enabled)
+        if new_opt:
+            btn_encode_disc.pack(side="left", padx=(0, 10), pady=(4, 4), before=btn_crush_nbsc)
+            btn_full_swipe_tk.pack(side="left")
+        else:
+            btn_encode_disc.pack_forget()
+            btn_full_swipe_tk.pack_forget()
         if bool(state["optical_mode"]) == new_opt:
             return
         state["optical_mode"] = new_opt
@@ -3804,12 +3896,15 @@ def build_tk_video_encoding_page(
         )
         return int(ew), int(eh)
 
-    def _on_tk_encode_clicked() -> None:
+    def _launch_tk_encode(*, ticket: Optional[Any] = None, tape_type_override: Optional[str] = None) -> None:
         src_p = _selected_src_media()
         if not src_p or not os.path.isfile(src_p):
             msg = "No source video or image selected in 'Convert/'. Click 'Import Media...' to add one."
             warn_var.set(msg)
             set_status(msg)
+        if tape_type_override and tape_type_override != state["tape_type"]:
+            set_tape_type(tape_type_override)
+        eff_tape_type = tape_type_override or state["tape_type"]
         _persist_tk_prefs()
         bridge.encode_video_nbsc(
             src_p,
@@ -3817,7 +3912,7 @@ def build_tk_video_encoding_page(
             color=bool(color_var.get()),
             tape_sim_profile=sim_var.get(),
             encoding_mode=mode_var.get(),
-            tape_type=state["tape_type"],
+            tape_type=eff_tape_type,
             audio_mode=state["audio_mode"],
             hs_samples=_safe_tk_int(hs_var, 10),
             porch_samples=_safe_tk_int(porch_var, 6),
@@ -3842,6 +3937,53 @@ def build_tk_video_encoding_page(
                 state["movie_v2_transport"],
                 auto_director=bool(movie_v2_auto_var.get()),
             ),
+            ticket=ticket,
+        )
+
+    def _on_tk_encode_clicked() -> None:
+        _launch_tk_encode()
+
+    def _on_tk_encode_to_disc_clicked() -> None:
+        from tkinter import messagebox as _tk_mb
+        from Reely_Core.ui.gui_optical_disc import _probe_drive_and_media
+
+        src_p = _selected_src_media()
+        if not src_p or not os.path.isfile(src_p):
+            msg = "No source video or image selected in 'Convert/'. Click 'Import Media...' to add one."
+            warn_var.set(msg)
+            set_status(msg)
+            return
+        dev = str(bridge.settings.get("cd_device", "") or "").strip()
+        be_key = str(bridge.settings.get("cd_burner_backend", "auto") or "auto")
+        spd = int(bridge.settings.get("cd_write_speed", 4) or 4)
+        settle = int(bridge.settings.get("cd_burn_settle_sec", 10) or 10)
+        _drives, media = _probe_drive_and_media(dev)
+        rw_blank = bool(media and media.get("needs_blank"))
+        rw_note = f"\n\n[!] Disc is not blank ({media.get('disc_type')}). Quick-blank CD-RW will erase existing tracks." if rw_blank else ""
+        ok = bool(_tk_mb.askyesno(
+            "Confirm NBSC+ Encode to Optical Disc",
+            f"Encode '{os.path.basename(src_p)}' using CD AUDIO (44.1 kHz) Red Book profile, "
+            f"wait {settle}s for OS file finalization, and burn via '{be_key}' @ {spd}x ({dev or 'Auto-detect'})?{rw_note}",
+        ))
+        if not ok:
+            return
+        blank_ok = False
+        if rw_blank:
+            blank_ok = bool(_tk_mb.askyesno(
+                "Confirm CD-RW Quick Blank",
+                "Erase existing tracks on the CD-RW before burning?",
+            ))
+            if not blank_ok:
+                set_status("CD-RW blanking not confirmed — Encode to Disc cancelled.")
+                return
+        if not bool(state["optical_mode"]):
+            set_optical_mode(True)
+        tkt = bridge.register_encode_ticket("nbsc", os.path.basename(src_p))
+        _launch_tk_encode(ticket=tkt, tape_type_override="cd_audio")
+        bridge.queue_optical_burn(
+            [{"ticket": tkt, "label": os.path.basename(src_p), "category": "nbsc"}],
+            category="nbsc",
+            blank_rw_confirmed=blank_ok,
         )
 
     def _on_tk_crush_clicked() -> None:
@@ -3898,8 +4040,10 @@ def build_tk_video_encoding_page(
         )
 
     btn_encode.configure(command=_on_tk_encode_clicked)
+    btn_encode_disc.configure(command=_on_tk_encode_to_disc_clicked)
     btn_crush_nbsc.configure(command=_on_tk_crush_clicked)
     btn_decode.configure(command=_on_tk_decode_clicked)
+    btn_full_swipe_tk.configure(command=lambda: bridge.decode_optical_disc_tracks("nbsc"))
 
     state["booting"] = True
     try:

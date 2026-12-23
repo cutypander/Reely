@@ -1,0 +1,196 @@
+// Reusable pure-vector Cassette/Tape Spool Toggle Switch ("SpoolSwitch").
+// OFF: Empty reel exposing inner 6-tooth drive hub and radial spokes in muted slate.
+// ON:  Full wound magnetic tape pack filling the spool with crimson accent and wrap rings.
+
+import { Theme } from "theme.slint";
+
+export component SpoolSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> locked: false;
+    in property <string> on-label: "ON";
+    in property <string> off-label: "OFF";
+    in property <bool> show-state-text: false;
+    callback toggled();
+
+    property <float> pack-fill: checked ? 1.0 : 0.0;
+    animate pack-fill { duration: 240ms; easing: ease-out; }
+
+    width: show-state-text ? (34px + 6px + state-chip.width) : 34px;
+    height: 34px;
+    background: transparent;
+    opacity: locked ? 0.62 : 1.0;
+
+    // Left/centered 34x34 pure-vector tape spool reel
+    reel := Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 34px;
+        height: 34px;
+        background: transparent;
+
+        // Subtle crimson radial glow behind loaded spool
+        Rectangle {
+            width: 38px;
+            height: 38px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 19px;
+            opacity: locked ? 0.15 * pack-fill : pack-fill * (ta.has-hover ? 0.90 : 0.55);
+            background: @radial-gradient(
+                circle,
+                #D42A4960 0%,
+                #A8183428 45%,
+                #0B0C1000 72%
+            );
+        }
+
+        // Hollow outer reel chamber
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            x: 2px;
+            y: 2px;
+            border-radius: 15px;
+            background: #0D0F16;
+            border-width: 1.5px;
+            border-color: locked
+                ? #4B383E
+                : (checked
+                    ? (ta.has-hover ? #FF4D6D : Theme.crimson-hover)
+                    : (ta.has-hover ? #7B849E : #474E64));
+            animate border-color { duration: 150ms; }
+        }
+
+        // Expanding wound magnetic tape pack (hidden cleanly when pack-fill == 0)
+        if pack-fill > 0.02: Rectangle {
+            property <length> d: (13.0 + 15.0 * pack-fill) * 1px;
+            width: d;
+            height: d;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            opacity: clamp(pack-fill * 1.15, 0.0, 1.0);
+            background: locked
+                ? @radial-gradient(circle, #2E171D 0%, #4A232C 70%, #64303C 100%)
+                : @radial-gradient(circle, #5A1021 0%, #8C152E 58%, #D42A49 92%, #FF6B8B 100%);
+        }
+
+        // Subtle concentric tape-wrap groove rings inside wound pack
+        if pack-fill > 0.25: Rectangle {
+            property <length> d1: (13.0 + 9.2 * pack-fill) * 1px;
+            width: d1;
+            height: d1;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            background: transparent;
+            border-width: 1px;
+            border-color: locked ? #FFFFFF14 : #FFFFFF26;
+        }
+
+        if pack-fill > 0.45: Rectangle {
+            property <length> d2: (13.0 + 4.8 * pack-fill) * 1px;
+            width: d2;
+            height: d2;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            background: transparent;
+            border-width: 1px;
+            border-color: locked ? #00000035 : #00000044;
+        }
+
+        // 3 radial flange spokes (90 deg, 210 deg, 330 deg) spanning r=6.5..14.5 around center (17, 17)
+        Path {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0.0;
+            viewbox-y: 0.0;
+            viewbox-width: 34.0;
+            viewbox-height: 34.0;
+            fill: transparent;
+            stroke-width: 1.5px;
+            stroke: locked
+                ? #6D7385
+                : (checked ? #FECDD3AA : (ta.has-hover ? #8A94B2 : #555D75));
+
+            MoveTo { x: 17.0; y: 10.5; } LineTo { x: 17.0; y: 2.5; }
+            MoveTo { x: 11.37; y: 20.25; } LineTo { x: 4.44; y: 24.25; }
+            MoveTo { x: 22.63; y: 20.25; } LineTo { x: 29.56; y: 24.25; }
+        }
+
+        // Inner drive hub cavity + 6-tooth cassette drive splines
+        Rectangle {
+            width: 13px;
+            height: 13px;
+            x: 10.5px;
+            y: 10.5px;
+            border-radius: 6.5px;
+            background: #0B0C10;
+            border-width: 1.3px;
+            border-color: locked
+                ? #6D7385
+                : (checked ? #FECDD3 : (ta.has-hover ? #9EA4B8 : #6E768F));
+        }
+
+        Path {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0.0;
+            viewbox-y: 0.0;
+            viewbox-width: 34.0;
+            viewbox-height: 34.0;
+            fill: transparent;
+            stroke-width: 1.25px;
+            stroke: locked
+                ? #6D7385
+                : (checked ? #FECDD3 : (ta.has-hover ? #B6BDD0 : #6E768F));
+
+            // 6 inward drive teeth spaced every 60 degrees inside hub r=3.2..5.8
+            MoveTo { x: 17.0; y: 11.2; } LineTo { x: 17.0; y: 13.8; }
+            MoveTo { x: 22.02; y: 14.1; } LineTo { x: 19.77; y: 15.4; }
+            MoveTo { x: 22.02; y: 19.9; } LineTo { x: 19.77; y: 18.6; }
+            MoveTo { x: 17.0; y: 22.8; } LineTo { x: 17.0; y: 20.2; }
+            MoveTo { x: 11.98; y: 19.9; } LineTo { x: 14.23; y: 18.6; }
+            MoveTo { x: 11.98; y: 14.1; } LineTo { x: 14.23; y: 15.4; }
+        }
+    }
+
+    // Optional compact ON / OFF / CORE state tag
+    state-chip := Rectangle {
+        visible: root.show-state-text;
+        x: 40px;
+        y: (parent.height - self.height) / 2;
+        width: 44px;
+        height: 20px;
+        border-radius: 4px;
+        background: checked ? (locked ? #172030D0 : #2A121CE0) : #0B0C10C0;
+        border-width: 1px;
+        border-color: locked
+            ? #5BC0EB66
+            : (checked ? Theme.crimson-hover : Theme.border-hairline);
+
+        Text {
+            text: checked ? root.on-label : root.off-label;
+            color: locked
+                ? Theme.cd-glint-b
+                : (checked ? #FECDD3 : Theme.text-muted);
+            font-family: "monospace";
+            font-size: 9.5px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: root.locked ? default : pointer;
+        clicked => { root.toggled(); }
+    }
+}

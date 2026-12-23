@@ -1,0 +1,146 @@
+// Frameless transparent CRT monitor zoom-in bouncer splash screen for `reely-splash`.
+
+export component SplashWindow inherits Window {
+    title: "Reely";
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    no-frame: true;
+    always-on-top: true;
+    maximized: true;
+    background: transparent;
+
+    in-out property <bool> revealing: false;
+    in-out property <bool> no-zoom: false;
+    in-out property <bool> error-state: false;
+    in-out property <string> status-text: "INITIALIZING REELY...";
+    in-out property <string> detail-text: "N2 CRC-16 · ANALOG / OPTICAL STUDIO";
+
+    // Measured bounds from ui/assets/crt_bezel.png (1620x1566 trimmed RGBA)
+    property <float> bezel-aspect: 1.034483;
+    property <float> cutout-x: 0.101235;
+    property <float> cutout-y: 0.095785;
+    property <float> cutout-w: 0.800000;
+    property <float> cutout-h: 0.630268;
+    property <float> cutout-cx: 0.501235;
+    property <float> cutout-cy: 0.410920;
+
+    // Logical viewport sizing & dynamic zoom target with 1.1x clearance margin
+    property <length> base-h: max(220px, root.height * 0.43);
+    property <length> base-w: base-h * root.bezel-aspect;
+    property <float> scale-x: (root.width / max(1px, base-w * cutout-w)) * 1.1;
+    property <float> scale-y: (root.height / max(1px, base-h * cutout-h)) * 1.1;
+    property <float> target-scale: max(1.2, max(scale-x, scale-y));
+
+    // GPU-accelerated time-based zoom & staggered fade animations
+    property <float> zoom-scale: (root.revealing && !root.no-zoom) ? root.target-scale : 1.0;
+    animate zoom-scale { duration: 400ms; easing: ease-in; }
+
+    property <float> zoom-opacity: (root.revealing && !root.no-zoom) ? 0.0 : 1.0;
+    animate zoom-opacity { delay: 200ms; duration: 200ms; easing: ease-out; }
+
+    property <float> screen-zoom-opacity: (root.revealing && !root.no-zoom) ? 0.0 : 1.0;
+    animate screen-zoom-opacity { delay: 100ms; duration: 180ms; easing: ease-out; }
+
+    property <float> fade-opacity: (root.revealing && root.no-zoom) ? 0.0 : 1.0;
+    animate fade-opacity { duration: 150ms; easing: ease-out; }
+
+    property <float> zoom-progress: target-scale > 1.01
+        ? clamp((zoom-scale - 1.0) / (target-scale - 1.0), 0.0, 1.0)
+        : 0.0;
+    property <length> cur-w: base-w * zoom-scale;
+    property <length> cur-h: base-h * zoom-scale;
+    // Start centered visually on outer monitor box, converge toward cutout center as zoom expands
+    property <length> anchor-y: root.height * 0.5 - base-h * (0.5 - cutout-cy) * (1.0 - zoom-progress);
+
+    crt-rig := Rectangle {
+        x: root.width * 0.5 - cur-w * cutout-cx;
+        y: anchor-y - cur-h * cutout-cy;
+        width: cur-w;
+        height: cur-h;
+        opacity: root.no-zoom ? root.fade-opacity : root.zoom-opacity;
+        background: transparent;
+
+        // Layer 1: Dark CRT screen backing aligned behind the transparent cutout
+        screen-back := Rectangle {
+            x: parent.width * (cutout-x - 0.015);
+            y: parent.height * (cutout-y - 0.015);
+            width: parent.width * (cutout-w + 0.030);
+            height: parent.height * (cutout-h + 0.030);
+            border-radius: parent.height * 0.045;
+            background: #080A0F;
+            opacity: root.no-zoom ? 1.0 : root.screen-zoom-opacity;
+            clip: true;
+
+            // Subtle Reely radial phosphor bloom inside tube
+            Rectangle {
+                width: parent.width * 1.15;
+                height: parent.height * 1.15;
+                x: (parent.width - self.width) * 0.5;
+                y: (parent.height - self.height) * 0.5;
+                background: root.error-state
+                    ? @radial-gradient(circle, #D42A4946 0%, #3E1D4B24 46%, #080A0F00 76%)
+                    : @radial-gradient(circle, #A8183430 0%, #3E1D4B22 44%, #4895EF16 64%, #080A0F00 82%);
+            }
+
+            // Centered Reely reel + minimal telemetry readout
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                alignment: LayoutAlignment.center;
+                padding-left: parent.width * 0.08;
+                padding-right: parent.width * 0.08;
+                spacing: parent.height * 0.05;
+
+                HorizontalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Image {
+                        width: min(screen-back.width, screen-back.height) * 0.42;
+                        height: self.width;
+                        source: @image-url("../assets/cass_spool.png");
+                        image-fit: contain;
+                        transform-rotation: (root.no-zoom || root.revealing || root.error-state)
+                            ? 0deg
+                            : Math.mod(animation-tick() / 3600ms, 1.0) * -360deg;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: parent.height * 0.018;
+
+                    Text {
+                        text: root.status-text;
+                        color: root.error-state ? #FF6B8B : #E2E8F0;
+                        font-family: "monospace";
+                        font-size: max(10px, screen-back.height * 0.068);
+                        font-weight: 700;
+                        letter-spacing: 1.2px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.detail-text;
+                        color: root.error-state ? #FCA5A5 : #5BC0EBCC;
+                        font-family: "monospace";
+                        font-size: max(8px, screen-back.height * 0.042);
+                        font-weight: 600;
+                        letter-spacing: 0.8px;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        // Layer 2: Alpha-decontaminated CRT monitor plastic bezel on top
+        Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            source: @image-url("assets/crt_bezel.png");
+            image-fit: fill;
+        }
+    }
+}

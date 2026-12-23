@@ -1,0 +1,1997 @@
+// Unified Data & Archival Workspace:
+// 1. Text & Data (Two-Way FSK Block-Packing)
+// 2. Bulk Files (All Formats & Images Archiver)
+// 3. Video Archival (10-Stage Crusher & Image Format Converter)
+// 4. Decode WAV (Restore Files from Tape Audio)
+// 5. Export File (Playable WAV Exporter)
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { DataArchivalState, InfoState } from "state.slint";
+import { TutorialAnchor } from "tutorial_anchor.slint";
+
+component RailLabel inherits Text {
+    color: Theme.text-muted;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+    horizontal-alignment: center;
+}
+
+component RailFadeTick inherits Rectangle {
+    height: 5px;
+    background: transparent;
+
+    Rectangle {
+        width: 28px;
+        height: 1px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: @linear-gradient(90deg, #3A3F5400 0%, #3A3F54AA 50%, #3A3F5400 100%);
+    }
+}
+
+component RailTile inherits Rectangle {
+    in property <string> code;
+    in property <string> sub;
+    in property <bool> active: false;
+    in property <bool> accent-blue: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: compact ? 42px : 52px;
+    border-radius: 6px;
+    background: active ? Theme.active-tile-bg : (ta.has-hover ? #1B1D2890 : transparent);
+    border-width: active ? 1px : 0px;
+    border-color: Theme.refract-border;
+
+    animate background { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        alignment: LayoutAlignment.center;
+        spacing: 1px;
+        Text {
+            text: root.code;
+            color: active ? #FFFFFF : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            font-family: "monospace";
+            font-size: 11px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.sub;
+            color: active ? (accent-blue ? Theme.cd-glint-b : Theme.text-primary) : Theme.text-muted;
+            font-size: 8.5px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component ToggleChip inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+
+    height: 42px;
+    border-radius: 6px;
+    background: checked ? #2A121C99 : (ta.has-hover ? #1B1D2899 : #0B0C1085);
+    border-width: 1px;
+    border-color: checked ? Theme.crimson-hover : Theme.border-hairline;
+
+    animate background { duration: 120ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                background: checked ? Theme.crimson-hover : #0B0C10B0;
+                border-width: 1px;
+                border-color: checked ? Theme.cd-glint-b : Theme.border-hairline;
+
+                if checked: Text {
+                    text: "✓";
+                    color: #FFFFFF;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: checked ? Theme.text-primary : Theme.text-secondary;
+            font-size: 11.5px;
+            font-weight: checked ? 600 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component SelectorRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> interactive: true;
+    callback pressed(length, length, length);
+
+    height: 36px;
+    border-radius: 6px;
+    background: ta.has-hover ? #1B1D289E : #0B0C1085;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            preferred-width: 0px;
+            text: root.value;
+            color: Theme.text-primary;
+            font-family: "monospace";
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Text {
+            text: "▾";
+            color: Theme.cd-glint-mid;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        enabled: root.interactive;
+        clicked => { root.pressed(root.absolute-position.x, root.absolute-position.y + root.height, root.width); }
+    }
+}
+
+component StepperCell inherits Rectangle {
+    in property <string> label;
+    in property <string> val;
+    in property <color> accent: Theme.cd-glint-b;
+    callback dec();
+    callback inc();
+
+    height: 48px;
+    border-radius: 6px;
+    background: #0B0C1085;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 2px;
+
+            Text {
+                text: root.label;
+                color: Theme.text-muted;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 0.7px;
+                overflow: elide;
+            }
+            Text {
+                text: root.val;
+                color: root.accent;
+                font-family: "monospace";
+                font-size: 11.5px;
+                font-weight: 700;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            HorizontalLayout {
+                spacing: 4px;
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: dec-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: dec-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        text: "−";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    dec-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.dec(); }
+                    }
+                }
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: inc-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: inc-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        text: "+";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    inc-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.inc(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component InputWell inherits Rectangle {
+    in property <string> label: "";
+    in property <string> placeholder: "";
+    in-out property <string> text;
+
+    height: label != "" ? 48px : 36px;
+    border-radius: 6px;
+    background: #0B0C1085;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.cd-glint-b : Theme.border-hairline;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: label != "" ? 5px : 6px;
+        padding-bottom: label != "" ? 5px : 6px;
+        alignment: LayoutAlignment.center;
+        spacing: 2px;
+
+        if root.label != "": Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 0.7px;
+            overflow: elide;
+        }
+
+        Rectangle {
+            height: 22px;
+            background: transparent;
+            clip: true;
+
+            if inp.text == "" && root.placeholder != "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-family: "monospace";
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                color: Theme.text-primary;
+                font-family: "monospace";
+                font-size: 11.5px;
+                vertical-alignment: center;
+                single-line: true;
+            }
+        }
+    }
+}
+
+component ActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-cyan: false;
+    callback clicked();
+
+    preferred-width: 0px;
+    height: 36px;
+    border-radius: 6px;
+    background: primary
+        ? (ta.has-hover
+            ? @linear-gradient(90deg, #D42A497A 0%, #3E1D4B44 68%, #14151D26 100%)
+            : @linear-gradient(90deg, #A818345E 0%, #3E1D4B34 68%, #14151D18 100%))
+        : (accent-cyan
+            ? (ta.has-hover ? #16324DCC : #10243899)
+            : (ta.has-hover ? #1B1D28CC : #0B0C1085));
+    border-width: 1px;
+    border-color: primary
+        ? Theme.refract-border
+        : (accent-cyan
+            ? (ta.has-hover ? Theme.cd-glint-b : Theme.cd-glint-mid)
+            : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline));
+
+    animate border-color { duration: 110ms; }
+
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.label;
+        color: primary ? #FFFFFF : (accent-cyan ? Theme.cd-glint-b : Theme.text-primary);
+        font-size: 11.5px;
+        font-weight: primary ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 5px;
+    background: ta.has-hover ? #2A121CCC : (selected ? #1F2433CC : transparent);
+
+    animate background { duration: 100ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            text: root.label;
+            color: selected ? Theme.cd-glint-b : Theme.text-primary;
+            font-size: 11.5px;
+            font-weight: selected ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if selected: Text {
+            text: "✓";
+            color: Theme.cd-glint-b;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data & Archival Workspace
+// ---------------------------------------------------------------------------
+
+export component DataArchivalWorkspace inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    property <length> pad: 16px;
+    property <length> pds-w: 78px;
+    property <bool> compact-pds: root.height < 680px;
+    property <length> pds-h: max(pds-col.preferred-height + 8px, min(root.height - 64px, 340px));
+
+    // Floating dropdown popover state
+    property <string> pop: "";
+    property <length> pop-x: 0px;
+    property <length> pop-y: 0px;
+    property <length> pop-w: 300px;
+
+    function toggle-dd(key: string, ax: length, ay: length, w: length) {
+        if (root.pop == key) {
+            root.pop = "";
+        } else {
+            root.pop = key;
+            root.pop-x = ax - root.absolute-position.x;
+            root.pop-y = ay - root.absolute-position.y;
+            root.pop-w = w;
+        }
+    }
+
+    // 0. Seam-free crimson top-left bloom + subtle CD-blue optical tail
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A8183454 0%,
+            #D42A4930 25%,
+            #3E1D4B22 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.05;
+        x: parent.width * 0.62 - tail-d * 0.5;
+        y: parent.height * 0.46 - tail-d * 0.5;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF20 0%,
+            #5BC0EB14 28%,
+            #3E1D4B0C 50%,
+            #0B0C1000 72%
+        );
+    }
+
+    // 1. Merged zero-gap shell: Left PDS rail + Primary Display
+    shell := Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: max(420px, parent.width - root.pad * 2);
+        height: max(360px, parent.height - root.pad * 2);
+        background: transparent;
+
+        // 1a. PDS rail fill
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.pds-w;
+            height: min(root.pds-h, parent.height);
+            border-top-left-radius: 11px;
+            border-bottom-left-radius: 11px;
+            background: #171923CC;
+
+            TutorialAnchor {
+                anchor-id: "da_mode_rail";
+            }
+        }
+
+        // 1b. Concave 12x12 fillet joining rail bottom into display flank
+        if parent.height > root.pds-h + 14px: Path {
+            x: root.pds-w - 12px;
+            y: root.pds-h;
+            width: 12px;
+            height: 12px;
+            viewbox-width: 12.0;
+            viewbox-height: 12.0;
+            fill: #171923CC;
+
+            MoveTo { x: 0.0; y: 0.0; }
+            CubicTo {
+                control-1-x: 6.6;
+                control-1-y: 0.0;
+                control-2-x: 12.0;
+                control-2-y: 5.4;
+                x: 12.0;
+                y: 12.0;
+            }
+            LineTo { x: 12.0; y: 0.0; }
+            Close { }
+        }
+
+        // 1c. Primary Display smoked-glass pane
+        Rectangle {
+            x: root.pds-w;
+            y: 0px;
+            width: parent.width - root.pds-w;
+            height: parent.height;
+            border-top-right-radius: 11px;
+            border-bottom-right-radius: 11px;
+            border-bottom-left-radius: parent.height > root.pds-h + 14px ? 11px : 0px;
+            background: #14151D99;
+        }
+
+        // 1d. Top-left refracted 1px rim
+        Path {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: min(root.pds-h, parent.height);
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            stroke-width: 1px;
+            stroke: @linear-gradient(135deg, #D42A49EE 0%, #3E1D4B88 45%, #5BC0EB00 100%);
+            fill: transparent;
+
+            MoveTo { x: 0.5; y: max(40.0, parent.height / 1px - 8.0); }
+            LineTo { x: 0.5; y: 11.5; }
+            QuadraticTo {
+                control-x: 0.5;
+                control-y: 0.5;
+                x: 11.5;
+                y: 0.5;
+            }
+            LineTo { x: max(12.5, parent.width / 1px - 10.0); y: 0.5; }
+        }
+
+        // 1e. Right display rim fade
+        Rectangle {
+            x: parent.width - 1px;
+            y: 10px;
+            width: 1px;
+            height: max(60px, parent.height - 24px);
+            background: @linear-gradient(180deg, #5BC0EB88 0%, #3E1D4B44 58%, #0B0C1000 100%);
+        }
+
+        // 2. Content
+        HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 0px;
+
+            // ---------------- LEFT PDS RAIL (5 MODES) ----------------
+            pds-col := VerticalLayout {
+                width: root.pds-w;
+                padding-left: 7px;
+                padding-right: 7px;
+                padding-top: root.compact-pds ? 8px : 10px;
+                padding-bottom: root.compact-pds ? 8px : 12px;
+                spacing: root.compact-pds ? 2px : 3px;
+                alignment: LayoutAlignment.start;
+
+                RailLabel { text: "MODES"; }
+
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "TEXT";
+                    sub: "Data";
+                    active: DataArchivalState.active-tab == "text_data";
+                    clicked => {
+                        root.pop = "";
+                        DataArchivalState.select-tab("text_data");
+                    }
+                }
+                RailFadeTick { }
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "BULK";
+                    sub: "Files";
+                    active: DataArchivalState.active-tab == "bulk_files";
+                    clicked => {
+                        root.pop = "";
+                        DataArchivalState.select-tab("bulk_files");
+                    }
+                }
+                RailFadeTick { }
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "VID";
+                    sub: "Crush";
+                    active: DataArchivalState.active-tab == "video_archival";
+                    clicked => {
+                        root.pop = "";
+                        DataArchivalState.select-tab("video_archival");
+                    }
+                }
+                RailFadeTick { }
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "DEC";
+                    sub: "WAV";
+                    accent-blue: true;
+                    active: DataArchivalState.active-tab == "decode_wav";
+                    clicked => {
+                        root.pop = "";
+                        DataArchivalState.select-tab("decode_wav");
+                    }
+                }
+                RailFadeTick { }
+                RailTile {
+                    compact: root.compact-pds;
+                    code: "EXP";
+                    sub: "Play";
+                    accent-blue: true;
+                    active: DataArchivalState.active-tab == "export_file";
+                    clicked => {
+                        root.pop = "";
+                        DataArchivalState.select-tab("export_file");
+                    }
+                }
+            }
+
+            // ---------------- PRIMARY DISPLAY WORKSPACE ----------------
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 16px;
+                spacing: 12px;
+
+                // Context header + mode pill
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: DataArchivalState.active-tab == "text_data"
+                            ? "DATA & ARCHIVAL  ·  TEXT & DATA (TWO-WAY FSK)"
+                            : (DataArchivalState.active-tab == "bulk_files"
+                                ? "DATA & ARCHIVAL  ·  BULK FILES ARCHIVER"
+                                : (DataArchivalState.active-tab == "video_archival"
+                                    ? "DATA & ARCHIVAL  ·  VIDEO ARCHIVAL & IMAGE CONVERTER"
+                                    : (DataArchivalState.active-tab == "decode_wav"
+                                        ? "DATA & ARCHIVAL  ·  DECODE WAV"
+                                        : "DATA & ARCHIVAL  ·  EXPORT FILE")));
+                        color: Theme.text-secondary;
+                        font-family: "monospace";
+                        font-size: 11px;
+                        font-weight: 700;
+                        letter-spacing: 0.9px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        width: 148px;
+                        height: 22px;
+                        border-radius: 5px;
+                        background: #14151DD8;
+                        border-width: 1px;
+                        border-color: Theme.refract-border;
+
+                        Text {
+                            text: DataArchivalState.active-tab == "text_data"
+                                ? "FSK BLOCK-PACKING"
+                                : (DataArchivalState.active-tab == "bulk_files"
+                                    ? "KCS BULK ARCHIVER"
+                                    : (DataArchivalState.active-tab == "video_archival"
+                                        ? "10-STAGE CRUSHER"
+                                        : (DataArchivalState.active-tab == "decode_wav"
+                                            ? "CRC32 · SHA-256"
+                                            : "PLAYABLE .WAV")));
+                            color: Theme.cd-glint-b;
+                            font-family: "monospace";
+                            font-size: 9.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    da-help-btn := Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 5px;
+                        background: root.pop == "help_da" ? #2A121CCC : (da-help-ta.has-hover ? #1B1D28CC : #0B0C1085);
+                        border-width: 1px;
+                        border-color: root.pop == "help_da" ? Theme.cd-glint-mid : (da-help-ta.has-hover ? Theme.cd-glint-a : Theme.border-hairline);
+
+                        da-help-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.toggle-dd("help_da", da-help-btn.absolute-position.x, da-help-btn.absolute-position.y + da-help-btn.height, 300px);
+                            }
+                        }
+
+                        Text {
+                            text: "?";
+                            color: root.pop == "help_da" ? Theme.cd-glint-b : Theme.text-secondary;
+                            font-size: 11px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Scrollable body
+                ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        spacing: 12px;
+                        alignment: LayoutAlignment.start;
+                        padding-right: 6px;
+
+                        // ============ TAB 1: TEXT & DATA ============
+                        if DataArchivalState.active-tab == "text_data": VerticalLayout {
+                            spacing: 12px;
+
+                            // Source text + metadata
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                TutorialAnchor {
+                                    anchor-id: "da_text_editor";
+                                }
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "TEXT / MARKDOWN SOURCE & BLOCK SIZE";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        InputWell {
+                                            horizontal-stretch: 1;
+                                            label: "DOC NAME";
+                                            placeholder: "offline_notes.txt";
+                                            text <=> DataArchivalState.doc-name;
+                                        }
+                                        StepperCell {
+                                            width: 190px;
+                                            label: "BLOCK SIZE (BYTES)";
+                                            val: DataArchivalState.block-size + " B";
+                                            dec => { DataArchivalState.block-size = max(64, DataArchivalState.block-size - 64); }
+                                            inc => { DataArchivalState.block-size = min(2048, DataArchivalState.block-size + 64); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 86px;
+                                        border-radius: 6px;
+                                        background: #0B0C1085;
+                                        border-width: 1px;
+                                        border-color: txt-src-inp.has-focus ? Theme.cd-glint-b : Theme.border-hairline;
+                                        clip: true;
+
+                                        if txt-src-inp.text == "": Text {
+                                            x: 10px;
+                                            y: 8px;
+                                            width: parent.width - 20px;
+                                            text: "Enter plain UTF-8 text or notes to encode into modular FSK WAV blocks...";
+                                            color: Theme.text-muted;
+                                            font-family: "monospace";
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+
+                                        txt-src-inp := TextInput {
+                                            x: 10px;
+                                            y: 8px;
+                                            width: parent.width - 20px;
+                                            height: parent.height - 16px;
+                                            text <=> DataArchivalState.text-input-body;
+                                            color: Theme.text-primary;
+                                            font-family: "monospace";
+                                            font-size: 11.5px;
+                                            single-line: false;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // .txt/.md file & Modulated WAV selectors + actions
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                TutorialAnchor {
+                                    anchor-id: "da_action_row";
+                                }
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "FILE & MODULATED WAV SELECTORS";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        SelectorRow {
+                                            horizontal-stretch: 1;
+                                            label: ".txt/.md File";
+                                            value: DataArchivalState.text-file-source;
+                                            pressed(ax, ay, w) => { root.toggle-dd("dd_txt_file", ax, ay, w); }
+                                        }
+                                        SelectorRow {
+                                            horizontal-stretch: 1;
+                                            label: "Modulated WAV";
+                                            value: DataArchivalState.text-wav-source;
+                                            pressed(ax, ay, w) => { root.toggle-dd("dd_txt_wav", ax, ay, w); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            primary: true;
+                                            label: "Encode Text -> FSK WAV";
+                                            clicked => { DataArchivalState.trigger-action("text_encode_box"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Encode .txt/.md -> WAV";
+                                            clicked => { DataArchivalState.trigger-action("text_encode_file"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: true;
+                                            label: "Decode WAV -> Console";
+                                            clicked => { DataArchivalState.trigger-action("text_decode"); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Import .txt/.md...";
+                                            clicked => { DataArchivalState.trigger-action("text_import"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Export .txt/.md...";
+                                            clicked => { DataArchivalState.trigger-action("text_export"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: true;
+                                            label: "Encode to Disc";
+                                            clicked => { DataArchivalState.trigger-action("text_disc"); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Output console
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "MAIN TEXT CONSOLE";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    Rectangle {
+                                        height: 100px;
+                                        border-radius: 6px;
+                                        background: #07080CE0;
+                                        border-width: 1px;
+                                        border-color: Theme.border-hairline;
+                                        clip: true;
+
+                                        TextInput {
+                                            x: 10px;
+                                            y: 8px;
+                                            width: parent.width - 20px;
+                                            height: parent.height - 16px;
+                                            text: DataArchivalState.text-console-output;
+                                            color: Theme.cd-glint-b;
+                                            font-family: "monospace";
+                                            font-size: 11.5px;
+                                            read-only: true;
+                                            single-line: false;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ============ TAB 2: BULK FILES ============
+                        if DataArchivalState.active-tab == "bulk_files": VerticalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "ALL FORMATS & IMAGES ARCHIVER  ·  SOURCE & BAUD PROFILE";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    Text {
+                                        text: "Select any document, archive, image, video, or retro binary from 'Convert/' or pack the entire folder into a sequential bulk cassette WAV album.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    SelectorRow {
+                                        label: "Source File";
+                                        value: DataArchivalState.bulk-file-count == 0 ? "(No files in 'Convert/')" : DataArchivalState.bulk-source-file;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_bulk_source", ax, ay, w); }
+                                    }
+
+                                    if DataArchivalState.bulk-file-count == 0: Text {
+                                        text: "No files detected in 'Convert/' — click Import Files... to add archival inputs.";
+                                        color: Theme.warn-amber;
+                                        font-family: "monospace";
+                                        font-size: 10.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    SelectorRow {
+                                        label: "Baud Profile";
+                                        value: DataArchivalState.bulk-baud-profile;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_bulk_baud", ax, ay, w); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ToggleChip {
+                                            horizontal-stretch: 1;
+                                            label: "System: Voice Announcement";
+                                            checked <=> DataArchivalState.bulk-voice-announce;
+                                        }
+                                        InputWell {
+                                            horizontal-stretch: 1;
+                                            label: "OUTPUT WAV NAME (OPTIONAL)";
+                                            placeholder: "tape_output.wav";
+                                            text <=> DataArchivalState.bulk-output-wav;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            primary: true;
+                                            label: "Convert Selected File";
+                                            clicked => { DataArchivalState.trigger-action("bulk_convert_one"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Bulk Convert All Files in 'Convert/'";
+                                            clicked => { DataArchivalState.trigger-action("bulk_convert_all"); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Import Files...";
+                                            clicked => { DataArchivalState.trigger-action("bulk_import"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Export Archive WAV...";
+                                            clicked => { DataArchivalState.trigger-action("bulk_export"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: true;
+                                            label: "Encode to Disc";
+                                            clicked => { DataArchivalState.trigger-action("bulk_disc"); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ============ TAB 3: VIDEO ARCHIVAL ============
+                        if DataArchivalState.active-tab == "video_archival": VerticalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "10-STAGE VIDEO CRUSHER & KCS ARCHIVAL";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    Text {
+                                        text: "Videos: 10-Stage progressive incremental pipeline (-50px width, -5 FPS, or both per turn for KCS archival). Images: keep bit-exact format or simplify to compact .jpg.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    SelectorRow {
+                                        label: "Video File in 'Convert/'";
+                                        value: DataArchivalState.crush-video-file;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_crush_video", ax, ay, w); }
+                                    }
+
+                                    Rectangle {
+                                        height: 36px;
+                                        border-radius: 6px;
+                                        background: #0B0C1085;
+                                        border-width: 1px;
+                                        border-color: Theme.border-hairline;
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+
+                                            Text {
+                                                text: "Increments Taken: " + DataArchivalState.crush-increments + "  |  Active Limiter: Infinite (0)";
+                                                color: Theme.cd-glint-b;
+                                                font-family: "monospace";
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: LayoutAlignment.center;
+                                                Rectangle {
+                                                    width: 56px;
+                                                    height: 24px;
+                                                    border-radius: 4px;
+                                                    background: rst-ta.has-hover ? #2A121CCC : #14151DCC;
+                                                    border-width: 1px;
+                                                    border-color: rst-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                                                    Text {
+                                                        text: "Reset";
+                                                        color: Theme.text-secondary;
+                                                        font-size: 10.5px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+
+                                                    rst-ta := TouchArea {
+                                                        width: parent.width;
+                                                        height: parent.height;
+                                                        mouse-cursor: pointer;
+                                                        clicked => { DataArchivalState.trigger-action("crush_reset"); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SelectorRow {
+                                        label: "Target KCS Baud Profile";
+                                        value: DataArchivalState.crush-baud-profile;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_crush_baud", ax, ay, w); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            primary: true;
+                                            label: "Downscale Video (10-Stage Incremental)";
+                                            clicked => { DataArchivalState.trigger-action("crush_downscale"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Convert Video to Monochrome (B&W)";
+                                            clicked => { DataArchivalState.trigger-action("crush_mono"); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "IMAGE FORMAT CONVERTER";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    SelectorRow {
+                                        label: "Image File in 'Convert/'";
+                                        value: DataArchivalState.crush-image-file;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_crush_image", ax, ay, w); }
+                                    }
+
+                                    ActionBtn {
+                                        accent-cyan: true;
+                                        label: "Simplify / Convert Selected Image (.jpg)";
+                                        clicked => { DataArchivalState.trigger-action("crush_image"); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ============ TAB 4: DECODE WAV ============
+                        if DataArchivalState.active-tab == "decode_wav": VerticalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "RESTORE FILES FROM TAPE AUDIO";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    Text {
+                                        text: "Scans modulated recordings in 'Convert/Loop_folder/' or 'Export/', verifies CRC32 & SHA-256 checksums, and extracts files cleanly into 'Formatted/'.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    SelectorRow {
+                                        label: "Modulated WAV";
+                                        value: DataArchivalState.decode-wav-file;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_dec_wav", ax, ay, w); }
+                                    }
+
+                                    SelectorRow {
+                                        label: "Baud Profile";
+                                        value: DataArchivalState.decode-baud-profile;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_dec_baud", ax, ay, w); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            primary: true;
+                                            label: "Demodulate & Restore Files";
+                                            clicked => { DataArchivalState.trigger-action("dec_restore"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            accent-cyan: true;
+                                            label: "Full Disc Swipe (Archive)";
+                                            clicked => { DataArchivalState.trigger-action("dec_swipe"); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Import WAV...";
+                                            clicked => { DataArchivalState.trigger-action("dec_import"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Export Restored File...";
+                                            clicked => { DataArchivalState.trigger-action("dec_export"); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: "INTEGRITY VERIFICATION";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    Text {
+                                        text: DataArchivalState.decode-integrity-note;
+                                        color: Theme.cd-glint-b;
+                                        font-family: "monospace";
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // ============ TAB 5: EXPORT FILE ============
+                        if DataArchivalState.active-tab == "export_file": VerticalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "PLAYABLE WAV EXPORTER  ·  SOURCE VAULT RECORDING";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    Text {
+                                        text: "Convert internal `.wav.NBSC_plus.*` vault recordings into standard playable `.wav` files while keeping workspace originals safe.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    SelectorRow {
+                                        label: "Source WAV / Filename";
+                                        value: DataArchivalState.export-source-wav;
+                                        pressed(ax, ay, w) => { root.toggle-dd("dd_exp_source", ax, ay, w); }
+                                    }
+
+                                    Rectangle {
+                                        height: 54px;
+                                        border-radius: 6px;
+                                        background: #07080CE0;
+                                        border-width: 1px;
+                                        border-color: Theme.border-hairline;
+
+                                        VerticalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            alignment: LayoutAlignment.center;
+                                            spacing: 3px;
+
+                                            Text {
+                                                preferred-width: 0px;
+                                                text: "Export Filename: " + DataArchivalState.export-preview-name;
+                                                color: Theme.cd-glint-b;
+                                                font-family: "monospace";
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                preferred-width: 0px;
+                                                text: "Target Path: " + DataArchivalState.export-dest-dir + "/" + DataArchivalState.export-preview-name;
+                                                color: Theme.text-muted;
+                                                font-family: "monospace";
+                                                font-size: 10.5px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 9px;
+                                background: #14151D99;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: "DESTINATION FOLDER & EXPORT ACTIONS";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        InputWell {
+                                            horizontal-stretch: 1;
+                                            label: "DESTINATION FOLDER";
+                                            placeholder: "~/Downloads";
+                                            text <=> DataArchivalState.export-dest-dir;
+                                        }
+                                        VerticalLayout {
+                                            alignment: LayoutAlignment.center;
+                                            ActionBtn {
+                                                width: 132px;
+                                                label: "Choose Folder...";
+                                                clicked => { DataArchivalState.choose-export-folder(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: LayoutAlignment.center;
+                                            ActionBtn {
+                                                width: 146px;
+                                                label: "Reset ~/Downloads";
+                                                clicked => { DataArchivalState.reset-export-folder(); }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            primary: true;
+                                            label: "Export Playable .wav";
+                                            clicked => { DataArchivalState.trigger-action("exp_playable_wav"); }
+                                        }
+                                        ActionBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Refresh File List";
+                                            clicked => { DataArchivalState.trigger-action("exp_refresh"); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Pinned status footer
+                Rectangle {
+                    height: 42px;
+                    border-radius: 6px;
+                    background: #0B0C1085;
+                    border-width: 1px;
+                    border-color: DataArchivalState.status-is-error ? #F59E0B99 : Theme.border-hairline;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            alignment: LayoutAlignment.center;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: DataArchivalState.status-is-error ? Theme.warn-amber : Theme.led-live;
+                            }
+                        }
+
+                        Text {
+                            preferred-width: 0px;
+                            text: DataArchivalState.status-line;
+                            color: DataArchivalState.status-is-error ? Theme.warn-amber : Theme.text-secondary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Popover Layer (outside-click catcher + static MenuOption dropdowns)
+    if root.pop != "": TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        clicked => { root.pop = ""; }
+    }
+
+    if root.pop == "dd_txt_file": Rectangle {
+        width: clamp(root.pop-w, 260px, 340px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "offline_notes.txt [Formatted/Loop_folder/]";
+                selected: DataArchivalState.text-file-source == "offline_notes.txt [Formatted/Loop_folder/]";
+                clicked => {
+                    DataArchivalState.text-file-source = "offline_notes.txt [Formatted/Loop_folder/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "field_report_v2.md [Formatted/Loop_folder/]";
+                selected: DataArchivalState.text-file-source == "field_report_v2.md [Formatted/Loop_folder/]";
+                clicked => {
+                    DataArchivalState.text-file-source = "field_report_v2.md [Formatted/Loop_folder/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "calibration_log.txt [Convert/]";
+                selected: DataArchivalState.text-file-source == "calibration_log.txt [Convert/]";
+                clicked => {
+                    DataArchivalState.text-file-source = "calibration_log.txt [Convert/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_txt_wav": Rectangle {
+        width: clamp(root.pop-w, 260px, 340px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "fsk_offline_notes_256b.wav [Export/]";
+                selected: DataArchivalState.text-wav-source == "fsk_offline_notes_256b.wav [Export/]";
+                clicked => {
+                    DataArchivalState.text-wav-source = "fsk_offline_notes_256b.wav [Export/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "dcd_text_block_20261212.wav [Loop_folder/]";
+                selected: DataArchivalState.text-wav-source == "dcd_text_block_20261212.wav [Loop_folder/]";
+                clicked => {
+                    DataArchivalState.text-wav-source = "dcd_text_block_20261212.wav [Loop_folder/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "field_log_kc2.wav [Export/]";
+                selected: DataArchivalState.text-wav-source == "field_log_kc2.wav [Export/]";
+                clicked => {
+                    DataArchivalState.text-wav-source = "field_log_kc2.wav [Export/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_bulk_source": Rectangle {
+        width: clamp(root.pop-w, 280px, 380px);
+        height: 4 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "FieldNotes_2026.pdf (412 KB) [Convert/]";
+                selected: DataArchivalState.bulk-source-file == "FieldNotes_2026.pdf (412 KB) [Convert/]";
+                clicked => {
+                    DataArchivalState.bulk-source-file = "FieldNotes_2026.pdf (412 KB) [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Schematic_Bundle.zip (1.1 MB) [Convert/]";
+                selected: DataArchivalState.bulk-source-file == "Schematic_Bundle.zip (1.1 MB) [Convert/]";
+                clicked => {
+                    DataArchivalState.bulk-source-file = "Schematic_Bundle.zip (1.1 MB) [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Backup_Configs.tar.gz (184 KB) [Convert/]";
+                selected: DataArchivalState.bulk-source-file == "Backup_Configs.tar.gz (184 KB) [Convert/]";
+                clicked => {
+                    DataArchivalState.bulk-source-file = "Backup_Configs.tar.gz (184 KB) [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Schematic_Rev4.png (96 KB) [Convert/]";
+                selected: DataArchivalState.bulk-source-file == "Schematic_Rev4.png (96 KB) [Convert/]";
+                clicked => {
+                    DataArchivalState.bulk-source-file = "Schematic_Rev4.png (96 KB) [Convert/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_bulk_baud": Rectangle {
+        width: clamp(root.pop-w, 260px, 340px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Vintage Kansas City (300 Baud)";
+                selected: DataArchivalState.bulk-baud-profile == "Vintage Kansas City (300 Baud)";
+                clicked => {
+                    DataArchivalState.bulk-baud-profile = "Vintage Kansas City (300 Baud)";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Standard Fast KCS (1200 Baud)";
+                selected: DataArchivalState.bulk-baud-profile == "Standard Fast KCS (1200 Baud)";
+                clicked => {
+                    DataArchivalState.bulk-baud-profile = "Standard Fast KCS (1200 Baud)";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Standard Fast (KC2-2400 Baud)";
+                selected: DataArchivalState.bulk-baud-profile == "Standard Fast (KC2-2400 Baud)";
+                clicked => {
+                    DataArchivalState.bulk-baud-profile = "Standard Fast (KC2-2400 Baud)";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_crush_video": Rectangle {
+        width: clamp(root.pop-w, 280px, 380px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Gladiator_Clip_1080p.mp4 [Convert/]";
+                selected: DataArchivalState.crush-video-file == "Gladiator_Clip_1080p.mp4 [Convert/]";
+                clicked => {
+                    DataArchivalState.crush-video-file = "Gladiator_Clip_1080p.mp4 [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "An_American_Tail_Clip.mkv [Convert/]";
+                selected: DataArchivalState.crush-video-file == "An_American_Tail_Clip.mkv [Convert/]";
+                clicked => {
+                    DataArchivalState.crush-video-file = "An_American_Tail_Clip.mkv [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "FieldTest_Camcorder.mp4 [Convert/]";
+                selected: DataArchivalState.crush-video-file == "FieldTest_Camcorder.mp4 [Convert/]";
+                clicked => {
+                    DataArchivalState.crush-video-file = "FieldTest_Camcorder.mp4 [Convert/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_crush_baud": Rectangle {
+        width: clamp(root.pop-w, 260px, 340px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Vintage Kansas City (300 Baud)";
+                selected: DataArchivalState.crush-baud-profile == "Vintage Kansas City (300 Baud)";
+                clicked => {
+                    DataArchivalState.crush-baud-profile = "Vintage Kansas City (300 Baud)";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Standard Fast KCS (1200 Baud)";
+                selected: DataArchivalState.crush-baud-profile == "Standard Fast KCS (1200 Baud)";
+                clicked => {
+                    DataArchivalState.crush-baud-profile = "Standard Fast KCS (1200 Baud)";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Standard Fast (KC2-2400 Baud)";
+                selected: DataArchivalState.crush-baud-profile == "Standard Fast (KC2-2400 Baud)";
+                clicked => {
+                    DataArchivalState.crush-baud-profile = "Standard Fast (KC2-2400 Baud)";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_crush_image": Rectangle {
+        width: clamp(root.pop-w, 280px, 360px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Schematic_Rev4.png [Convert/]";
+                selected: DataArchivalState.crush-image-file == "Schematic_Rev4.png [Convert/]";
+                clicked => {
+                    DataArchivalState.crush-image-file = "Schematic_Rev4.png [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Pioneer_Deck_Wiring.webp [Convert/]";
+                selected: DataArchivalState.crush-image-file == "Pioneer_Deck_Wiring.webp [Convert/]";
+                clicked => {
+                    DataArchivalState.crush-image-file = "Pioneer_Deck_Wiring.webp [Convert/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Archival_Cover_Art.bmp [Convert/]";
+                selected: DataArchivalState.crush-image-file == "Archival_Cover_Art.bmp [Convert/]";
+                clicked => {
+                    DataArchivalState.crush-image-file = "Archival_Cover_Art.bmp [Convert/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_dec_wav": Rectangle {
+        width: clamp(root.pop-w, 280px, 380px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "tape_FieldNotes_2026.wav [Export/]";
+                selected: DataArchivalState.decode-wav-file == "tape_FieldNotes_2026.wav [Export/]";
+                clicked => {
+                    DataArchivalState.decode-wav-file = "tape_FieldNotes_2026.wav [Export/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "dcd_archive_capture_01.wav [Loop_folder/]";
+                selected: DataArchivalState.decode-wav-file == "dcd_archive_capture_01.wav [Loop_folder/]";
+                clicked => {
+                    DataArchivalState.decode-wav-file = "dcd_archive_capture_01.wav [Loop_folder/]";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "bulk_album_20261213.wav [Export/]";
+                selected: DataArchivalState.decode-wav-file == "bulk_album_20261213.wav [Export/]";
+                clicked => {
+                    DataArchivalState.decode-wav-file = "bulk_album_20261213.wav [Export/]";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_dec_baud": Rectangle {
+        width: clamp(root.pop-w, 260px, 340px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Vintage Kansas City (300 Baud)";
+                selected: DataArchivalState.decode-baud-profile == "Vintage Kansas City (300 Baud)";
+                clicked => {
+                    DataArchivalState.decode-baud-profile = "Vintage Kansas City (300 Baud)";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Standard Fast KCS (1200 Baud)";
+                selected: DataArchivalState.decode-baud-profile == "Standard Fast KCS (1200 Baud)";
+                clicked => {
+                    DataArchivalState.decode-baud-profile = "Standard Fast KCS (1200 Baud)";
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Standard Fast (KC2-2400 Baud)";
+                selected: DataArchivalState.decode-baud-profile == "Standard Fast (KC2-2400 Baud)";
+                clicked => {
+                    DataArchivalState.decode-baud-profile = "Standard Fast (KC2-2400 Baud)";
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_exp_source": Rectangle {
+        width: clamp(root.pop-w, 300px, 420px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Gladiator_Clip.wav.NBSC_plus.t2_8.5fps_mono";
+                selected: DataArchivalState.export-source-wav == "Gladiator_Clip.wav.NBSC_plus.t2_8.5fps_mono";
+                clicked => {
+                    DataArchivalState.select-export-source("Gladiator_Clip.wav.NBSC_plus.t2_8.5fps_mono");
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "FieldNotes_Cut.wav.NBSC_plus.t4_15fps_stereo_vbi";
+                selected: DataArchivalState.export-source-wav == "FieldNotes_Cut.wav.NBSC_plus.t4_15fps_stereo_vbi";
+                clicked => {
+                    DataArchivalState.select-export-source("FieldNotes_Cut.wav.NBSC_plus.t4_15fps_stereo_vbi");
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "tape_FieldNotes_2026.wav";
+                selected: DataArchivalState.export-source-wav == "tape_FieldNotes_2026.wav";
+                clicked => {
+                    DataArchivalState.select-export-source("tape_FieldNotes_2026.wav");
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "help_da": Rectangle {
+        width: 320px;
+        height: 138px;
+        x: clamp(root.pop-x - 280px, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 6px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 9px;
+        background: #1B1D28EB;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+
+            Text {
+                text: DataArchivalState.active-tab == "text_data"
+                    ? "FSK Text & Data Block-Packing"
+                    : (DataArchivalState.active-tab == "bulk_files"
+                        ? "KCS Bulk Files Archiver"
+                        : (DataArchivalState.active-tab == "video_archival"
+                            ? "10-Stage Video & Image Crusher"
+                            : (DataArchivalState.active-tab == "decode_wav"
+                                ? "Decode WAV & Integrity Check"
+                                : "Playable Vault WAV Exporter")));
+                color: Theme.cd-glint-b;
+                font-size: 12px;
+                font-weight: 700;
+            }
+
+            Text {
+                text: DataArchivalState.active-tab == "text_data"
+                    ? "Packs UTF-8 notes or .txt/.md documents into modular FSK WAV blocks (default 256 B) with CRC32 framing. Smaller block sizes isolate tape dropouts on worn ferric cassettes."
+                    : (DataArchivalState.active-tab == "bulk_files"
+                        ? "Bundles arbitrary files, archives, and images from 'Convert/' into sequential KCS tape WAV tracks with optional voice header announcements."
+                        : (DataArchivalState.active-tab == "video_archival"
+                            ? "Applies incremental resolution/FPS reductions or image conversion so long footage fits onto ultra-low-bitrate KCS cassette archives."
+                            : (DataArchivalState.active-tab == "decode_wav"
+                                ? "Demodulates tape WAV captures, verifies CRC32 & SHA-256 block checksums, and restores files cleanly into 'Formatted/'."
+                                : "Unwraps internal `.wav.NBSC_plus.*` vault recordings into standard playable `.wav` files while preserving originals.")));
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+                vertical-stretch: 1;
+            }
+
+            HorizontalLayout {
+                alignment: LayoutAlignment.end;
+                Rectangle {
+                    width: 112px;
+                    height: 24px;
+                    border-radius: 5px;
+                    background: da-info-ta.has-hover ? Theme.crimson-hover : Theme.crimson;
+
+                    da-info-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (DataArchivalState.active-tab == "bulk_files") {
+                                InfoState.open-topic("data_archival", "Bulk");
+                            } else if (DataArchivalState.active-tab == "video_archival") {
+                                InfoState.open-topic("data_archival", "10-Stage");
+                            } else if (DataArchivalState.active-tab == "decode_wav") {
+                                InfoState.open-topic("data_archival", "Decode");
+                            } else if (DataArchivalState.active-tab == "export_file") {
+                                InfoState.open-topic("data_archival", "Export");
+                            } else {
+                                InfoState.open-topic("data_archival", "FSK");
+                            }
+                            root.pop = "";
+                        }
+                    }
+
+                    Text {
+                        text: "Read in Info ->";
+                        color: #FFFFFF;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

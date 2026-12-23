@@ -1,0 +1,1515 @@
+// Info — Built-In Documentation Manual, Interactive Reference, Live Deck Inspector & Troubleshooting FAQ
+// Features a merged left chapter sub-navigation rail, live keyword search bar, TIP/WARNING/TECH callouts,
+// two-tier dynamic registered deck inspector, and collapsible Q&A accordions.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    AppState,
+    InfoChapterNav,
+    InfoDeckCard,
+    InfoDocCard,
+    InfoFaqItem,
+    InfoState
+} from "state.slint";
+
+component InfoPillBadge inherits Rectangle {
+    in property <string> label;
+    in property <color> fg: Theme.text-secondary;
+    in property <color> bg: #0B0C10B8;
+    in property <color> border-col: Theme.border-hairline;
+
+    height: 19px;
+    width: lbl.preferred-width + 12px;
+    border-radius: 4px;
+    background: bg;
+    border-width: 1px;
+    border-color: border-col;
+
+    lbl := Text {
+        text: root.label;
+        color: root.fg;
+        font-family: "monospace";
+        font-size: 8.5px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component InfoSmallBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> accent-blue: false;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    width: txt.preferred-width + 18px;
+    border-radius: 5px;
+    background: active
+        ? Theme.active-pill-bg
+        : (accent-blue
+            ? (ta.has-hover ? #16324DDD : #102438AA)
+            : (ta.has-hover ? #1F2230EE : #161822CC));
+    border-width: 1px;
+    border-color: active
+        ? Theme.refract-border
+        : (accent-blue
+            ? (ta.has-hover ? Theme.cd-glint-b : #5BC0EB77)
+            : (ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline));
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    txt := Text {
+        text: root.label;
+        color: active
+            ? #FFFFFF
+            : (accent-blue ? Theme.cd-glint-b : (ta.has-hover ? #FFFFFF : Theme.text-secondary));
+        font-size: 10.5px;
+        font-weight: (active || accent-blue) ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component InfoChapterTile inherits Rectangle {
+    in property <InfoChapterNav> item;
+    in property <bool> active: false;
+    in property <bool> searching: false;
+    callback clicked();
+
+    height: AppState.compact-density ? 36px : 42px;
+    border-radius: 6px;
+    opacity: (searching && !item.has-matches && !active) ? 0.48 : 1.0;
+    background: active
+        ? Theme.active-pill-bg
+        : (ta.has-hover ? #1B1D28A8 : transparent);
+    border-width: active ? 1px : (ta.has-hover ? 1px : 0px);
+    border-color: active ? Theme.refract-border : Theme.border-hairline;
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 7px;
+
+        // Chapter number badge
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 22px;
+                height: 20px;
+                border-radius: 4px;
+                background: active
+                    ? #FFFFFF20
+                    : (item.is-live ? #0E261EC8 : #0B0C10A8);
+                border-width: 1px;
+                border-color: active
+                    ? #FFFFFF38
+                    : (item.is-live ? #2ECC7177 : Theme.border-hairline);
+
+                Text {
+                    text: item.num-code;
+                    color: active
+                        ? #FFFFFF
+                        : (item.is-live ? Theme.led-live : Theme.text-muted);
+                    font-family: "monospace";
+                    font-size: 9px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            preferred-width: 0px;
+            text: item.title;
+            color: active
+                ? #FFFFFF
+                : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            font-size: 11px;
+            font-weight: active ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if !searching && item.is-live: VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 34px;
+                height: 16px;
+                border-radius: 3px;
+                background: #0D291EE0;
+                border-width: 1px;
+                border-color: #2ECC7177;
+
+                Text {
+                    text: "LIVE";
+                    color: Theme.led-live;
+                    font-family: "monospace";
+                    font-size: 8px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        if searching && item.match-count > 0: VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 20px;
+                height: 17px;
+                border-radius: 4px;
+                background: #132A42E8;
+                border-width: 1px;
+                border-color: Theme.cd-glint-mid;
+
+                Text {
+                    text: item.match-count;
+                    color: Theme.cd-glint-b;
+                    font-family: "monospace";
+                    font-size: 8.5px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component InfoCalloutBox inherits Rectangle {
+    in property <string> kind: "tip"; // "tip" | "warning" | "tech"
+    in property <string> title: "";
+    in property <string> body: "";
+
+    property <color> bar-col: kind == "warning"
+        ? #F59E0B
+        : (kind == "tech" ? #94A3B8 : Theme.cd-glint-mid);
+    property <color> bg-col: kind == "warning"
+        ? #281908CC
+        : (kind == "tech" ? #141824D4 : #0E2235C8);
+    property <color> stroke-col: kind == "warning"
+        ? #F59E0B77
+        : (kind == "tech" ? #64748B66 : #5BC0EB66);
+    property <color> title-col: kind == "warning"
+        ? #FBBF24
+        : (kind == "tech" ? #CBD5E1 : Theme.cd-glint-b);
+
+    height: inner-lay.preferred-height;
+    border-radius: 7px;
+    background: bg-col;
+    border-width: 1px;
+    border-color: stroke-col;
+    clip: true;
+
+    // Left accent stripe
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 3px;
+        height: parent.height;
+        background: root.bar-col;
+    }
+
+    inner-lay := VerticalLayout {
+        padding-left: 13px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 3px;
+
+        if root.title != "": Text {
+            text: root.title;
+            color: root.title-col;
+            font-family: "monospace";
+            font-size: 9.5px;
+            font-weight: 700;
+            letter-spacing: 0.4px;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: root.body;
+            color: Theme.text-primary;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component InfoBulletRow inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 8px;
+
+    VerticalLayout {
+        width: 10px;
+        padding-top: 5px;
+        alignment: LayoutAlignment.start;
+
+        Rectangle {
+            width: 5px;
+            height: 5px;
+            x: 2px;
+            border-radius: 2.5px;
+            background: Theme.crimson-hover;
+        }
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.text;
+        color: Theme.text-secondary;
+        font-size: 11.5px;
+        wrap: word-wrap;
+    }
+}
+
+component DocSectionCard inherits Rectangle {
+    in property <InfoDocCard> card;
+    in property <bool> show-chapter-origin: false;
+    callback open-chapter(string);
+
+    height: col.preferred-height;
+    border-radius: 9px;
+    background: #14151DC8;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    col := VerticalLayout {
+        padding: AppState.compact-density ? 12px : 15px;
+        spacing: AppState.compact-density ? 7px : 9px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            VerticalLayout {
+                alignment: LayoutAlignment.center;
+                InfoPillBadge {
+                    label: card.tag;
+                    fg: Theme.cd-glint-b;
+                    bg: #102234CC;
+                    border-col: #5BC0EB55;
+                }
+            }
+
+            if root.show-chapter-origin: VerticalLayout {
+                alignment: LayoutAlignment.center;
+                InfoSmallBtn {
+                    label: card.chapter-title + " ▸";
+                    clicked => { root.open-chapter(card.chapter-id); }
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        Text {
+            text: card.heading;
+            color: Theme.text-primary;
+            font-size: 13.5px;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: card.lead;
+            color: Theme.text-primary;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+
+        if card.bullet-1 != "" || card.bullet-2 != "" || card.bullet-3 != "" || card.bullet-4 != "" || card.bullet-5 != "": VerticalLayout {
+            padding-left: 2px;
+            spacing: 5px;
+
+            if card.bullet-1 != "": InfoBulletRow { text: card.bullet-1; }
+            if card.bullet-2 != "": InfoBulletRow { text: card.bullet-2; }
+            if card.bullet-3 != "": InfoBulletRow { text: card.bullet-3; }
+            if card.bullet-4 != "": InfoBulletRow { text: card.bullet-4; }
+            if card.bullet-5 != "": InfoBulletRow { text: card.bullet-5; }
+        }
+
+        if card.callout-kind != "": InfoCalloutBox {
+            kind: card.callout-kind;
+            title: card.callout-title;
+            body: card.callout-body;
+        }
+    }
+}
+
+component DeckSummaryTile inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-col: Theme.text-primary;
+
+    height: 46px;
+    border-radius: 6px;
+    background: #0B0C10A8;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: LayoutAlignment.center;
+        spacing: 2px;
+
+        Text {
+            preferred-width: 0px;
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 8.5px;
+            font-weight: 700;
+            letter-spacing: 0.6px;
+            overflow: elide;
+        }
+
+        Text {
+            preferred-width: 0px;
+            text: root.value;
+            color: root.value-col;
+            font-family: "monospace";
+            font-size: 11px;
+            font-weight: 700;
+            overflow: elide;
+        }
+    }
+}
+
+component TelemetrySpecRow inherits Rectangle {
+    in property <string> metric;
+    in property <string> value;
+    in property <string> explanation;
+
+    height: max(38px, row.preferred-height);
+    border-radius: 5px;
+    background: #0B0C1098;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 10px;
+
+        Text {
+            width: 158px;
+            text: root.metric;
+            color: Theme.text-primary;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            Rectangle {
+                width: 154px;
+                height: 22px;
+                border-radius: 4px;
+                background: #141724DD;
+                border-width: 1px;
+                border-color: #5BC0EB44;
+
+                Text {
+                    x: 6px;
+                    width: parent.width - 12px;
+                    height: parent.height;
+                    text: root.value;
+                    color: Theme.cd-glint-b;
+                    font-family: "monospace";
+                    font-size: 10px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Text {
+            preferred-width: 0px;
+            horizontal-stretch: 1;
+            text: root.explanation;
+            color: Theme.text-secondary;
+            font-size: 10.5px;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component LiveDeckInspectorCard inherits Rectangle {
+    in property <InfoDeckCard> deck;
+    callback toggle-expand();
+    callback toggle-telemetry();
+    callback make-active();
+    callback open-calibration();
+
+    property <color> health-col: deck.health-tier == "good"
+        ? Theme.led-live
+        : (deck.health-tier == "blue"
+            ? Theme.cd-glint-b
+            : (deck.health-tier == "warn" ? Theme.warn-amber : Theme.text-muted));
+
+    height: col.preferred-height;
+    border-radius: 9px;
+    background: deck.is-active ? #171522DC : #14151DC4;
+    border-width: 1px;
+    border-color: deck.is-active
+        ? Theme.refract-border
+        : (deck.is-playback-target ? Theme.cd-glint-mid : Theme.border-hairline);
+
+    col := VerticalLayout {
+        padding: AppState.compact-density ? 11px : 13px;
+        spacing: deck.expanded ? 10px : 0px;
+
+        // Card Header Row
+        HorizontalLayout {
+            spacing: 10px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 28px;
+                background: transparent;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        preferred-width: 0px;
+                        text: (deck.expanded ? "▾  " : "▸  ") + deck.name;
+                        color: hdr-ta.has-hover ? #FFFFFF : Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    VerticalLayout {
+                        alignment: LayoutAlignment.center;
+                        InfoPillBadge {
+                            label: deck.status-badge;
+                            fg: root.health-col;
+                            bg: deck.is-active ? #10261CE8 : #0B0C10C8;
+                            border-col: root.health-col;
+                        }
+                    }
+
+                    Text {
+                        preferred-width: 0px;
+                        text: deck.ceiling-summary + "  ·  " + deck.bias-summary;
+                        color: Theme.text-muted;
+                        font-family: "monospace";
+                        font-size: 10px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+
+                hdr-ta := TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-expand(); }
+                }
+            }
+
+            if !deck.is-active: VerticalLayout {
+                alignment: LayoutAlignment.center;
+                InfoSmallBtn {
+                    accent-blue: true;
+                    label: "Set Active";
+                    clicked => { root.make-active(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: LayoutAlignment.center;
+                InfoSmallBtn {
+                    label: "Calibrate ▸";
+                    clicked => { root.open-calibration(); }
+                }
+            }
+        }
+
+        // Expanded Body: Tier 1 (Plain-English Summary) + Tier 2 (Collapsible Deep Telemetry)
+        if deck.expanded: VerticalLayout {
+            spacing: 9px;
+
+            // Tier 1: Plain-English Profile Summary
+            Rectangle {
+                height: tier1-col.preferred-height;
+                border-radius: 7px;
+                background: #0D0F17CC;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                tier1-col := VerticalLayout {
+                    padding: 11px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            alignment: LayoutAlignment.center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: root.health-col;
+                            }
+                        }
+
+                        Text {
+                            preferred-width: 0px;
+                            text: "PLAIN-ENGLISH PROFILE SUMMARY";
+                            color: root.health-col;
+                            font-family: "monospace";
+                            font-size: 9px;
+                            font-weight: 700;
+                            letter-spacing: 0.7px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+
+                    Text {
+                        text: deck.health-headline;
+                        color: Theme.text-primary;
+                        font-size: 12px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: deck.plain-narrative;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        DeckSummaryTile {
+                            preferred-width: 0px;
+                            horizontal-stretch: 1;
+                            label: "TAPE BIAS & EQ";
+                            value: deck.bias-summary;
+                            value-col: Theme.cd-glint-b;
+                        }
+                        DeckSummaryTile {
+                            preferred-width: 0px;
+                            horizontal-stretch: 1;
+                            label: "PASSBAND CEILING";
+                            value: deck.ceiling-summary;
+                            value-col: root.health-col;
+                        }
+                        DeckSummaryTile {
+                            preferred-width: 0px;
+                            horizontal-stretch: 1;
+                            label: "CALIBRATION AGE & EXPIRY";
+                            value: deck.age-expiry-summary;
+                            value-col: deck.expired ? Theme.warn-amber : Theme.text-primary;
+                        }
+                    }
+                }
+            }
+
+            // Tier 2: Collapsible "Deep Telemetry / Big-Brain Specs" Drawer
+            Rectangle {
+                height: tier2-col.preferred-height;
+                border-radius: 7px;
+                background: #10121BE0;
+                border-width: 1px;
+                border-color: deck.deep-telemetry-open ? #5BC0EB66 : Theme.border-hairline;
+
+                tier2-col := VerticalLayout {
+                    padding: 10px;
+                    spacing: deck.deep-telemetry-open ? 6px : 0px;
+
+                    Rectangle {
+                        height: 22px;
+                        background: transparent;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: (deck.deep-telemetry-open ? "▾  " : "▸  ") + "Deep Telemetry / Big-Brain Specs";
+                                color: tel-ta.has-hover ? #FFFFFF : Theme.cd-glint-b;
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Text {
+                                text: deck.deep-telemetry-open ? "Hide 9 Raw Engineering Metrics" : "Show 9 Raw Engineering Metrics";
+                                color: Theme.text-muted;
+                                font-family: "monospace";
+                                font-size: 9.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        tel-ta := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-telemetry(); }
+                        }
+                    }
+
+                    if deck.deep-telemetry-open: VerticalLayout {
+                        spacing: 5px;
+
+                        TelemetrySpecRow {
+                            metric: "Capstan Speed & Drift %";
+                            value: deck.tel-capstan;
+                            explanation: "Motor speed ratio vs. standard 4.76 cm/s; Reely resamples drift automatically on decode.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "Wow & Flutter";
+                            value: deck.tel-wow;
+                            explanation: "Short-term roller/belt pitch wobble (WRMS); lower figures keep NBSC+ vertical edges straight.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "Raw Noise Floor (dBFS)";
+                            value: deck.tel-noise;
+                            explanation: "Unmodulated quiet-tape hiss measured during the 4-part sweep's blank silence window.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "Signal-to-Noise (SNR)";
+                            value: deck.tel-snr;
+                            explanation: "Dynamic range above tape hiss floor; higher SNR supports denser FSK & stereo NBSC+.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "TBC Window";
+                            value: deck.tel-tbc;
+                            explanation: "Time-Base Corrector jitter buffer locking horizontal scanline and modem sync porches.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "TX Output Gain";
+                            value: deck.tel-tx-gain;
+                            explanation: "Calibrated PC Line-Out trim preventing magnetic head over-saturation while recording.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "DCD Squelch Threshold";
+                            value: deck.tel-squelch;
+                            explanation: "Carrier detection gate arming Auto-Encode Watch without false-triggering on tape hiss.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "Mains Hum HPF";
+                            value: deck.tel-hpf;
+                            explanation: "High-pass filter removing 50/60 Hz AC transformer hum and low-end head-bump resonance.";
+                        }
+                        TelemetrySpecRow {
+                            metric: "PipeWire / wpctl Gain";
+                            value: deck.tel-wpctl;
+                            explanation: "Host Sink (Line-Out) and Source (Line-In) level snapshot recorded at calibration time.";
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component FaqAccordionCard inherits Rectangle {
+    in property <InfoFaqItem> item;
+    in property <bool> show-chapter-origin: false;
+    callback toggled();
+    callback open-chapter(string);
+
+    height: col.preferred-height;
+    border-radius: 8px;
+    background: item.expanded ? #171926D8 : #14151DC0;
+    border-width: 1px;
+    border-color: item.expanded ? Theme.refract-border : (q-ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline);
+
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    col := VerticalLayout {
+        padding: AppState.compact-density ? 10px : 12px;
+        spacing: item.expanded ? 8px : 0px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: max(24px, q-row.preferred-height);
+                background: transparent;
+
+                q-row := HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        preferred-width: 0px;
+                        text: (item.expanded ? "▾  " : "▸  ") + item.question;
+                        color: q-ta.has-hover ? #FFFFFF : Theme.text-primary;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        alignment: LayoutAlignment.center;
+                        InfoPillBadge {
+                            label: item.category-tag;
+                            fg: Theme.cd-glint-b;
+                            bg: #0E1D2EC8;
+                            border-col: #5BC0EB44;
+                        }
+                    }
+                }
+
+                q-ta := TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    mouse-cursor: pointer;
+                    clicked => { root.toggled(); }
+                }
+            }
+
+            if root.show-chapter-origin: VerticalLayout {
+                alignment: LayoutAlignment.center;
+                InfoSmallBtn {
+                    label: item.chapter-title + " ▸";
+                    clicked => { root.open-chapter(item.chapter-id); }
+                }
+            }
+        }
+
+        if item.expanded: VerticalLayout {
+            padding-left: 16px;
+            spacing: 7px;
+
+            Text {
+                text: item.answer;
+                color: Theme.text-secondary;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+
+            if item.callout-kind != "": InfoCalloutBox {
+                kind: item.callout-kind;
+                title: item.callout-kind == "warning"
+                    ? "WARNING"
+                    : (item.callout-kind == "tech" ? "TECH NOTE" : "QUICK TIP");
+                body: item.callout-text;
+            }
+        }
+    }
+}
+
+export component InfoWorkspace inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    property <length> pad: AppState.compact-density ? 8px : 12px;
+    property <length> rail-w: 214px;
+
+    // Two-layer seam-free radial aurora (Crimson top-left bloom + Optical CD-Blue tail)
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A818345C 0%,
+            #D42A4932 25%,
+            #3E1D4B22 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.15;
+        x: parent.width * 0.54 - tail-d * 0.35;
+        y: parent.height * 0.48 - tail-d * 0.42;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF22 0%,
+            #5BC0EB12 32%,
+            #3E1D4B0C 56%,
+            #0B0C1000 75%
+        );
+    }
+
+    // Merged zero-gap shell: Left Chapter Sub-Navigation Rail + Primary Manual Pane
+    shell := Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: max(480px, parent.width - root.pad * 2);
+        height: max(360px, parent.height - root.pad * 2);
+        background: transparent;
+
+        // Left Sub-Navigation Rail Smoked-Glass Surface
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.rail-w;
+            height: parent.height;
+            border-top-left-radius: 11px;
+            border-bottom-left-radius: 11px;
+            background: #171923CC;
+        }
+
+        // Vertical hairline divider between rail and manual pane
+        Rectangle {
+            x: root.rail-w - 1px;
+            y: 10px;
+            width: 1px;
+            height: max(40px, parent.height - 20px);
+            background: Theme.border-hairline;
+        }
+
+        // Primary Display Smoked-Glass Surface
+        Rectangle {
+            x: root.rail-w;
+            y: 0px;
+            width: parent.width - root.rail-w;
+            height: parent.height;
+            border-top-right-radius: 11px;
+            border-bottom-right-radius: 11px;
+            background: #14151D99;
+        }
+
+        // Top-left refracted 1px rim (matching Video Studio / Data & Archival)
+        Path {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            stroke-width: 1px;
+            stroke: @linear-gradient(135deg, #D42A49EE 0%, #3E1D4B88 45%, #5BC0EB00 100%);
+            fill: transparent;
+
+            MoveTo { x: 0.5; y: max(40.0, parent.height / 1px - 12.0); }
+            LineTo { x: 0.5; y: 11.5; }
+            QuadraticTo {
+                control-x: 0.5;
+                control-y: 0.5;
+                x: 11.5;
+                y: 0.5;
+            }
+            LineTo { x: max(12.5, parent.width / 1px - 12.0); y: 0.5; }
+        }
+
+        // Right display rim fade
+        Rectangle {
+            x: parent.width - 1px;
+            y: 10px;
+            width: 1px;
+            height: max(60px, parent.height - 24px);
+            background: @linear-gradient(180deg, #5BC0EB88 0%, #3E1D4B44 58%, #0B0C1000 100%);
+        }
+
+        // Foreground Two-Column Layout
+        HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: 0px;
+
+            // ---------------- LEFT CHAPTER SUB-NAVIGATION RAIL ----------------
+            VerticalLayout {
+                width: root.rail-w;
+                padding-top: 12px;
+                padding-bottom: 10px;
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+
+                    Text {
+                        text: "MANUAL CHAPTERS";
+                        color: Theme.text-muted;
+                        font-size: 9px;
+                        font-weight: 700;
+                        letter-spacing: 1.0px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    Text {
+                        text: InfoState.chapters.length;
+                        color: Theme.cd-glint-mid;
+                        font-family: "monospace";
+                        font-size: 9px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        spacing: AppState.compact-density ? 3px : 4px;
+                        alignment: LayoutAlignment.start;
+
+                        for ch in InfoState.chapters: InfoChapterTile {
+                            item: ch;
+                            active: !InfoState.search-active && InfoState.active-chapter == ch.id;
+                            searching: InfoState.search-active;
+                            clicked => {
+                                InfoState.select-chapter(ch.id);
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-hairline; }
+
+                // Compact live deck indicator footer in rail
+                Rectangle {
+                    height: 36px;
+                    border-radius: 6px;
+                    background: #0B0C1098;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+
+                    rail-dk-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { InfoState.select-chapter("deck_info"); }
+                    }
+
+                    VerticalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        alignment: LayoutAlignment.center;
+                        spacing: 1px;
+
+                        Text {
+                            text: "REGISTERED DECKS: " + InfoState.deck-count;
+                            color: rail-dk-ta.has-hover ? Theme.cd-glint-b : Theme.led-live;
+                            font-family: "monospace";
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: InfoState.active-deck-banner;
+                            color: Theme.text-secondary;
+                            font-size: 9.5px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            // ---------------- RIGHT DOCUMENTATION & LIVE INSPECTOR PANE ----------------
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0px;
+
+                // Top Pinned Search & Quick-Topic Filter Bar
+                Rectangle {
+                    height: search-bar-col.preferred-height;
+                    background: #0E1017B8;
+                    border-top-right-radius: 11px;
+
+                    search-bar-col := VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 11px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            // Recessed Search Input Well
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: 7px;
+                                background: #090A0EE6;
+                                border-width: 1px;
+                                border-color: (search-input.has-focus || InfoState.search-active)
+                                    ? Theme.cd-glint-mid
+                                    : Theme.border-hairline;
+
+                                animate border-color { duration: AppState.reduced-motion ? 0ms : 120ms; }
+
+                                HorizontalLayout {
+                                    padding-left: 11px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "⌕";
+                                        color: (search-input.has-focus || InfoState.search-active)
+                                            ? Theme.cd-glint-b
+                                            : Theme.text-muted;
+                                        font-size: 14px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        background: transparent;
+                                        clip: true;
+
+                                        if search-input.text == "": Text {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: "Search guides, deck telemetry & FAQ (e.g. clipping, bias, NBSC, SID, DCD, Developer Mode)...";
+                                            color: Theme.text-muted;
+                                            font-size: 11.5px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        search-input := TextInput {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text <=> InfoState.search-query;
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            single-line: true;
+                                            edited => {
+                                                InfoState.update-search(self.text);
+                                            }
+                                            accepted => {
+                                                InfoState.commit-search(self.text);
+                                            }
+                                        }
+                                    }
+
+                                    if InfoState.search-query != "": VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        InfoSmallBtn {
+                                            label: "Clear ×";
+                                            clicked => {
+                                                InfoState.clear-search();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Quick Jump Keyword Chips
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: LayoutAlignment.start;
+
+                            Text {
+                                text: "QUICK TOPICS:";
+                                color: Theme.text-muted;
+                                font-family: "monospace";
+                                font-size: 9px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            for kw in ["clipping", "bias", "NBSC", "SID", "DCD", "Developer Mode"]: InfoSmallBtn {
+                                label: kw;
+                                active: InfoState.search-query == kw;
+                                clicked => {
+                                    if InfoState.search-query == kw {
+                                        InfoState.clear-search();
+                                    } else {
+                                        InfoState.apply-search-chip(kw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        x: 0px;
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.border-hairline;
+                    }
+                }
+
+                // Main Scrollable Chapter / Search Content
+                ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        padding: AppState.compact-density ? 13px : 16px;
+                        spacing: AppState.compact-density ? 10px : 12px;
+                        alignment: LayoutAlignment.start;
+
+                        // A. Search Results Summary Banner (when searching)
+                        if InfoState.search-active: Rectangle {
+                            height: srch-hdr.preferred-height;
+                            border-radius: 9px;
+                            background: @linear-gradient(90deg, #102438D0 0%, #191526C8 65%, #14151DC8 100%);
+                            border-width: 1px;
+                            border-color: Theme.cd-glint-mid;
+
+                            srch-hdr := HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "SEARCH & FILTER RESULTS";
+                                        color: Theme.cd-glint-b;
+                                        font-family: "monospace";
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                    }
+
+                                    Text {
+                                        preferred-width: 0px;
+                                        text: InfoState.search-summary;
+                                        color: Theme.text-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    InfoSmallBtn {
+                                        accent-blue: true;
+                                        label: "Exit Search";
+                                        clicked => { InfoState.clear-search(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // A2. Zero-Match Empty State Card (when searching returns 0 hits)
+                        if InfoState.search-active && InfoState.search-total-matches == 0: Rectangle {
+                            height: 86px;
+                            border-radius: 9px;
+                            background: #14151DC8;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "No manual sections, deck specs, or FAQs matched your query.";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    spacing: 8px;
+
+                                    InfoSmallBtn {
+                                        accent-blue: true;
+                                        label: "Clear Search & Return to Chapters";
+                                        clicked => { InfoState.clear-search(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // B. Chapter Hero Card (when browsing normally)
+                        if !InfoState.search-active: Rectangle {
+                            height: hero-lay.preferred-height;
+                            border-radius: 9px;
+                            background: @linear-gradient(90deg, #27111CD8 0%, #191424CC 58%, #14151DC8 100%);
+                            border-width: 1px;
+                            border-color: Theme.refract-border;
+
+                            hero-lay := HorizontalLayout {
+                                padding: AppState.compact-density ? 12px : 15px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        InfoPillBadge {
+                                            label: "CHAPTER " + InfoState.chapter-num;
+                                            fg: #FFFFFF;
+                                            bg: #A8183488;
+                                            border-col: Theme.crimson-hover;
+                                        }
+
+                                        InfoPillBadge {
+                                            label: InfoState.chapter-badge;
+                                            fg: InfoState.active-chapter == "deck_info" ? Theme.led-live : Theme.cd-glint-b;
+                                            bg: #0B0C10C8;
+                                            border-col: InfoState.active-chapter == "deck_info" ? #2ECC7177 : #5BC0EB66;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: InfoState.chapter-title;
+                                        color: Theme.text-primary;
+                                        font-size: 16px;
+                                        font-weight: 800;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: InfoState.chapter-subtitle;
+                                        color: Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                if InfoState.chapter-workspace-id != "": VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    InfoSmallBtn {
+                                        accent-blue: true;
+                                        label: InfoState.chapter-workspace-label + " ▸";
+                                        clicked => {
+                                            InfoState.jump-to-workspace(InfoState.chapter-workspace-id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // C. Documentation Cards
+                        for card in InfoState.visible-cards: DocSectionCard {
+                            card: card;
+                            show-chapter-origin: InfoState.search-active;
+                            open-chapter(cid) => {
+                                InfoState.select-chapter(cid);
+                            }
+                        }
+
+                        // D. Dynamic Live Registered Deck Profile Cards ("Info on Your Deck" + matching search queries)
+                        if InfoState.show-deck-section: VerticalLayout {
+                            spacing: 9px;
+
+                            Rectangle {
+                                height: 42px;
+                                border-radius: 8px;
+                                background: #0E181AD8;
+                                border-width: 1px;
+                                border-color: #2ECC7166;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        Rectangle {
+                                            width: 8px;
+                                            height: 8px;
+                                            border-radius: 4px;
+                                            background: Theme.led-live;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "REGISTERED DECK PROFILES (" + InfoState.deck-count + ")";
+                                        color: Theme.led-live;
+                                        font-family: "monospace";
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        preferred-width: 0px;
+                                        text: InfoState.deck-mode-summary;
+                                        color: Theme.text-secondary;
+                                        font-family: "monospace";
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: right;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            if InfoState.visible-decks.length == 0: Rectangle {
+                                height: 64px;
+                                border-radius: 8px;
+                                background: #14151DC4;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "No tape deck profiles currently registered — create or calibrate one in Calibration.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            for dk in InfoState.visible-decks: LiveDeckInspectorCard {
+                                deck: dk;
+                                toggle-expand => {
+                                    InfoState.toggle-deck-card(dk.name);
+                                }
+                                toggle-telemetry => {
+                                    InfoState.toggle-deck-telemetry(dk.name);
+                                }
+                                make-active => {
+                                    InfoState.activate-deck(dk.name);
+                                }
+                                open-calibration => {
+                                    InfoState.jump-to-workspace("calibration");
+                                }
+                            }
+                        }
+
+                        // E. Collapsible Q&A / Troubleshooting FAQ Accordions
+                        if InfoState.visible-faqs.length > 0: VerticalLayout {
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                padding-top: 4px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: InfoState.search-active
+                                        ? "MATCHING Q&A & TROUBLESHOOTING FAQ"
+                                        : "CHAPTER Q&A & TROUBLESHOOTING FAQ";
+                                    color: Theme.text-muted;
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.8px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                InfoSmallBtn {
+                                    label: "Expand All Q&A";
+                                    clicked => { InfoState.set-all-faqs(true); }
+                                }
+                                InfoSmallBtn {
+                                    label: "Collapse All";
+                                    clicked => { InfoState.set-all-faqs(false); }
+                                }
+                            }
+
+                            for faq in InfoState.visible-faqs: FaqAccordionCard {
+                                item: faq;
+                                show-chapter-origin: InfoState.search-active;
+                                toggled => { InfoState.toggle-faq(faq.id); }
+                                open-chapter(cid) => { InfoState.select-chapter(cid); }
+                            }
+                        }
+                    }
+                }
+
+                // Bottom Pinned Status Line
+                Rectangle {
+                    height: 28px;
+                    background: #0C0D14EC;
+                    border-bottom-right-radius: 11px;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 1px;
+                        background: Theme.border-hairline;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            alignment: LayoutAlignment.center;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: InfoState.search-active ? Theme.cd-glint-b : Theme.led-live;
+                            }
+                        }
+
+                        Text {
+                            preferred-width: 0px;
+                            text: InfoState.status-line;
+                            color: Theme.text-secondary;
+                            font-size: 10.5px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

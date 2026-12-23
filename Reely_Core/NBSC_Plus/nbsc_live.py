@@ -1254,6 +1254,50 @@ def _spp_weights(spp: int) -> List[float]:
     return [w * inv for w in raw]
 
 
+def _normalize_lock_mode(mode: Optional[str]) -> str:
+    low = str(mode or "hard").strip().lower()
+    if low in ("soft", "force", "hard"):
+        return low
+    return "hard"
+
+
+def default_fallback_nbsc_header(
+    width: int = 160,
+    height: int = 120,
+    fps: float = 8.5,
+    channels: int = 1,
+    color: bool = True,
+    movie_mode: bool = False,
+    hs_samples: int = 10,
+    porch_samples: int = 6,
+    vs_samples: Optional[int] = None,
+) -> NBSCStreamHeader:
+    """Build a sane fallback `NBSCStreamHeader` for sync-only Soft Lock or unverified Force Monitor."""
+    w = max(32, min(384, int(width)))
+    h = max(24, min(320, int(height)))
+    f = max(0.5, min(60.0, float(fps)))
+    ch = 2 if int(channels) >= 2 else 1
+    interlace = 1 if f <= 4.0 else 2
+    vs_eff = int(vs_samples) if vs_samples is not None else (192 if f < 10.0 else 96)
+    return NBSCStreamHeader(
+        width=w,
+        height=h,
+        fps=f,
+        interlace=interlace,
+        channels=ch,
+        color=bool(color),
+        chroma_div=4,
+        embed_vitc=bool(f <= 4.0),
+        spp_y=1,
+        spp_c=1,
+        hs_samples=max(4, int(hs_samples)),
+        porch_samples=max(2, int(porch_samples)),
+        vs_samples=max(32, vs_eff),
+        n_tiles=1,
+        movie_mode=bool(movie_mode),
+    )
+
+
 class _NBSCChannelTracker:
     """Tracks V-Sync -> H-Sync -> TBC MAC scanlines across one streaming channel."""
 
@@ -1269,6 +1313,7 @@ class _NBSCChannelTracker:
         np_mod: Optional[Any] = None,
         compensation: Optional[Any] = None,
         tbc_tier: str = "tier2_frac_phase",
+        allow_continuous_freewheel: bool = False,
     ) -> None:
         self.header = header
         self.geom = geom
@@ -1317,6 +1362,8 @@ class _NBSCChannelTracker:
 
         self._locked_vsync: bool = False
         self._signal_lost: bool = False
+        self.allow_continuous_freewheel: bool = bool(allow_continuous_freewheel)
+        self.last_field_had_sync: bool = False
         self._pending_vs: Optional[Tuple[int, int]] = None
         self._last_vs_c: int = 0
         self._last_fi: int = 0
@@ -1331,6 +1378,11 @@ class _NBSCChannelTracker:
         self._ewma_ring_k: List[Optional[float]] = [None, None, None]
         self._ewma_step_taps: Optional[Tuple[float, ...]] = None
         self.sync_p = [-0.92] * (header.hs_samples // 2) + [0.92] * (header.hs_samples - header.hs_samples // 2)
+
+    def set_allow_continuous_freewheel(self, enabled: bool) -> None:
+        self.allow_continuous_freewheel = bool(enabled)
+        if self.allow_continuous_freewheel and not self._eof:
+            self._signal_lost = False
 
     def feed(self, samples: Sequence[float]) -> None:
         if not samples or self._signal_lost:
@@ -1460,6 +1512,15 @@ class _NBSCChannelTracker:
                     chosen = (c0, int(vbest[pks[0]]))
                     break
             if chosen is None:
+                if self.allow_continuous_freewheel and not self._eof:
+                    anchor = max(self._origin_abs + (self.vs_len_s // 2), self.start_abs)
+                    self._locked_vsync = True
+                    self._freewheel_count = 1
+                    self._consecutive_locks = 0
+                    self._last_was_freewheel = True
+                    self.last_field_had_sync = False
+                    self._pending_vs = (anchor, 0)
+                    return True
                 if self._eof:
                     self._signal_lost = True
                 return False
@@ -1467,6 +1528,7 @@ class _NBSCChannelTracker:
         self._locked_vsync = True
         self._consecutive_locks = 1
         self._last_was_freewheel = False
+        self.last_field_had_sync = True
         self._pending_vs = chosen
         return True
 
@@ -1487,12 +1549,27 @@ class _NBSCChannelTracker:
             return False
 
         hi_clamped = min(buf_end - 1, hi)
+        expected_fi_early = (self._last_fi + 1) % max(1, self.header.interlace)
         if hi_clamped <= lo:
+            if self.allow_continuous_freewheel and not self._eof:
+                self._freewheel_count = min(self._freewheel_count + 1, 10000)
+                self._consecutive_locks = 0
+                self._last_was_freewheel = True
+                self.last_field_had_sync = False
+                self._pending_vs = (int(round(pred)), expected_fi_early)
+                return True
             self._signal_lost = True
             return False
 
         scores, vmax, vbest, rms_crop = self._score_vsync_slice_with_rms(lo, hi_clamped)
         if not vmax:
+            if self.allow_continuous_freewheel and not self._eof:
+                self._freewheel_count = min(self._freewheel_count + 1, 10000)
+                self._consecutive_locks = 0
+                self._last_was_freewheel = True
+                self.last_field_had_sync = False
+                self._pending_vs = (int(round(pred)), expected_fi_early)
+                return True
             self._signal_lost = True
             return False
 
@@ -1599,6 +1676,7 @@ class _NBSCChannelTracker:
             self._freewheel_count = 0
             self._consecutive_locks += 1
             self._last_was_freewheel = False
+            self.last_field_had_sync = True
             self.est_period = 0.78 * self.est_period + 0.22 * float(local_c - self._last_vs_c)
             self._pending_vs = (local_c, chosen_fi)
             return True
@@ -1608,13 +1686,25 @@ class _NBSCChannelTracker:
         r_hi = min(len(rms_crop), pred_rel + self.vs_len_s + 1)
         local_rms = max(rms_crop[r_lo:r_hi]) if r_hi > r_lo else rms_crop[pred_rel]
         if local_rms < self.rms_floor:
+            if self.allow_continuous_freewheel and not self._eof:
+                self._freewheel_count = min(self._freewheel_count + 1, 10000)
+                self._consecutive_locks = 0
+                self._last_was_freewheel = True
+                self.last_field_had_sync = False
+                self._pending_vs = (int(round(pred)), expected_fi)
+                return True
             self._signal_lost = True
             return False
 
         self._freewheel_count += 1
         self._consecutive_locks = 0
         self._last_was_freewheel = True
+        self.last_field_had_sync = False
         if self._freewheel_count > self.max_freewheel:
+            if self.allow_continuous_freewheel and not self._eof:
+                self._freewheel_count = min(self._freewheel_count, 10000)
+                self._pending_vs = (int(round(pred)), expected_fi)
+                return True
             self._signal_lost = True
             return False
 
@@ -2156,13 +2246,22 @@ class _NBSCChannelTracker:
         is_dead = (valid_ratio < 0.25) or (med_h > 0.5 and h_peak_ref < 0.15 * med_h and valid_ratio < 0.45)
         if is_dead:
             self._bad_field_streak += 1
-            if self._bad_field_streak >= 3 or (self._last_was_freewheel and self._freewheel_count >= 2):
-                self._signal_lost = True
-            return None
-        self._bad_field_streak = 0
-        self._h_peak_hist.append(float(h_peak_ref))
-        if len(self._h_peak_hist) > 48:
-            del self._h_peak_hist[:-24]
+            if self.allow_continuous_freewheel and not self._eof:
+                self._bad_field_streak = min(self._bad_field_streak, 10000)
+                self.last_field_had_sync = False
+                if n_valid == 0 and valid_tile:
+                    for row_v in valid_tile:
+                        for ti in range(len(row_v)):
+                            row_v[ti] = True
+            else:
+                if self._bad_field_streak >= 3 or (self._last_was_freewheel and self._freewheel_count >= 2):
+                    self._signal_lost = True
+                return None
+        else:
+            self._bad_field_streak = 0
+            self._h_peak_hist.append(float(h_peak_ref))
+            if len(self._h_peak_hist) > 48:
+                del self._h_peak_hist[:-24]
 
         drops = n_total - n_valid
         avg_spd = (sum(local_speeds) / len(local_speeds)) if local_speeds else self.speed_init
@@ -2544,6 +2643,8 @@ class NBSCStreamDecoder:
         v2_run_tag: str = "",
         v2_clean_refs_160: Optional[Sequence[Any]] = None,
         v2_throttle_matched_refs_160: Optional[Sequence[Any]] = None,
+        lock_mode: str = "hard",
+        allow_continuous_freewheel: Optional[bool] = None,
     ) -> None:
         self.header = header
         self.geom = header.derived_geometry(sample_rate=sample_rate)
@@ -2554,6 +2655,14 @@ class NBSCStreamDecoder:
         self.tbc_tier = str(tbc_tier or "tier2_frac_phase")
         self._skip_live_split_audio = bool(skip_live_split_audio)
         self.movie_restore_dar = bool(movie_restore_dar)
+        self.lock_mode = _normalize_lock_mode(lock_mode)
+        self._enable_crt_v2 = bool(enable_crt_v2)
+        eff_freewheel = (
+            (self.lock_mode in ("soft", "force"))
+            if allow_continuous_freewheel is None
+            else bool(allow_continuous_freewheel)
+        )
+        eff_crt_v2 = False if self.lock_mode == "force" else self._enable_crt_v2
 
         self._np = _try_import_numpy()
         self.is_movie_mode = bool(getattr(header, "movie_mode", False))
@@ -2581,13 +2690,14 @@ class NBSCStreamDecoder:
                     speed_init=speed_init,
                     start_abs=start_abs,
                     sample_rate=self.sample_rate,
-                    enable_crt=bool(enable_crt_v2),
+                    enable_crt=bool(eff_crt_v2),
                     throttle_cfg=eff_throttle,
                     telemetry=v2_telemetry,
                     scene=v2_scene,
                     run_tag=v2_run_tag,
                     clean_refs_160=v2_clean_refs_160,
                     throttle_matched_refs_160=v2_throttle_matched_refs_160,
+                    allow_continuous_freewheel=eff_freewheel,
                 )
             else:
                 self._v2_decoder = NBSCMovieV2StreamDecoder(
@@ -2595,13 +2705,14 @@ class NBSCStreamDecoder:
                     speed_init=speed_init,
                     start_abs=start_abs,
                     sample_rate=self.sample_rate,
-                    enable_crt=bool(enable_crt_v2),
+                    enable_crt=bool(eff_crt_v2),
                     throttle_cfg=eff_throttle,
                     telemetry=v2_telemetry,
                     scene=v2_scene,
                     run_tag=v2_run_tag,
                     clean_refs_160=v2_clean_refs_160,
                     throttle_matched_refs_160=v2_throttle_matched_refs_160,
+                    allow_continuous_freewheel=eff_freewheel,
                 )
             self.compositor: Any = None
             self.backend = "movie_v2_numpy"
@@ -2665,6 +2776,7 @@ class NBSCStreamDecoder:
                 np_mod=self._np,
                 compensation=compensation,
                 tbc_tier=self.tbc_tier,
+                allow_continuous_freewheel=eff_freewheel,
             )
             for ch_i in range(self.active_channels)
         ]
@@ -2717,8 +2829,35 @@ class NBSCStreamDecoder:
         self.movie_mode_counts = dict(dec.mode_counts)
 
     def set_v2_crt_enabled(self, enabled: bool) -> None:
+        self._enable_crt_v2 = bool(enabled)
         if self._v2_decoder is not None:
-            self._v2_decoder.set_crt_enabled(bool(enabled))
+            self._v2_decoder.set_crt_enabled(False if self.lock_mode == "force" else self._enable_crt_v2)
+
+    def set_lock_mode(self, mode: str) -> None:
+        """Switch decoder lock mode (`hard` | `soft` | `force`) in-place preserving buffers & compositor."""
+        norm = _normalize_lock_mode(mode)
+        self.lock_mode = norm
+        freewheel = norm in ("soft", "force")
+        if self._v2_decoder is not None:
+            if hasattr(self._v2_decoder, "set_allow_continuous_freewheel"):
+                self._v2_decoder.set_allow_continuous_freewheel(freewheel)
+            self._v2_decoder.set_crt_enabled(False if norm == "force" else self._enable_crt_v2)
+        else:
+            for t in self.trackers:
+                t.set_allow_continuous_freewheel(freewheel)
+
+    @property
+    def has_sync_lock(self) -> bool:
+        """True if active tracker(s) locked real V-Sync on the most recent field."""
+        if self._v2_decoder is not None:
+            return bool(getattr(self._v2_decoder, "has_sync_lock", False))
+        return any(
+            t._locked_vsync
+            and t.last_field_had_sync
+            and (not t._last_was_freewheel)
+            and (not t._signal_lost)
+            for t in self.trackers
+        )
 
     def feed_channels(self, ch_floats: Sequence[Sequence[float]]) -> List[NBSCVideoFrame]:
         t0 = time.monotonic()
@@ -3402,6 +3541,8 @@ class NBSCLiveSession:
         initial_muted: bool = False,
         movie_restore_dar: bool = True,
         sample_rate: int = SAMPLE_RATE,
+        lock_mode: str = "hard",
+        fallback_header: Optional[NBSCStreamHeader] = None,
     ) -> None:
         self.session_id = int(session_id)
         self.source_label = str(source_label)
@@ -3419,6 +3560,13 @@ class NBSCLiveSession:
         self.sample_rate = max(8000, int(sample_rate))
         self._v2_crt_enabled: bool = True
         self._audio_player: Optional[Any] = None
+        self._lock_mode: str = _normalize_lock_mode(lock_mode)
+        self._fallback_header: Optional[NBSCStreamHeader] = fallback_header
+        self._last_verified_header: Optional[NBSCStreamHeader] = None
+        self._has_sync_lock: bool = False
+        self._last_force_emit_ts: float = 0.0
+        self._sniff_buf: List[float] = []
+        self._sniff_since_probe: int = 0
 
         self._np = _try_import_numpy()
         self.backend = "numpy" if self._np is not None else "stdlib"
@@ -3563,14 +3711,58 @@ class NBSCLiveSession:
             except Exception:
                 pass
 
+    @property
+    def verified(self) -> bool:
+        return bool(self._verified)
+
+    @property
+    def lock_mode(self) -> str:
+        with self._lock:
+            return self._lock_mode
+
+    @property
+    def has_sync_lock(self) -> bool:
+        with self._lock:
+            return bool(self._has_sync_lock)
+
+    def set_lock_mode(self, mode: str) -> None:
+        """Switch lock mode (`hard` | `soft` | `force`) in-place without clearing decoder buffers."""
+        norm = _normalize_lock_mode(mode)
+        need_enqueue = False
+        prev = "hard"
+        with self._lock:
+            prev = self._lock_mode
+            self._lock_mode = norm
+            dec = self._decoder
+            player = self._audio_player
+            if dec is not None:
+                dec.set_lock_mode(norm)
+            elif norm in ("soft", "force"):
+                need_enqueue = True
+            self._status_text = {
+                "hard": f"Hard Lock active ({self.pilot_hz:.0f} Hz verified)",
+                "soft": "Soft Lock (sync-only freewheel)",
+                "force": "Force Monitor (squelch off / raw CRT decode)",
+            }.get(norm, self._status_text)
+        if player is not None:
+            try:
+                player.set_muted(True if norm == "force" else self._muted)
+            except Exception:
+                pass
+        if need_enqueue:
+            self._enqueue_chunk(("activate_fallback", norm))
+        if norm != prev:
+            self._emit_event("lock_mode_changed", lock_mode=norm, prev_lock_mode=prev, recovered=False)
+
     def set_muted(self, muted: bool) -> None:
         m = bool(muted)
         with self._lock:
             self._muted = m
+            eff_mute = True if self._lock_mode == "force" else m
             player = self._audio_player
         if player is not None:
             try:
-                player.set_muted(m)
+                player.set_muted(eff_mute)
             except Exception:
                 pass
 
@@ -3649,7 +3841,8 @@ class NBSCLiveSession:
                         stop_audio = True
                 elif b_st in ("BUFFERING", "PLAYING", "REBUFFERING", "DRAINING"):
                     self._state = b_st
-            if fr is not None and fr.audio_pcm_48k and self._enable_audio_output and not self._paused:
+            force_muted = self._lock_mode == "force"
+            if fr is not None and fr.audio_pcm_48k and self._enable_audio_output and not self._paused and not force_muted:
                 if self._audio_player is None:
                     try:
                         from Reely_Core.audio.audio_hw import LivePCMPlayer
@@ -3662,6 +3855,11 @@ class NBSCLiveSession:
                     except Exception:
                         self._audio_player = None
                 player_to_push = self._audio_player
+            elif force_muted and self._audio_player is not None:
+                try:
+                    self._audio_player.set_muted(True)
+                except Exception:
+                    pass
         if player_to_push is not None and fr is not None and fr.audio_pcm_48k:
             try:
                 player_to_push.push_pcm16(fr.audio_pcm_48k)
@@ -3720,10 +3918,22 @@ class NBSCLiveSession:
         return self._done_evt.wait(timeout=max(0.0, float(timeout)))
 
     def _push_decoded_frames(self, frames: List[NBSCVideoFrame]) -> None:
+        if not frames:
+            return
         with self._lock:
             buf = self._buffer
             if buf is None:
                 return
+            is_force = self._lock_mode == "force"
+            if is_force:
+                b_state = buf.snapshot_stats().get("state", "BUFFERING")
+                now_m = time.monotonic()
+                # Once playback aperture is open in Force Monitor, cap raw snow pushes to ~10 FPS
+                if b_state != "BUFFERING":
+                    if (now_m - self._last_force_emit_ts) < 0.095:
+                        return
+                    frames = [frames[-1]]
+                self._last_force_emit_ts = now_m
             for fr in frames:
                 buf.push_frame(fr)
                 if self._avg_decode_ms <= 0.0:
@@ -3732,11 +3942,59 @@ class NBSCLiveSession:
                     self._avg_decode_ms = 0.8 * self._avg_decode_ms + 0.2 * fr.decode_ms
                 self._speed_ratio = fr.speed_ratio
 
+    @staticmethod
+    def _header_geometry_matches(a: NBSCStreamHeader, b: NBSCStreamHeader) -> bool:
+        return (
+            int(a.width) == int(b.width)
+            and int(a.height) == int(b.height)
+            and int(a.interlace) == int(b.interlace)
+            and int(a.channels) == int(b.channels)
+            and bool(getattr(a, "movie_mode", False)) == bool(getattr(b, "movie_mode", False))
+            and bool(getattr(a, "is_movie_mode_v2", False)) == bool(getattr(b, "is_movie_mode_v2", False))
+            and int(getattr(a, "movie_v2_transport_mode", 0)) == int(getattr(b, "movie_v2_transport_mode", 0))
+            and int(getattr(a, "aspect_flag", 0)) == int(getattr(b, "aspect_flag", 0))
+        )
+
+    def _sniff_for_n2_recovery(self, sniff_samples: Sequence[float]) -> Optional[Tuple[NBSCStreamHeader, int, float]]:
+        if len(sniff_samples) < int(0.45 * self.sample_rate):
+            return None
+        sp_est, found = _estimate_pilot_speed(sniff_samples, self.sample_rate, speed_hint=self._verifier.speed_hint)
+        hint = max(0.45, min(2.35, sp_est)) if found else self._verifier.speed_hint
+        deltas = (0.0, -0.012, 0.012, -0.025, 0.025)
+        for baud in (VITC_BAUD, LEADER_BAUD):
+            hdr, end_s, spd = _scan_fsk_packets(
+                sniff_samples,
+                self.sample_rate,
+                baud,
+                speed_hint=hint,
+                decimate_2x=True,
+                np_mod=self._np,
+                speed_deltas=deltas,
+            )
+            if hdr is not None:
+                return (hdr, int(end_s), float(spd))
+        return None
+
     def _worker_loop(self) -> None:
         verifier_hist_ch: List[List[float]] = []
         hist_base_sample: int = 0
         max_hist_samples: int = max(self.sample_rate * 6, int((self.verify_timeout_sec + 2.5) * self.sample_rate))
-        self._emit_event("verifying")
+        max_sniff_samples: int = int(2.4 * self.sample_rate)
+        sniff_probe_interval: int = int(0.85 * self.sample_rate)
+        init_mode = self.lock_mode
+        if init_mode in ("soft", "force"):
+            fb_hdr = self._last_verified_header or self._fallback_header or default_fallback_nbsc_header()
+            self._activate_stream(
+                fb_hdr,
+                speed_init=self._verifier.speed_hint,
+                start_abs=0,
+                vitc_recovered=False,
+                verifier_hist_ch=[],
+                hist_base_sample=0,
+                verified=False,
+            )
+        else:
+            self._emit_event("verifying")
         try:
             while not self._abort_evt.is_set():
                 try:
@@ -3746,6 +4004,24 @@ class NBSCLiveSession:
 
                 if kind == "abort":
                     break
+
+                if kind == "activate_fallback":
+                    with self._lock:
+                        dec = self._decoder
+                        cur_mode = self._lock_mode
+                    if dec is None and cur_mode in ("soft", "force"):
+                        fb_hdr = self._last_verified_header or self._fallback_header or default_fallback_nbsc_header()
+                        self._activate_stream(
+                            fb_hdr,
+                            speed_init=self._verifier.speed_hint,
+                            start_abs=0,
+                            vitc_recovered=False,
+                            verifier_hist_ch=verifier_hist_ch,
+                            hist_base_sample=hist_base_sample,
+                            verified=False,
+                        )
+                        verifier_hist_ch.clear()
+                    continue
 
                 if kind == "eof":
                     with self._lock:
@@ -3780,6 +4056,7 @@ class NBSCLiveSession:
                 chunk_len = len(ch_floats[0])
                 with self._lock:
                     dec = self._decoder
+                    cur_mode = self._lock_mode
 
                 if dec is None:
                     while len(verifier_hist_ch) < len(ch_floats):
@@ -3798,17 +4075,96 @@ class NBSCLiveSession:
                         self._activate_verified_stream(verifier_hist_ch, hist_base_sample=hist_base_sample)
                         verifier_hist_ch.clear()
                     elif st == "REJECTED":
-                        with self._lock:
-                            self._state = "REJECTED"
-                            self._verified = False
-                            self._status_text = self._verifier.reject_reason
-                        verifier_hist_ch.clear()
-                        self._emit_event("rejected", reason=self._status_text)
-                        break
+                        if cur_mode in ("soft", "force"):
+                            fb_hdr = self._last_verified_header or self._fallback_header or default_fallback_nbsc_header()
+                            self._activate_stream(
+                                fb_hdr,
+                                speed_init=self._verifier.speed_hint,
+                                start_abs=0,
+                                vitc_recovered=False,
+                                verifier_hist_ch=verifier_hist_ch,
+                                hist_base_sample=hist_base_sample,
+                                verified=False,
+                            )
+                            verifier_hist_ch.clear()
+                        else:
+                            with self._lock:
+                                self._state = "REJECTED"
+                                self._verified = False
+                                self._status_text = self._verifier.reject_reason
+                            verifier_hist_ch.clear()
+                            self._emit_event("rejected", reason=self._status_text)
+                            break
                 else:
                     new_frames = dec.feed_channels(ch_floats)
                     self._push_decoded_frames(new_frames)
-                    if dec.signal_lost and self._state not in ("SIGNAL_LOST", "ABORTED", "COMPLETE"):
+                    with self._lock:
+                        self._has_sync_lock = bool(dec.has_sync_lock)
+                        cur_mode = self._lock_mode
+
+                    if cur_mode in ("soft", "force") and ch_floats and ch_floats[0]:
+                        self._sniff_buf.extend(ch_floats[0])
+                        if len(self._sniff_buf) > max_sniff_samples:
+                            del self._sniff_buf[: len(self._sniff_buf) - max_sniff_samples]
+                        self._sniff_since_probe += chunk_len
+                        if self._sniff_since_probe >= sniff_probe_interval:
+                            self._sniff_since_probe = 0
+                            rec = self._sniff_for_n2_recovery(self._sniff_buf)
+                            if rec is not None:
+                                r_hdr, r_end, r_spd = rec
+                                prev_mode = cur_mode
+                                self._verifier.header = r_hdr
+                                self._verifier.speed_ratio = r_spd
+                                self._verifier.speed_hint = r_spd
+                                self._verifier.vitc_recovered = True
+                                need_rebuild = not self._header_geometry_matches(dec.header, r_hdr)
+                                with self._lock:
+                                    self._last_verified_header = r_hdr
+                                    self._header = r_hdr
+                                    self._verified = True
+                                    self._speed_ratio = r_spd
+                                    self._lock_mode = "hard"
+                                    player = self._audio_player
+                                    if not need_rebuild:
+                                        dec.set_lock_mode("hard")
+                                        self._status_text = f"VERIFIED RECOVERY {r_hdr.summary_label()}"
+                                if need_rebuild:
+                                    tail_slice = [
+                                        self._sniff_buf[min(len(self._sniff_buf), r_end) :]
+                                    ]
+                                    self._activate_stream(
+                                        r_hdr,
+                                        speed_init=r_spd,
+                                        start_abs=0,
+                                        vitc_recovered=True,
+                                        verifier_hist_ch=tail_slice,
+                                        hist_base_sample=0,
+                                        verified=True,
+                                        input_channels_hint=max(1, len(ch_floats)),
+                                    )
+                                if player is not None:
+                                    try:
+                                        player.set_muted(self._muted)
+                                    except Exception:
+                                        pass
+                                self._sniff_buf.clear()
+                                self._emit_event(
+                                    "verified",
+                                    header=r_hdr,
+                                    summary=r_hdr.summary_label(),
+                                    vitc_recovered=True,
+                                    speed_ratio=round(r_spd, 4),
+                                    calibrated=bool(self.compensation and getattr(self.compensation, "active", False)),
+                                )
+                                if prev_mode != "hard":
+                                    self._emit_event(
+                                        "lock_mode_changed",
+                                        lock_mode="hard",
+                                        prev_lock_mode=prev_mode,
+                                        recovered=True,
+                                    )
+
+                    if cur_mode == "hard" and dec.signal_lost and self._state not in ("SIGNAL_LOST", "ABORTED", "COMPLETE"):
                         with self._lock:
                             self._state = "SIGNAL_LOST"
                             self._status_text = "Video sync lost -- awaiting next leader/VITC."
@@ -3830,29 +4186,52 @@ class NBSCLiveSession:
         hdr = self._verifier.header
         if hdr is None:
             return
-        start_abs = max(0, int(self._verifier.data_start_sample) - int(hist_base_sample))
+        self._activate_stream(
+            hdr,
+            speed_init=self._verifier.speed_ratio,
+            start_abs=self._verifier.data_start_sample,
+            vitc_recovered=self._verifier.vitc_recovered,
+            verifier_hist_ch=verifier_hist_ch,
+            hist_base_sample=hist_base_sample,
+            verified=True,
+        )
+
+    def _activate_stream(
+        self,
+        hdr: NBSCStreamHeader,
+        *,
+        speed_init: float,
+        start_abs: int,
+        vitc_recovered: bool,
+        verifier_hist_ch: List[List[float]],
+        hist_base_sample: int = 0,
+        verified: bool = True,
+        input_channels_hint: Optional[int] = None,
+    ) -> None:
+        eff_start = max(0, int(start_abs) - int(hist_base_sample))
         total_avail = len(verifier_hist_ch[0]) if verifier_hist_ch else 0
-        # Keep a 15 ms pre-roll before `data_start_sample` when available so positive tape speed drift never clips Field 0 V-Sync
-        if verifier_hist_ch and start_abs <= total_avail:
-            pre_roll = min(start_abs, int(0.015 * self.sample_rate))
-            slice_from = start_abs - pre_roll
+        if verifier_hist_ch and eff_start <= total_avail:
+            pre_roll = min(eff_start, int(0.015 * self.sample_rate))
+            slice_from = eff_start - pre_roll
             tail_offset = pre_roll
             tail_chs = [ch[slice_from:] for ch in verifier_hist_ch]
         else:
-            tail_offset = max(0, start_abs - total_avail)
-            tail_chs = [ch[min(len(ch), start_abs) :] for ch in verifier_hist_ch] if verifier_hist_ch else [[]]
+            tail_offset = max(0, eff_start - total_avail)
+            tail_chs = [ch[min(len(ch), eff_start) :] for ch in verifier_hist_ch] if verifier_hist_ch else [[]]
 
+        eff_in_ch = max(1, int(input_channels_hint) if input_channels_hint is not None else len(verifier_hist_ch))
         dec = NBSCStreamDecoder(
             header=hdr,
-            speed_init=self._verifier.speed_ratio,
+            speed_init=speed_init,
             start_abs=tail_offset,
-            vitc_recovered=self._verifier.vitc_recovered,
-            input_channels=max(1, len(verifier_hist_ch)),
+            vitc_recovered=vitc_recovered,
+            input_channels=eff_in_ch,
             sample_rate=self.sample_rate,
             compensation=self.compensation,
             movie_restore_dar=self._movie_restore_dar,
             live_mode=True,
             enable_crt_v2=self._v2_crt_enabled,
+            lock_mode=self.lock_mode,
         )
         disp_w, disp_h = hdr.display_size(movie_restore_dar=self._movie_restore_dar)
         buf = NBSCPlaybackBuffer(
@@ -3872,20 +4251,27 @@ class NBSCLiveSession:
             self._header = hdr
             self._decoder = dec
             self._buffer = buf
-            self._verified = True
+            self._verified = bool(verified)
+            if verified:
+                self._last_verified_header = hdr
             self._state = "BUFFERING"
-            self._speed_ratio = self._verifier.speed_ratio
+            self._speed_ratio = float(speed_init)
             cal_tag = " [CAL]" if cal_active else ""
-            self._status_text = f"VERIFIED {hdr.summary_label()}{cal_tag} -- buffering sync ({buf.target_ms:.0f} ms)..."
+            if verified:
+                self._status_text = f"VERIFIED {hdr.summary_label()}{cal_tag} -- buffering sync ({buf.target_ms:.0f} ms)..."
+            else:
+                mode_tag = "FORCE MON" if self._lock_mode == "force" else "SOFT LOCK"
+                self._status_text = f"{mode_tag} {hdr.summary_label()}{cal_tag} -- continuous sync monitor..."
 
-        self._emit_event(
-            "verified",
-            header=hdr,
-            summary=hdr.summary_label(),
-            vitc_recovered=self._verifier.vitc_recovered,
-            speed_ratio=round(self._verifier.speed_ratio, 4),
-            calibrated=cal_active,
-        )
+        if verified:
+            self._emit_event(
+                "verified",
+                header=hdr,
+                summary=hdr.summary_label(),
+                vitc_recovered=vitc_recovered,
+                speed_ratio=round(float(speed_init), 4),
+                calibrated=cal_active,
+            )
         if tail_chs and tail_chs[0]:
             initial_frames = dec.feed_channels(tail_chs)
             self._push_decoded_frames(initial_frames)

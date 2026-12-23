@@ -1,0 +1,251 @@
+import { Theme } from "theme.slint";
+import { AppState, CalibrationState, DashboardState, DataArchivalState, InfoState, MediaStudioState, MusicStudioState, PacketsState, QueueState, RetroSandboxState, SettingsState, SystemState, TapeTransportState, TutorialState } from "state.slint";
+import { AppShell } from "app_shell.slint";
+import { DashboardView } from "dashboard.slint";
+import { SpotlightOverlay } from "spotlight.slint";
+import { TutorialDrawer } from "tutorial_drawer.slint";
+
+export { AppState, CalibrationState, DashboardState, DataArchivalState, InfoState, MediaStudioState, MusicStudioState, PacketsState, QueueState, RetroSandboxState, SettingsState, SystemState, TapeTransportState, TutorialState }
+
+component SimActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> hint: "";
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.elevated : Theme.surface;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.refract-border : Theme.border-hairline;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: Theme.cd-glint-mid;
+            font-size: 10.5px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Reely — Analog Tape & Optical Suite";
+    preferred-width: 1120px;
+    preferred-height: 700px;
+    min-width: 780px;
+    min-height: 520px;
+    maximized: true;
+    background: Theme.obsidian;
+    forward-focus: key-handler;
+    in-out property <bool> handoff-reveal-ready: true;
+
+    property <bool> _snake_on: MediaStudioState.snake-active;
+    changed _snake_on => {
+        if _snake_on {
+            key-handler.focus();
+        }
+    }
+
+    // Trigger active TutorialAnchor re-sync whenever window dimensions change
+    changed width => {
+        if TutorialState.active {
+            TutorialState.sync-seq += 1;
+        }
+    }
+    changed height => {
+        if TutorialState.active {
+            TutorialState.sync-seq += 1;
+        }
+    }
+
+    key-handler := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.F9 && AppState.developer-mode {
+                AppState.sim-popover-open = !AppState.sim-popover-open;
+                return accept;
+            }
+            if ev.text == Key.Escape {
+                if TutorialState.active {
+                    TutorialState.stop();
+                    return accept;
+                }
+                if TutorialState.drawer-open {
+                    TutorialState.drawer-open = false;
+                    return accept;
+                }
+                if AppState.sim-popover-open {
+                    AppState.sim-popover-open = false;
+                    return accept;
+                }
+            }
+            if AppState.active-page == "video_studio"
+                && MediaStudioState.sub-mode == "live"
+                && MediaStudioState.snake-active {
+                if ev.text == Key.UpArrow {
+                    if MediaStudioState.crt-snake-key("UP") { return accept; }
+                } else if ev.text == Key.DownArrow {
+                    if MediaStudioState.crt-snake-key("DOWN") { return accept; }
+                } else if ev.text == Key.LeftArrow {
+                    if MediaStudioState.crt-snake-key("LEFT") { return accept; }
+                } else if ev.text == Key.RightArrow {
+                    if MediaStudioState.crt-snake-key("RIGHT") { return accept; }
+                } else if ev.text == Key.Return {
+                    if MediaStudioState.crt-snake-key("ENTER") { return accept; }
+                } else if ev.text == Key.Escape {
+                    if MediaStudioState.crt-snake-key("ESC") { return accept; }
+                } else if ev.text == " " {
+                    if MediaStudioState.crt-snake-key("SPACE") { return accept; }
+                } else if ev.text == Key.Tab {
+                    if MediaStudioState.crt-snake-key("TAB") { return accept; }
+                } else if ev.text == Key.Backspace {
+                    if MediaStudioState.crt-snake-key("BACKSPACE") { return accept; }
+                } else if ev.text != "" {
+                    if MediaStudioState.crt-snake-key(ev.text) { return accept; }
+                }
+            }
+            reject
+        }
+
+        shell := AppShell {
+            width: parent.width;
+            height: parent.height;
+            opacity: root.handoff-reveal-ready ? 1.0 : 0.0;
+            animate opacity {
+                duration: AppState.reduced-motion ? 0ms : 250ms;
+                easing: ease-out;
+            }
+
+            if AppState.active-page == "dashboard": DashboardView { }
+
+            if AppState.active-page != "dashboard" && AppState.active-page != "data_archival" && AppState.active-page != "video_studio" && AppState.active-page != "media_music" && AppState.active-page != "retro_sandbox" && AppState.active-page != "tape_transport" && AppState.active-page != "calibration" && AppState.active-page != "info" && AppState.active-page != "packets" && AppState.active-page != "system" && AppState.active-page != "settings": Rectangle {
+                background: Theme.obsidian;
+
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 14px;
+                    alignment: LayoutAlignment.start;
+
+                    Rectangle {
+                        height: 112px;
+                        border-radius: 10px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border-hairline;
+
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 6px;
+                            Text {
+                                text: AppState.active-page-title + " — Milestone 0 Placeholder";
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Phase 2 workspace layout will mount here (decoupled from Python Reely_Core). Click the REELY logo or Dashboard in the sidebar to return.";
+                                color: Theme.text-secondary;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Milestone 0 Simulation & Test Harness Popover (F9 or Sim button — Developer Mode only)
+    if AppState.developer-mode && AppState.sim-popover-open: Rectangle {
+        x: parent.width - self.width - 18px;
+        y: 60px;
+        width: 288px;
+        height: 180px;
+        border-radius: 10px;
+        background: Theme.elevated;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                Text {
+                    text: "MILESTONE 0 SIM HARNESS";
+                    color: Theme.cd-glint-b;
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 1.0px;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: cl-ta.has-hover ? Theme.crimson : transparent;
+                    cl-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { AppState.sim-popover-open = false; }
+                    }
+                    Text {
+                        text: "×";
+                        color: Theme.text-secondary;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            SimActionButton {
+                label: QueueState.job-active ? "Clear Active Jobs" : "Toggle Active Job";
+                hint: "3 tickets + peaks";
+                clicked => { QueueState.toggle-mock-jobs(); }
+            }
+
+            SimActionButton {
+                label: "Test Eject (1.5s)";
+                hint: "Header state";
+                clicked => { AppState.trigger-eject(); }
+            }
+
+            SimActionButton {
+                label: "Test Spotlight";
+                hint: "2-step overlay";
+                clicked => {
+                    AppState.sim-popover-open = false;
+                    TutorialState.start-demo();
+                }
+            }
+        }
+    }
+
+    // Slide-over Tutorial Track Selector Drawer
+    TutorialDrawer {
+        width: parent.width;
+        height: parent.height;
+    }
+
+    // 4-Panel Spotlight Overlay (topmost layer)
+    SpotlightOverlay {
+        width: parent.width;
+        height: parent.height;
+    }
+}

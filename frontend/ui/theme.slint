@@ -1,0 +1,67 @@
+// Hardware-inspired matte dark visual design system for Reely.
+// Combines analog cassette warmth with subtle optical polycarbonate refraction.
+
+import { AppState } from "state.slint";
+
+export global Theme {
+    // Base & Surfaces
+    out property <color> obsidian: #0B0C10;
+    out property <color> surface: #14151D;
+    out property <color> elevated: #1B1D28;
+    out property <color> sidebar-bg: #101118;
+    out property <color> border-hairline: AppState.high-contrast-borders ? #4E5876 : #262938;
+
+    // Crimson Brand Anchors
+    out property <color> crimson: #A81834;
+    out property <color> crimson-hover: #D42A49;
+    out property <color> crimson-dim: #3D101B;
+
+    // Optical Refraction Accents (strictly specular highlights / 1px borders)
+    out property <color> plum-bridge: #3E1D4B;
+    out property <color> cd-glint-a: #4895EF;
+    out property <color> cd-glint-mid: #5BC0EB;
+    out property <color> cd-glint-b: #7AD7F0;
+
+    // Status & Telemetry
+    out property <color> led-live: #2ECC71;
+    out property <color> warn-amber: #F39C12;
+
+    // Contextual Next-Step Border Flash (Amber border-only transient cue)
+    out property <color> nudge-border: #F59E0B;
+    out property <color> nudge-glow: #F39C1252;
+
+    // Typography
+    out property <color> text-primary: #F3F4F8;
+    out property <color> text-secondary: #9EA4B8;
+    out property <color> text-muted: AppState.high-contrast-borders ? #8E98B3 : #676D82;
+    out property <string> label-font-family: "";
+
+    // Refracted 1px Border Gradient (Crimson -> Plum Bridge -> CD Specular)
+    out property <brush> refract-border: @linear-gradient(
+        135deg,
+        #A81834 0%,
+        #3E1D4B 52%,
+        #5BC0EB 100%
+    );
+
+    out property <brush> refract-ribbon: @linear-gradient(
+        90deg,
+        #A81834 0%,
+        #3E1D4B 60%,
+        #7AD7F0 100%
+    );
+
+    out property <brush> active-pill-bg: @linear-gradient(
+        90deg,
+        #A8183458 0%,
+        #3E1D4B30 68%,
+        #14151D00 100%
+    );
+
+    out property <brush> active-tile-bg: @linear-gradient(
+        180deg,
+        #A8183458 0%,
+        #3E1D4B2E 75%,
+        #14151D10 100%
+    );
+}

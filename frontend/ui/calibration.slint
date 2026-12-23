@@ -1,0 +1,2223 @@
+// Deck Calibration Workspace — Guided 4-Part Sweep & High-Resolution Frequency Response Display
+// Single/Two-Deck Registry, "? Telemetry" Popover, Bias-First Sweep Workflow, High-Res SVG Curves,
+// and Collapsible Preferences / Offline WAV / Virtual Emulation Tools.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, CalibrationState, InfoState } from "state.slint";
+import { NudgeBorderFlash } from "nudge_highlight.slint";
+import { TutorialAnchor } from "tutorial_anchor.slint";
+
+component CalCard inherits Rectangle {
+    border-radius: 9px;
+    background: #14151DC0;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+}
+
+component CalSegmentBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> accent-blue: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    opacity: enabled ? 1.0 : 0.46;
+    background: active
+        ? (accent-blue
+            ? @linear-gradient(90deg, #4895EF44 0%, #3E1D4B28 75%, #14151D18 100%)
+            : Theme.active-pill-bg)
+        : ((root.enabled && ta.has-hover) ? #1B1D28B8 : #0B0C1080);
+    border-width: 1px;
+    border-color: active
+        ? (accent-blue ? Theme.cd-glint-b : Theme.refract-border)
+        : ((root.enabled && ta.has-hover) ? Theme.cd-glint-mid : Theme.border-hairline);
+
+    animate background { duration: 110ms; }
+    animate border-color { duration: 110ms; }
+
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: active ? #FFFFFF : ((root.enabled && ta.has-hover) ? Theme.text-primary : Theme.text-secondary);
+        font-size: 11.5px;
+        font-weight: active ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component CalActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-blue: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <float> nudge-strength: 0.0;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 6px;
+    opacity: enabled ? 1.0 : 0.46;
+    background: primary
+        ? ((root.enabled && ta.has-hover)
+            ? @linear-gradient(90deg, #D42A4978 0%, #3E1D4B44 68%, #14151D26 100%)
+            : @linear-gradient(90deg, #A8183458 0%, #3E1D4B34 68%, #14151D18 100%))
+        : (accent-blue
+            ? ((root.enabled && ta.has-hover)
+                ? @linear-gradient(90deg, #4895EF66 0%, #3E1D4B38 72%, #14151D24 100%)
+                : @linear-gradient(90deg, #4895EF44 0%, #3E1D4B28 70%, #14151D18 100%))
+            : (danger
+                ? ((root.enabled && ta.has-hover) ? #3D101BE0 : #240B12B0)
+                : ((root.enabled && ta.has-hover) ? #1B1D28E0 : #1B1D28CC)));
+    border-width: 1px;
+    border-color: primary
+        ? Theme.refract-border
+        : (accent-blue
+            ? ((root.enabled && ta.has-hover) ? Theme.cd-glint-b : #5BC0EB99)
+            : (danger
+                ? ((root.enabled && ta.has-hover) ? #F87171 : #A8183470)
+                : ((root.enabled && ta.has-hover) ? Theme.cd-glint-mid : Theme.border-hairline)));
+
+    animate background { duration: 110ms; }
+    animate border-color { duration: 180ms; }
+
+    NudgeBorderFlash {
+        strength: root.nudge-strength;
+        radius: 6px;
+    }
+
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: primary
+            ? #FFFFFF
+            : (accent-blue
+                ? Theme.cd-glint-b
+                : (danger ? #FCA5A5 : Theme.text-primary));
+        font-size: 11.5px;
+        font-weight: (primary || accent-blue) ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component CalDropdownWell inherits Rectangle {
+    in property <string> value;
+    in property <string> badge-text: "";
+    in property <color> badge-color: Theme.led-live;
+    callback pressed(length, length, length);
+
+    min-width: 180px;
+    height: 32px;
+    border-radius: 6px;
+    background: ta.has-hover ? #1B1D28B8 : #0B0C10A6;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.refract-border : Theme.border-hairline;
+
+    animate border-color { duration: 110ms; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 8px;
+
+        Text {
+            text: root.value;
+            color: Theme.text-primary;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if root.badge-text != "": VerticalLayout {
+            alignment: LayoutAlignment.center;
+
+            Rectangle {
+                width: badge-txt.preferred-width + 14px;
+                height: 20px;
+                border-radius: 4px;
+                background: #10131CE0;
+                border-width: 1px;
+                border-color: root.badge-color;
+
+                badge-txt := Text {
+                    height: parent.height;
+                    text: root.badge-text;
+                    color: root.badge-color;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    letter-spacing: 0.4px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: "▾";
+            color: Theme.cd-glint-mid;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => {
+            root.pressed(root.absolute-position.x, root.absolute-position.y + root.height, root.width);
+        }
+    }
+}
+
+component CalHelpBtn inherits Rectangle {
+    in property <string> label: "?  Details";
+    in property <string> tutorial-anchor-id: "";
+    callback clicked();
+
+    height: 22px;
+    width: h-lbl.preferred-width + 16px;
+    border-radius: 11px;
+    background: ta.has-hover ? #1F2638EE : #171A26DD;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.cd-glint-b : #5BC0EB66;
+
+    animate background { duration: 100ms; }
+    animate border-color { duration: 100ms; }
+
+    if root.tutorial-anchor-id != "": TutorialAnchor {
+        anchor-id: root.tutorial-anchor-id;
+    }
+
+    h-lbl := Text {
+        height: parent.height;
+        text: root.label;
+        color: ta.has-hover ? #FFFFFF : Theme.cd-glint-b;
+        font-size: 10px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component CalStepperCell inherits Rectangle {
+    in property <string> label: "Expiry (days)";
+    in-out property <int> value: 30;
+    in property <int> min-val: 1;
+    in property <int> max-val: 365;
+    in property <int> step: 5;
+
+    height: 46px;
+    border-radius: 6px;
+    background: #0B0C1098;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 2px;
+
+            Text {
+                text: root.label;
+                color: Theme.text-muted;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 0.6px;
+                overflow: elide;
+            }
+            Text {
+                text: root.value + " d";
+                color: Theme.cd-glint-b;
+                font-family: "monospace";
+                font-size: 12px;
+                font-weight: 700;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            HorizontalLayout {
+                spacing: 4px;
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: dec-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: dec-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "−";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    dec-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.value = max(root.min-val, root.value - root.step);
+                        }
+                    }
+                }
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 4px;
+                    background: inc-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: inc-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "+";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    inc-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.value = min(root.max-val, root.value + root.step);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component CalInputWell inherits Rectangle {
+    in property <string> label: "";
+    in property <string> placeholder: "";
+    in property <float> nudge-strength: 0.0;
+    in-out property <string> text;
+    callback accepted();
+
+    public function focus-and-select() {
+        inp.focus();
+        inp.select-all();
+    }
+
+    height: label != "" ? 46px : 32px;
+    border-radius: 6px;
+    background: #0B0C10A6;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.cd-glint-b : Theme.border-hairline;
+    animate border-color { duration: 180ms; }
+
+    NudgeBorderFlash {
+        strength: root.nudge-strength;
+        radius: 6px;
+    }
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: label != "" ? 5px : 4px;
+        padding-bottom: label != "" ? 5px : 4px;
+        alignment: LayoutAlignment.center;
+        spacing: 2px;
+
+        if root.label != "": Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 0.6px;
+            overflow: elide;
+        }
+
+        Rectangle {
+            height: 21px;
+            background: transparent;
+            clip: true;
+
+            if inp.text == "" && root.placeholder != "": Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                color: Theme.text-primary;
+                font-size: 12px;
+                vertical-alignment: center;
+                single-line: true;
+                accepted => { root.accepted(); }
+            }
+        }
+    }
+}
+
+component CalToggleChip inherits Rectangle {
+    in property <string> label;
+    in property <string> subtitle: "";
+    in property <bool> checked: false;
+    callback toggled();
+
+    height: 42px;
+    border-radius: 6px;
+    background: checked ? #2A121C99 : (ta.has-hover ? #1B1D2899 : #0B0C1098);
+    border-width: 1px;
+    border-color: checked ? Theme.crimson-hover : Theme.border-hairline;
+
+    animate background { duration: 110ms; }
+    animate border-color { duration: 110ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        // Illuminated pill switch indicator
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+
+            Rectangle {
+                width: 34px;
+                height: 18px;
+                border-radius: 9px;
+                background: checked ? Theme.crimson : #1E2230;
+                border-width: 1px;
+                border-color: checked ? Theme.crimson-hover : Theme.border-hairline;
+
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    x: checked ? parent.width - self.width - 3px : 3px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: checked ? #FFFFFF : Theme.text-secondary;
+                    animate x { duration: 110ms; }
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 1px;
+
+            Text {
+                text: root.label;
+                color: checked ? #FFFFFF : Theme.text-primary;
+                font-size: 11.5px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                color: Theme.text-muted;
+                font-size: 9.5px;
+                overflow: elide;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+component CalMenuOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 5px;
+    background: ta.has-hover ? #2A121CCC : (selected ? #1F2433CC : transparent);
+
+    animate background { duration: 90ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.label;
+            color: selected ? Theme.cd-glint-b : Theme.text-primary;
+            font-size: 11.5px;
+            font-weight: selected ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if selected: Text {
+            text: "✓";
+            color: Theme.cd-glint-b;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component CalTelemetryCell inherits Rectangle {
+    in property <string> label;
+    in property <string> val;
+    in property <color> val-color: Theme.text-primary;
+
+    height: 50px;
+    border-radius: 6px;
+    background: #0B0C10B0;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: LayoutAlignment.center;
+        spacing: 3px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 0.6px;
+            overflow: elide;
+        }
+        Text {
+            text: root.val;
+            color: root.val-color;
+            font-family: "monospace";
+            font-size: 11.5px;
+            font-weight: 700;
+            overflow: elide;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calibration Workspace
+// ---------------------------------------------------------------------------
+
+export component CalibrationWorkspace inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    // Floating dropdown / popover state
+    property <string> open-menu: "";
+    property <length> pop-x: 0px;
+    property <length> pop-y: 0px;
+    property <length> pop-w: 320px;
+    property <bool> dev-mode: AppState.developer-mode;
+    property <bool> has-visible-menu: root.open-menu == "deck_profile"
+        || root.open-menu == "playback_deck"
+        || root.open-menu == "telemetry_pop"
+        || root.open-menu == "legend_pop"
+        || (AppState.developer-mode && (root.open-menu == "offline_wav" || root.open-menu == "virtual_deck"));
+
+    changed dev-mode => {
+        if (!self.dev-mode && (root.open-menu == "offline_wav" || root.open-menu == "virtual_deck")) {
+            root.open-menu = "";
+        }
+    }
+
+    function toggle-dd(key: string, ax: length, ay: length, w: length) {
+        if (root.open-menu == key) {
+            root.open-menu = "";
+        } else {
+            root.open-menu = key;
+            root.pop-x = ax - root.absolute-position.x;
+            root.pop-y = ay - root.absolute-position.y;
+            root.pop-w = w;
+        }
+    }
+
+    // Two-layer seam-free radial aurora (Crimson top-left bloom + Optical CD-Blue tail)
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A8183454 0%,
+            #D42A4930 25%,
+            #3E1D4B22 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.15;
+        x: parent.width * 0.48 - tail-d * 0.35;
+        y: parent.height * 0.50 - tail-d * 0.42;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF22 0%,
+            #5BC0EB12 32%,
+            #3E1D4B0C 56%,
+            #0B0C1000 75%
+        );
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                alignment: LayoutAlignment.start;
+
+                // -----------------------------------------------------------
+                // Card 1: Simplified Deck Profile & Workflow Header
+                // -----------------------------------------------------------
+                CalCard {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        // Workflow Title + Mode Toggle
+                        HorizontalLayout {
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: LayoutAlignment.center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: "Deck Calibration";
+                                    color: Theme.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: "Guided 4-part hardware sweep, bias calibration & deck profile registry";
+                                    color: Theme.text-secondary;
+                                    font-size: 10.5px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+
+                                Rectangle {
+                                    width: clamp(root.width * 0.44, 300px, 396px);
+                                    height: 34px;
+                                    border-radius: 7px;
+                                    background: #0B0C1098;
+                                    border-width: 1px;
+                                    border-color: Theme.border-hairline;
+
+                                    HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 4px;
+
+                                        CalSegmentBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Single Deck (Rec & Play)";
+                                            active: !CalibrationState.two-deck-split;
+                                            clicked => { CalibrationState.select-mode(false); }
+                                        }
+                                        CalSegmentBtn {
+                                            horizontal-stretch: 1;
+                                            label: "Two-Deck Split (Rec -> Play)";
+                                            active: CalibrationState.two-deck-split;
+                                            accent-blue: true;
+                                            clicked => { CalibrationState.select-mode(true); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Active Profile Selector + Inline Profile Rename + New/Delete Actions
+                        Rectangle {
+                            height: cal-bar-row.preferred-height;
+                            background: transparent;
+
+                            TutorialAnchor {
+                                anchor-id: "cal_deck_bar";
+                            }
+
+                            cal-bar-row := HorizontalLayout {
+                                spacing: 6px;
+                                alignment: LayoutAlignment.end;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+
+                                Text {
+                                    text: CalibrationState.two-deck-split ? "RECORDED-ON DECK PROFILE" : "ACTIVE DECK PROFILE";
+                                    color: Theme.text-muted;
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.7px;
+                                }
+
+                                CalDropdownWell {
+                                    value: CalibrationState.active-deck-name;
+                                    badge-text: CalibrationState.active-deck-status;
+                                    badge-color: CalibrationState.bypass-calibration
+                                        ? Theme.warn-amber
+                                        : (CalibrationState.deck-expired
+                                            ? Theme.warn-amber
+                                            : (CalibrationState.deck-calibrated ? Theme.led-live : #F87171));
+                                    pressed(ax, ay, w) => {
+                                        root.toggle-dd("deck_profile", ax, ay, w);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+
+                                Text {
+                                    text: "DECK NAME";
+                                    color: Theme.text-muted;
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.7px;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+
+                                    deck-name-input := CalInputWell {
+                                        width: root.width < 820px ? 148px : 196px;
+                                        height: 32px;
+                                        placeholder: "Type deck name...";
+                                        nudge-strength: CalibrationState.deck-name-nudge-strength;
+                                        text <=> CalibrationState.deck-label-input;
+                                        accepted => {
+                                            CalibrationState.rename-active-deck();
+                                        }
+                                    }
+
+                                    CalActionBtn {
+                                        width: root.width < 820px ? 34px : 82px;
+                                        height: 32px;
+                                        accent-blue: true;
+                                        nudge-strength: CalibrationState.deck-name-nudge-strength * 0.85;
+                                        label: root.width < 820px ? "✓" : "Save Name";
+                                        clicked => {
+                                            root.open-menu = "";
+                                            CalibrationState.rename-active-deck();
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.end;
+                                CalActionBtn {
+                                    width: root.width < 820px ? 88px : 98px;
+                                    height: 32px;
+                                    label: "+ New Deck";
+                                    clicked => {
+                                        root.open-menu = "";
+                                        CalibrationState.add-new-deck();
+                                        if AppState.auto-focus-cal-deck {
+                                            deck-name-input.focus-and-select();
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: LayoutAlignment.end;
+                                CalActionBtn {
+                                    width: 68px;
+                                    height: 32px;
+                                    danger: true;
+                                    enabled: CalibrationState.deck-count > 1;
+                                    label: "Delete";
+                                    clicked => {
+                                        root.open-menu = "";
+                                        CalibrationState.delete-active-deck();
+                                    }
+                                }
+                            }
+                            }
+                        }
+
+                        // Conditional Secondary Deck Selector (only in Two-Deck Split mode)
+                        if CalibrationState.two-deck-split: VerticalLayout {
+                            spacing: 4px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "PLAYED-BACK-ON DECK";
+                                    color: Theme.cd-glint-b;
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.7px;
+                                }
+                                Text {
+                                    text: "Compensates record & playback EQ independently";
+                                    color: Theme.text-muted;
+                                    font-size: 9.5px;
+                                    horizontal-stretch: 1;
+                                    horizontal-alignment: right;
+                                }
+                            }
+
+                            CalDropdownWell {
+                                value: CalibrationState.playback-deck-name;
+                                badge-text: "PLAYBACK TARGET";
+                                badge-color: Theme.cd-glint-b;
+                                pressed(ax, ay, w) => {
+                                    root.toggle-dd("playback_deck", ax, ay, w);
+                                }
+                            }
+                        }
+
+                        // Concise Profile Summary Strip + "? Telemetry" Deep Inspection Button
+                        Rectangle {
+                            height: 46px;
+                            border-radius: 7px;
+                            background: #0B0C1098;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: LayoutAlignment.center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "DECK";
+                                        color: Theme.text-muted;
+                                        font-size: 8.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    Text {
+                                        text: CalibrationState.summary-deck;
+                                        color: Theme.text-primary;
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    Rectangle { width: 1px; height: 24px; background: Theme.border-hairline; }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: LayoutAlignment.center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "TAPE BIAS";
+                                        color: Theme.text-muted;
+                                        font-size: 8.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    Text {
+                                        text: CalibrationState.summary-bias;
+                                        color: Theme.cd-glint-b;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    Rectangle { width: 1px; height: 24px; background: Theme.border-hairline; }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: LayoutAlignment.center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "PASSBAND CEILING";
+                                        color: Theme.text-muted;
+                                        font-size: 8.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    Text {
+                                        text: CalibrationState.summary-ceiling;
+                                        color: CalibrationState.bypass-calibration
+                                            ? Theme.warn-amber
+                                            : (CalibrationState.deck-calibrated ? Theme.led-live : Theme.text-muted);
+                                        font-family: "monospace";
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    Rectangle { width: 1px; height: 24px; background: Theme.border-hairline; }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: LayoutAlignment.center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "CALIBRATION AGE";
+                                        color: Theme.text-muted;
+                                        font-size: 8.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    Text {
+                                        text: CalibrationState.summary-age;
+                                        color: CalibrationState.deck-expired ? Theme.warn-amber : Theme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    CalHelpBtn {
+                                        tutorial-anchor-id: "cal_telemetry_btn";
+                                        label: "?  Telemetry";
+                                        clicked => {
+                                            root.open-menu = root.open-menu == "telemetry_pop" ? "" : "telemetry_pop";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Card 2: Guided 4-Part Sweep & High-Resolution Response Curve
+                // -----------------------------------------------------------
+                CalCard {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        // Tape Bias Type Selector (ABOVE sweep buttons and graph)
+                        Rectangle {
+                            height: cal-bias-box.preferred-height;
+                            background: transparent;
+
+                            TutorialAnchor {
+                                anchor-id: "cal_bias_bar";
+                            }
+
+                            cal-bias-box := VerticalLayout {
+                                spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "TAPE BIAS TYPE";
+                                        color: Theme.text-secondary;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: "Select tape chemistry before running the calibration sweep";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                Text {
+                                    text: CalibrationState.tape-bias-spec;
+                                    color: Theme.cd-glint-b;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                CalSegmentBtn {
+                                    horizontal-stretch: 1;
+                                    label: "Type I (Ferric / Normal)";
+                                    active: CalibrationState.tape-bias-index == 0;
+                                    enabled: !CalibrationState.sweep-playing && !CalibrationState.sweep-analyzing;
+                                    clicked => { CalibrationState.select-tape-bias(0); }
+                                }
+                                CalSegmentBtn {
+                                    horizontal-stretch: 1;
+                                    label: "Type II (Chrome)";
+                                    active: CalibrationState.tape-bias-index == 1;
+                                    enabled: !CalibrationState.sweep-playing && !CalibrationState.sweep-analyzing;
+                                    clicked => { CalibrationState.select-tape-bias(1); }
+                                }
+                                CalSegmentBtn {
+                                    horizontal-stretch: 1;
+                                    label: "Type IV (Metal)";
+                                    active: CalibrationState.tape-bias-index == 2;
+                                    enabled: !CalibrationState.sweep-playing && !CalibrationState.sweep-analyzing;
+                                    clicked => { CalibrationState.select-tape-bias(2); }
+                                }
+                            }
+                            }
+                        }
+
+                        // Guided Two-Step Sweep Buttons (directly above graph)
+                        Rectangle {
+                            height: cal-sweep-row.preferred-height;
+                            background: transparent;
+
+                            TutorialAnchor {
+                                anchor-id: "cal_sweep_btns";
+                            }
+
+                            cal-sweep-row := HorizontalLayout {
+                                spacing: 8px;
+
+                            CalActionBtn {
+                                horizontal-stretch: 1;
+                                primary: true;
+                                enabled: !CalibrationState.sweep-playing && !CalibrationState.sweep-analyzing;
+                                label: CalibrationState.sweep-playing
+                                    ? "Playing 4-Part Sweep (~13.5s)..."
+                                    : "1. Play 4-Part Sweep (~13.5s)";
+                                clicked => { CalibrationState.play-sweep(); }
+                            }
+
+                            CalActionBtn {
+                                horizontal-stretch: 1;
+                                accent-blue: true;
+                                enabled: !CalibrationState.sweep-playing && !CalibrationState.sweep-analyzing;
+                                label: CalibrationState.sweep-analyzing
+                                    ? "Recording & Analyzing 16s Return..."
+                                    : "2. Record 16s Return & Analyze";
+                                clicked => { CalibrationState.record-and-analyze(); }
+                            }
+                            }
+                        }
+
+                        Text {
+                            text: CalibrationState.sweep-status;
+                            color: (CalibrationState.sweep-playing || CalibrationState.sweep-analyzing)
+                                ? Theme.cd-glint-b
+                                : Theme.text-secondary;
+                            font-family: "monospace";
+                            font-size: 10.5px;
+                            overflow: elide;
+                        }
+
+                        // Higher-Resolution Frequency Response Curve & Spectrum
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: "FREQUENCY RESPONSE & EMPHASIS SPECTRUM (100 HZ – 18 KHZ)";
+                                    color: Theme.text-secondary;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.7px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: CalibrationState.curve-cutoff-label;
+                                    color: CalibrationState.has-curve ? Theme.led-live : Theme.text-muted;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+
+                                CalHelpBtn {
+                                    label: "?  Legend";
+                                    clicked => {
+                                        root.open-menu = root.open-menu == "legend_pop" ? "" : "legend_pop";
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 226px;
+                                border-radius: 7px;
+                                background: #07090EEB;
+                                border-width: 1px;
+                                border-color: Theme.border-hairline;
+
+                                TutorialAnchor {
+                                    anchor-id: "cal_curve_panel";
+                                }
+
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    spacing: 6px;
+
+                                    // Left dB Scale Labels (+6 dB down to -24 dB)
+                                    Rectangle {
+                                        width: 40px;
+                                        height: 190px;
+                                        background: transparent;
+
+                                        Text { x: 0px; y: -2px; width: parent.width; text: "+6 dB"; color: Theme.text-muted; font-family: "monospace"; font-size: 9px; horizontal-alignment: right; }
+                                        Text { x: 0px; y: 31px; width: parent.width; text: "0 dB"; color: Theme.text-secondary; font-family: "monospace"; font-size: 9px; font-weight: 700; horizontal-alignment: right; }
+                                        Text { x: 0px; y: 69px; width: parent.width; text: "-6 dB"; color: Theme.text-muted; font-family: "monospace"; font-size: 9px; horizontal-alignment: right; }
+                                        Text { x: 0px; y: 107px; width: parent.width; text: "-12 dB"; color: Theme.text-muted; font-family: "monospace"; font-size: 9px; horizontal-alignment: right; }
+                                        Text { x: 0px; y: 145px; width: parent.width; text: "-18 dB"; color: Theme.text-muted; font-family: "monospace"; font-size: 9px; horizontal-alignment: right; }
+                                        Text { x: 0px; y: 179px; width: parent.width; text: "-24 dB"; color: Theme.text-muted; font-family: "monospace"; font-size: 9px; horizontal-alignment: right; }
+                                    }
+
+                                    // Right Plot Area + X-Axis Frequency Labels
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+
+                                        Rectangle {
+                                            height: 190px;
+                                            border-radius: 4px;
+                                            background: #05070BCC;
+                                            border-width: 1px;
+                                            border-color: #1D2030;
+                                            clip: true;
+
+                                            // Horizontal & vertical log gridlines
+                                            Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: transparent;
+                                                stroke: #26293888;
+                                                stroke-width: 1px;
+
+                                                // Horizontal dB lines: +6, -6, -12, -18, -24
+                                                MoveTo { x: 0.0; y: 1.0; } LineTo { x: 640.0; y: 1.0; }
+                                                MoveTo { x: 0.0; y: 76.0; } LineTo { x: 640.0; y: 76.0; }
+                                                MoveTo { x: 0.0; y: 114.0; } LineTo { x: 640.0; y: 114.0; }
+                                                MoveTo { x: 0.0; y: 152.0; } LineTo { x: 640.0; y: 152.0; }
+                                                MoveTo { x: 0.0; y: 189.0; } LineTo { x: 640.0; y: 189.0; }
+
+                                                // Vertical log-frequency gridlines (250, 500, 1k, 2k, 4k, 8k, 12k, 16k Hz)
+                                                MoveTo { x: 112.9; y: 0.0; } LineTo { x: 112.9; y: 190.0; }
+                                                MoveTo { x: 198.4; y: 0.0; } LineTo { x: 198.4; y: 190.0; }
+                                                MoveTo { x: 283.8; y: 0.0; } LineTo { x: 283.8; y: 190.0; }
+                                                MoveTo { x: 369.2; y: 0.0; } LineTo { x: 369.2; y: 190.0; }
+                                                MoveTo { x: 454.6; y: 0.0; } LineTo { x: 454.6; y: 190.0; }
+                                                MoveTo { x: 540.1; y: 0.0; } LineTo { x: 540.1; y: 190.0; }
+                                                MoveTo { x: 590.0; y: 0.0; } LineTo { x: 590.0; y: 190.0; }
+                                                MoveTo { x: 625.5; y: 0.0; } LineTo { x: 625.5; y: 190.0; }
+                                            }
+
+                                            // 0 dB center reference line
+                                            Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: transparent;
+                                                stroke: #676D8280;
+                                                stroke-width: 1.2px;
+
+                                                MoveTo { x: 0.0; y: 38.0; } LineTo { x: 640.0; y: 38.0; }
+                                            }
+
+                                            // Fine-grain spectrum bars (healthy passband vs roll-off)
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: #2ECC7124;
+                                                stroke: #2ECC7142;
+                                                stroke-width: 0.6px;
+                                                commands: CalibrationState.curve-spectrum-green-cmds;
+                                            }
+
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: #EF444424;
+                                                stroke: #EF444448;
+                                                stroke-width: 0.6px;
+                                                commands: CalibrationState.curve-spectrum-red-cmds;
+                                            }
+
+                                            // Soft gradient-like fill beneath interpolated response curve
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: #2ECC7116;
+                                                stroke: transparent;
+                                                commands: CalibrationState.curve-passband-fill-cmds;
+                                            }
+
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: #EF44441A;
+                                                stroke: transparent;
+                                                commands: CalibrationState.curve-rolloff-fill-cmds;
+                                            }
+
+                                            // Pre-Emphasis (Amber) & De-Emphasis (Cyan) EQ Overlay Curves
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: transparent;
+                                                stroke: #F59E0B;
+                                                stroke-width: 1.5px;
+                                                commands: CalibrationState.curve-pre-emph-cmds;
+                                            }
+
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: transparent;
+                                                stroke: #5BC0EB;
+                                                stroke-width: 1.5px;
+                                                commands: CalibrationState.curve-de-emph-cmds;
+                                            }
+
+                                            // Primary Interpolated Frequency Response Curve (Green Passband + Red Roll-Off)
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: transparent;
+                                                stroke: #2ECC71;
+                                                stroke-width: 2.3px;
+                                                commands: CalibrationState.curve-passband-cmds;
+                                            }
+
+                                            if CalibrationState.has-curve: Path {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-x: 0.0;
+                                                viewbox-y: 0.0;
+                                                viewbox-width: 640.0;
+                                                viewbox-height: 190.0;
+                                                fill: transparent;
+                                                stroke: #EF4444;
+                                                stroke-width: 2.3px;
+                                                commands: CalibrationState.curve-rolloff-cmds;
+                                            }
+
+                                            // -3 dB Cutoff vertical hairline
+                                            if CalibrationState.has-curve: Rectangle {
+                                                x: clamp(parent.width * CalibrationState.curve-cutoff-x-frac, 2px, parent.width - 2px);
+                                                y: 0px;
+                                                width: 1px;
+                                                height: parent.height;
+                                                background: #2ECC7178;
+                                            }
+
+                                            // Empty state overlay when uncalibrated / cleared
+                                            if !CalibrationState.has-curve: Rectangle {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                background: #05070B88;
+
+                                                Text {
+                                                    x: 24px;
+                                                    width: parent.width - 48px;
+                                                    text: AppState.developer-mode
+                                                        ? "No frequency response curve loaded — select Tape Bias above and run Steps 1 & 2, or run Virtual Deck Emulation below."
+                                                        : "No frequency response curve loaded — select Tape Bias above and run Steps 1 & 2.";
+                                                    color: Theme.text-secondary;
+                                                    font-size: 11.5px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+
+                                        // Bottom Log-Frequency X-Axis Labels
+                                        Rectangle {
+                                            height: 14px;
+                                            background: transparent;
+
+                                            Text { x: 0px; y: 0px; text: "100 Hz"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; }
+                                            Text { x: parent.width * 0.176 - 14px; y: 0px; text: "250"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; }
+                                            Text { x: parent.width * 0.310 - 12px; y: 0px; text: "500"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; }
+                                            Text { x: parent.width * 0.443 - 10px; y: 0px; text: "1k"; color: Theme.text-secondary; font-family: "monospace"; font-size: 8.5px; font-weight: 600; }
+                                            Text { x: parent.width * 0.577 - 8px; y: 0px; text: "2k"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; }
+                                            Text { x: parent.width * 0.710 - 8px; y: 0px; text: "4k"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; }
+                                            Text { x: parent.width * 0.844 - 8px; y: 0px; text: "8k"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; }
+                                            Text { x: parent.width * 0.922 - 12px; y: 0px; text: "12k"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; }
+                                            Text { x: parent.width - 30px; y: 0px; width: 30px; text: "16k"; color: Theme.text-muted; font-family: "monospace"; font-size: 8.5px; horizontal-alignment: right; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Subtle Inline Color Legend Bar
+                            HorizontalLayout {
+                                padding-left: 4px;
+                                spacing: 18px;
+                                alignment: LayoutAlignment.start;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        Rectangle { width: 12px; height: 3px; border-radius: 1.5px; background: #2ECC71; }
+                                    }
+                                    Text { text: "Healthy Passband"; color: Theme.text-secondary; font-size: 10px; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        Rectangle { width: 12px; height: 3px; border-radius: 1.5px; background: #EF4444; }
+                                    }
+                                    Text { text: "High-Freq Roll-Off"; color: Theme.text-secondary; font-size: 10px; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        Rectangle { width: 12px; height: 2px; border-radius: 1px; background: #F59E0B; }
+                                    }
+                                    Text { text: "Pre-Emphasis (Rec)"; color: Theme.text-secondary; font-size: 10px; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        Rectangle { width: 12px; height: 2px; border-radius: 1px; background: #5BC0EB; }
+                                    }
+                                    Text { text: "De-Emphasis (Play)"; color: Theme.text-secondary; font-size: 10px; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Collapsible Drawer 1: Deck Preferences & Bypass
+                // -----------------------------------------------------------
+                CalCard {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: CalibrationState.prefs-open ? 10px : 0px;
+
+                        Rectangle {
+                            height: 24px;
+                            background: transparent;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: (CalibrationState.prefs-open ? "▾  " : "▸  ") + "Deck Preferences & Bypass";
+                                    color: hdr1-ta.has-hover ? #FFFFFF : Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: "Expiry: " + CalibrationState.expiry-days + "d  ·  Bypass: " + (CalibrationState.bypass-calibration ? "ON" : "OFF");
+                                    color: CalibrationState.bypass-calibration ? Theme.warn-amber : Theme.text-muted;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            hdr1-ta := TouchArea {
+                                width: parent.width;
+                                height: parent.height;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    CalibrationState.prefs-open = !CalibrationState.prefs-open;
+                                }
+                            }
+                        }
+
+                        if CalibrationState.prefs-open: HorizontalLayout {
+                            spacing: 10px;
+                            alignment: LayoutAlignment.center;
+
+                            CalStepperCell {
+                                width: 155px;
+                                label: "EXPIRY (DAYS)";
+                                value <=> CalibrationState.expiry-days;
+                                min-val: 1;
+                                max-val: 365;
+                                step: 5;
+                            }
+
+                            CalToggleChip {
+                                horizontal-stretch: 1;
+                                height: 46px;
+                                label: "Bypass Calibration";
+                                subtitle: "Skip deck EQ & gain compensation (raw signal pass-through)";
+                                checked: CalibrationState.bypass-calibration;
+                                toggled => {
+                                    CalibrationState.toggle-bypass(!CalibrationState.bypass-calibration);
+                                }
+                            }
+
+                            CalActionBtn {
+                                width: root.width < 820px ? 174px : 210px;
+                                height: 46px;
+                                primary: true;
+                                label: root.width < 820px ? "Save Preferences" : "Save Calibration Preferences";
+                                clicked => { CalibrationState.save-preferences(); }
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // Collapsible Drawer 2: Offline Sweep WAV Analysis & Virtual Deck Emulation (Developer Mode)
+                // -----------------------------------------------------------
+                if AppState.developer-mode: CalCard {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: CalibrationState.tools-open ? 10px : 0px;
+
+                        Rectangle {
+                            height: 24px;
+                            background: transparent;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: (CalibrationState.tools-open ? "▾  " : "▸  ") + "Offline Sweep WAV Analysis & Virtual Deck Emulation";
+                                    color: hdr2-ta.has-hover ? #FFFFFF : Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: "Offline WAV & Virtual Lab";
+                                    color: Theme.text-muted;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            hdr2-ta := TouchArea {
+                                width: parent.width;
+                                height: parent.height;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    CalibrationState.tools-open = !CalibrationState.tools-open;
+                                }
+                            }
+                        }
+
+                        if CalibrationState.tools-open: VerticalLayout {
+                            spacing: 10px;
+
+                            // Offline Sweep WAV Row
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: LayoutAlignment.end;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Text {
+                                        text: "RECORDED SWEEP WAV FILE";
+                                        color: Theme.text-muted;
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    CalDropdownWell {
+                                        value: CalibrationState.offline-sweep-wav;
+                                        pressed(ax, ay, w) => {
+                                            root.toggle-dd("offline_wav", ax, ay, w);
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.end;
+                                    CalActionBtn {
+                                        width: 224px;
+                                        height: 32px;
+                                        enabled: !CalibrationState.sweep-playing && !CalibrationState.sweep-analyzing;
+                                        label: "Analyze Existing Sweep WAV";
+                                        clicked => {
+                                            root.open-menu = "";
+                                            CalibrationState.analyze-offline-wav();
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Virtual Deck Emulation Test Row
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: LayoutAlignment.end;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Text {
+                                        text: "VIRTUAL DECK EMULATION TEST";
+                                        color: Theme.text-muted;
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                    CalDropdownWell {
+                                        value: CalibrationState.virtual-deck-preset;
+                                        pressed(ax, ay, w) => {
+                                            root.toggle-dd("virtual_deck", ax, ay, w);
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.end;
+                                    CalActionBtn {
+                                        width: 224px;
+                                        height: 32px;
+                                        accent-blue: true;
+                                        enabled: !CalibrationState.sweep-playing && !CalibrationState.sweep-analyzing;
+                                        label: "Run 4-Part Virtual Calibration";
+                                        clicked => {
+                                            root.open-menu = "";
+                                            CalibrationState.run-virtual-cal();
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Reset / Clear Profile Row
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-hairline;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Clear measured response curve and reset deck telemetry back to uncalibrated defaults.";
+                                    color: Theme.text-muted;
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                CalActionBtn {
+                                    width: 175px;
+                                    height: 32px;
+                                    danger: true;
+                                    label: "Reset / Clear Profile";
+                                    clicked => {
+                                        root.open-menu = "";
+                                        CalibrationState.reset-profile();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pinned Status Footer Bar
+        Rectangle {
+            height: 30px;
+            background: #0D0E15EB;
+            border-width: 1px;
+            border-color: Theme.border-hairline;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: CalibrationState.bypass-calibration
+                            ? Theme.warn-amber
+                            : (CalibrationState.deck-expired
+                                ? Theme.warn-amber
+                                : (CalibrationState.deck-calibrated ? Theme.led-live : #F87171));
+                    }
+                }
+
+                Text {
+                    text: CalibrationState.status-line;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Topmost Floating Popover Overlay (Dropdowns & "?" Information Popovers)
+    // -----------------------------------------------------------------------
+    if root.has-visible-menu: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: (root.open-menu == "telemetry_pop" || root.open-menu == "legend_pop")
+            ? #05060A88
+            : #05060A44;
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.open-menu = ""; }
+        }
+    }
+
+    // Active Deck Profile Dropdown (explicit static slots synced with deck registry)
+    if root.open-menu == "deck_profile": Rectangle {
+        width: clamp(root.pop-w, 240px, 420px);
+        height: max(1, min(CalibrationState.deck-count, 8)) * 30px + 10px;
+        x: clamp(root.pop-x, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F7;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+
+            if CalibrationState.deck-opt-0 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-0;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-0;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-0); }
+            }
+            if CalibrationState.deck-opt-1 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-1;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-1;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-1); }
+            }
+            if CalibrationState.deck-opt-2 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-2;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-2;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-2); }
+            }
+            if CalibrationState.deck-opt-3 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-3;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-3;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-3); }
+            }
+            if CalibrationState.deck-opt-4 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-4;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-4;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-4); }
+            }
+            if CalibrationState.deck-opt-5 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-5;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-5;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-5); }
+            }
+            if CalibrationState.deck-opt-6 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-6;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-6;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-6); }
+            }
+            if CalibrationState.deck-opt-7 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-7;
+                selected: CalibrationState.active-deck-name == CalibrationState.deck-opt-7;
+                clicked => { root.open-menu = ""; CalibrationState.select-deck(CalibrationState.deck-opt-7); }
+            }
+        }
+    }
+
+    // Playback Deck Dropdown (Two-Deck Split mode, synced with deck registry)
+    if root.open-menu == "playback_deck": Rectangle {
+        width: clamp(root.pop-w, 240px, 420px);
+        height: max(1, min(CalibrationState.deck-count, 8)) * 30px + 10px;
+        x: clamp(root.pop-x, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F7;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+
+            if CalibrationState.deck-opt-0 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-0;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-0;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-0); }
+            }
+            if CalibrationState.deck-opt-1 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-1;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-1;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-1); }
+            }
+            if CalibrationState.deck-opt-2 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-2;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-2;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-2); }
+            }
+            if CalibrationState.deck-opt-3 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-3;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-3;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-3); }
+            }
+            if CalibrationState.deck-opt-4 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-4;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-4;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-4); }
+            }
+            if CalibrationState.deck-opt-5 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-5;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-5;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-5); }
+            }
+            if CalibrationState.deck-opt-6 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-6;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-6;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-6); }
+            }
+            if CalibrationState.deck-opt-7 != "": CalMenuOption {
+                label: CalibrationState.deck-opt-7;
+                selected: CalibrationState.playback-deck-name == CalibrationState.deck-opt-7;
+                clicked => { root.open-menu = ""; CalibrationState.select-playback-deck(CalibrationState.deck-opt-7); }
+            }
+        }
+    }
+
+    // Offline Sweep WAV Dropdown (Developer Mode)
+    if AppState.developer-mode && root.open-menu == "offline_wav": Rectangle {
+        width: clamp(root.pop-w, 300px, 480px);
+        height: 3 * 30px + 10px;
+        x: clamp(root.pop-x, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y - self.height - 38px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F7;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+
+            CalMenuOption {
+                label: "cal_sweep_pioneer_ct770_20261212.wav [Convert/Loop_folder/]";
+                selected: CalibrationState.offline-sweep-wav == "cal_sweep_pioneer_ct770_20261212.wav [Convert/Loop_folder/]";
+                clicked => {
+                    CalibrationState.offline-sweep-wav = "cal_sweep_pioneer_ct770_20261212.wav [Convert/Loop_folder/]";
+                    root.open-menu = "";
+                }
+            }
+            CalMenuOption {
+                label: "cal_sweep_sony_tck611s_chrome.wav [Convert/Loop_folder/]";
+                selected: CalibrationState.offline-sweep-wav == "cal_sweep_sony_tck611s_chrome.wav [Convert/Loop_folder/]";
+                clicked => {
+                    CalibrationState.offline-sweep-wav = "cal_sweep_sony_tck611s_chrome.wav [Convert/Loop_folder/]";
+                    root.open-menu = "";
+                }
+            }
+            CalMenuOption {
+                label: "cal_sweep_portable_walkman_ferric.wav [Export/]";
+                selected: CalibrationState.offline-sweep-wav == "cal_sweep_portable_walkman_ferric.wav [Export/]";
+                clicked => {
+                    CalibrationState.offline-sweep-wav = "cal_sweep_portable_walkman_ferric.wav [Export/]";
+                    root.open-menu = "";
+                }
+            }
+        }
+    }
+
+    // Virtual Deck Emulation Test Dropdown (Developer Mode)
+    if AppState.developer-mode && root.open-menu == "virtual_deck": Rectangle {
+        width: clamp(root.pop-w, 300px, 460px);
+        height: 4 * 30px + 10px;
+        x: clamp(root.pop-x, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y - self.height - 38px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F7;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+
+            CalMenuOption {
+                label: "Pioneer CT-770 (Healthy Type II Chrome)";
+                selected: CalibrationState.virtual-deck-preset == "Pioneer CT-770 (Healthy Type II Chrome)";
+                clicked => {
+                    CalibrationState.virtual-deck-preset = "Pioneer CT-770 (Healthy Type II Chrome)";
+                    root.open-menu = "";
+                }
+            }
+            CalMenuOption {
+                label: "Studio Metal Deck (Flat to 17.5 kHz)";
+                selected: CalibrationState.virtual-deck-preset == "Studio Metal Deck (Flat to 17.5 kHz)";
+                clicked => {
+                    CalibrationState.virtual-deck-preset = "Studio Metal Deck (Flat to 17.5 kHz)";
+                    root.open-menu = "";
+                }
+            }
+            CalMenuOption {
+                label: "Worn Portable Walkman (9.4 kHz Roll-Off + High Wow)";
+                selected: CalibrationState.virtual-deck-preset == "Worn Portable Walkman (9.4 kHz Roll-Off + High Wow)";
+                clicked => {
+                    CalibrationState.virtual-deck-preset = "Worn Portable Walkman (9.4 kHz Roll-Off + High Wow)";
+                    root.open-menu = "";
+                }
+            }
+            CalMenuOption {
+                label: "Degraded Ferric + 60 Hz Mains Hum";
+                selected: CalibrationState.virtual-deck-preset == "Degraded Ferric + 60 Hz Mains Hum";
+                clicked => {
+                    CalibrationState.virtual-deck-preset = "Degraded Ferric + 60 Hz Mains Hum";
+                    root.open-menu = "";
+                }
+            }
+        }
+    }
+
+    // "?" Deck Telemetry & Technical Details Popover
+    if root.open-menu == "telemetry_pop": Rectangle {
+        width: min(560px, max(360px, root.width - 64px));
+        height: tel-col.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: clamp((root.height - self.height) / 2, 16px, max(16px, root.height - self.height - 16px));
+        clip: true;
+        border-radius: 10px;
+        background: #141620FA;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        tel-col := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Deck Telemetry & Technical Details";
+                    color: Theme.text-primary;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: close-tel-ta.has-hover ? #2A121CE0 : #1B1D28CC;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "×";
+                        color: Theme.text-primary;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    close-tel-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.open-menu = ""; }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: 7px;
+                background: #0B0C10B8;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: "What this profile stores: Reely measures your deck's real capstan speed drift, wow & flutter instability, head passband ceiling (-3 dB point), tape noise floor, DCD carrier squelch threshold, mains hum HPF cutoff, and OS audio gain targets (wpctl). NBSC+ automatically tailors carrier bandwidth and Pre-/De-Emphasis to these exact values.";
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    CalTelemetryCell { horizontal-stretch: 1; label: "CAPSTAN SPEED"; val: CalibrationState.tel-capstan; val-color: Theme.cd-glint-b; }
+                    CalTelemetryCell { horizontal-stretch: 1; label: "WOW / FLUTTER"; val: CalibrationState.tel-wow; }
+                    CalTelemetryCell { horizontal-stretch: 1; label: "RAW NOISE"; val: CalibrationState.tel-noise; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    CalTelemetryCell { horizontal-stretch: 1; label: "MEASURED SNR"; val: CalibrationState.tel-snr; val-color: Theme.led-live; }
+                    CalTelemetryCell { horizontal-stretch: 1; label: "TBC WIN"; val: CalibrationState.tel-tbc; }
+                    CalTelemetryCell { horizontal-stretch: 1; label: "TX GAIN"; val: CalibrationState.tel-tx-gain; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    CalTelemetryCell { horizontal-stretch: 1; label: "DCD SQUELCH"; val: CalibrationState.tel-squelch; }
+                    CalTelemetryCell { horizontal-stretch: 1; label: "HUM HPF"; val: CalibrationState.tel-hpf; }
+                    CalTelemetryCell { horizontal-stretch: 1; label: "WPCTL SINK/SRC"; val: CalibrationState.tel-wpctl; }
+                }
+                HorizontalLayout {
+                    alignment: LayoutAlignment.end;
+                    CalActionBtn {
+                        width: 224px;
+                        height: 28px;
+                        accent-blue: true;
+                        label: "Live Deck Telemetry in Info →";
+                        clicked => {
+                            root.open-menu = "";
+                            InfoState.open-topic("deck_info", "telemetry");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // "?" Frequency Response Color Legend Popover
+    if root.open-menu == "legend_pop": Rectangle {
+        width: min(460px, max(320px, root.width - 64px));
+        height: leg-col.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: clamp((root.height - self.height) / 2, 16px, max(16px, root.height - self.height - 16px));
+        clip: true;
+        border-radius: 10px;
+        background: #141620FA;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        leg-col := VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Frequency Response Color Legend";
+                    color: Theme.text-primary;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 12px;
+                    background: close-leg-ta.has-hover ? #2A121CE0 : #1B1D28CC;
+                    border-width: 1px;
+                    border-color: Theme.border-hairline;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "×";
+                        color: Theme.text-primary;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    close-leg-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.open-menu = ""; }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: 6px;
+                background: #0B0C10B8;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: LayoutAlignment.start;
+                        padding-top: 2px;
+                        Rectangle { width: 14px; height: 14px; border-radius: 3px; background: #2ECC71; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: "Healthy Passband (Green)"; color: #2ECC71; font-size: 11.5px; font-weight: 700; }
+                        Text { text: "Flat, usable frequency range up to the deck's -3 dB passband ceiling where NBSC+ carriers track accurately."; color: Theme.text-secondary; font-size: 10.5px; wrap: word-wrap; }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: 6px;
+                background: #0B0C10B8;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: LayoutAlignment.start;
+                        padding-top: 2px;
+                        Rectangle { width: 14px; height: 14px; border-radius: 3px; background: #EF4444; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: "High-Frequency Roll-Off (Red)"; color: #EF4444; font-size: 11.5px; font-weight: 700; }
+                        Text { text: "Head/tape self-erasure and azimuth drop beyond -3 dB. Reely clamps video bandwidth below this knee automatically."; color: Theme.text-secondary; font-size: 10.5px; wrap: word-wrap; }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: 6px;
+                background: #0B0C10B8;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: LayoutAlignment.start;
+                        padding-top: 2px;
+                        Rectangle { width: 14px; height: 14px; border-radius: 3px; background: #F59E0B; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: "Pre-Emphasis Record Boost (Amber)"; color: #F59E0B; font-size: 11.5px; font-weight: 700; }
+                        Text { text: "Controlled high-frequency record boost (120 µs Ferric / 70 µs Chrome & Metal) applied before hitting magnetic tape."; color: Theme.text-secondary; font-size: 10.5px; wrap: word-wrap; }
+                    }
+                }
+            }
+
+            Rectangle {
+                border-radius: 6px;
+                background: #0B0C10B8;
+                border-width: 1px;
+                border-color: Theme.border-hairline;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: LayoutAlignment.start;
+                        padding-top: 2px;
+                        Rectangle { width: 14px; height: 14px; border-radius: 3px; background: #5BC0EB; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: "De-Emphasis Playback Cut (Cyan)"; color: #5BC0EB; font-size: 11.5px; font-weight: 700; }
+                        Text { text: "Inverse playback shelving attenuation that restores flat response while cutting upper-band tape hiss."; color: Theme.text-secondary; font-size: 10.5px; wrap: word-wrap; }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: LayoutAlignment.end;
+                CalActionBtn {
+                    width: 212px;
+                    height: 28px;
+                    accent-blue: true;
+                    label: "Calibration Guide in Info →";
+                    clicked => {
+                        root.open-menu = "";
+                        InfoState.open-topic("calibration", "");
+                    }
+                }
+            }
+        }
+    }
+}

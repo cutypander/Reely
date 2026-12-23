@@ -1,0 +1,36 @@
+// Lightweight zero-hit layout anchor for interactive Spotlight tutorials.
+// Place inside any Rectangle wrapper (not directly inside a Vertical/HorizontalLayout)
+// so it measures real window-relative geometry without affecting layout spacing or pointer events.
+
+import { TutorialState } from "state.slint";
+
+export component TutorialAnchor inherits Rectangle {
+    in property <string> anchor-id;
+
+    property <bool> is-current: TutorialState.active && TutorialState.target-id == root.anchor-id;
+    property <length> live-x: self.absolute-position.x;
+    property <length> live-y: self.absolute-position.y;
+    property <length> live-w: self.width;
+    property <length> live-h: self.height;
+    property <int> seq: TutorialState.sync-seq;
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    function report() {
+        if (root.is-current && root.live-w > 1px && root.live-h > 1px) {
+            TutorialState.set-target-rect(root.live-x, root.live-y, root.live-w, root.live-h);
+        }
+    }
+
+    init => { root.report(); }
+    changed is-current => { root.report(); }
+    changed seq => { root.report(); }
+    changed live-x => { root.report(); }
+    changed live-y => { root.report(); }
+    changed live-w => { root.report(); }
+    changed live-h => { root.report(); }
+}

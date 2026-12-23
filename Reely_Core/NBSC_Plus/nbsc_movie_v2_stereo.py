@@ -215,6 +215,7 @@ def encode_movie_v2_stereo_stream(
     collect_truths: bool = False,
     collect_timeline: bool = False,
     progress_cb: Optional[Callable[[int], None]] = None,
+    media_time_cb: Optional[Callable[[int, float], None]] = None,
     _vclock: Optional[Dict[str, Any]] = None,
     mode_swap_plan: Optional[Dict[int, int]] = None,
     director: Optional[Any] = None,
@@ -904,6 +905,11 @@ def encode_movie_v2_stereo_stream(
             frames_encoded += 1
             if progress_cb is not None:
                 progress_cb(frames_encoded)
+            if media_time_cb is not None:
+                media_time_cb(
+                    frames_encoded,
+                    float(emitted_vid_samples) / float(max(1, c.sr)),
+                )
 
         for fi, rgb in enumerate(rgb_frame_iter):
             fr_f = np_m.asarray(rgb, dtype=np_m.float64) / 255.0
@@ -1094,6 +1100,7 @@ class NBSCMovieV2StereoStreamDecoder:
         clean_refs_160: Optional[Sequence[Any]] = None,
         throttle_matched_refs_160: Optional[Sequence[Any]] = None,
         speed_comp_factor: float = 1.0,
+        allow_continuous_freewheel: bool = False,
     ) -> None:
         self._np, self._sp_signal, self._sp_ndimage = _load_nbsc_dsp_backends()
         np = self._np
@@ -1116,6 +1123,7 @@ class NBSCMovieV2StereoStreamDecoder:
         self._enable_crt = bool(enable_crt)
         self._enable_chroma_coring = bool(enable_chroma_coring)
         self._early_exit = bool(early_exit)
+        self.allow_continuous_freewheel: bool = bool(allow_continuous_freewheel)
 
         self.telemetry = telemetry
         self._scene = str(scene)
@@ -1460,7 +1468,16 @@ class NBSCMovieV2StereoStreamDecoder:
 
     @property
     def signal_lost(self) -> bool:
+        if self.allow_continuous_freewheel:
+            return False
         return bool(self._missed_fields >= 45)
+
+    @property
+    def has_sync_lock(self) -> bool:
+        return bool(self._locked_initial and self._missed_fields == 0)
+
+    def set_allow_continuous_freewheel(self, enabled: bool) -> None:
+        self.allow_continuous_freewheel = bool(enabled)
 
     def set_crt_enabled(self, enabled: bool) -> None:
         self._enable_crt = bool(enabled)

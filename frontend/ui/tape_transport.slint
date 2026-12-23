@@ -1,0 +1,1722 @@
+// Tape Transport — Unified Interactive Wireframe Audio Routing & Transport Console
+// Three-station wireframe console (Isolated Monitor | Open Deck I/O: Record from Deck + Play to Deck)
+// with built-in animated route meters, circular route switchers, and click-to-expand controls.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppState, TapeTransportState } from "state.slint";
+import { TutorialAnchor } from "tutorial_anchor.slint";
+
+component RouteCycleBtn inherits Rectangle {
+    in property <string> sym;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    background: ta.has-hover ? #1B2233EB : #0B0C10CC;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.cd-glint-b : Theme.border-hairline;
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 110ms; }
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 120ms; }
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.sym;
+        color: ta.has-hover ? #FFFFFF : Theme.cd-glint-mid;
+        font-size: 14px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component EarcupMeterStack inherits Rectangle {
+    in property <float> level: 0.0;
+    in property <color> active-color: Theme.cd-glint-b;
+    background: transparent;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height * 0.14;
+        border-radius: 1px;
+        background: level > 0.80 ? Theme.crimson-hover : #2A334855;
+    }
+    Rectangle {
+        x: 0px;
+        y: parent.height * 0.21;
+        width: parent.width;
+        height: parent.height * 0.14;
+        border-radius: 1px;
+        background: level > 0.60 ? Theme.crimson : #2A334855;
+    }
+    Rectangle {
+        x: 0px;
+        y: parent.height * 0.42;
+        width: parent.width;
+        height: parent.height * 0.14;
+        border-radius: 1px;
+        background: level > 0.40 ? root.active-color : #2A334855;
+    }
+    Rectangle {
+        x: 0px;
+        y: parent.height * 0.63;
+        width: parent.width;
+        height: parent.height * 0.14;
+        border-radius: 1px;
+        background: level > 0.20 ? Theme.led-live : #2A334855;
+    }
+    Rectangle {
+        x: 0px;
+        y: parent.height * 0.84;
+        width: parent.width;
+        height: parent.height * 0.14;
+        border-radius: 1px;
+        background: level > 0.03 ? Theme.led-live : #2A334855;
+    }
+}
+
+component HeadphonesStandIcon inherits Rectangle {
+    in property <bool> selected: false;
+    in property <bool> accent-crimson: false;
+    in property <float> level: 0.0;
+    callback clicked();
+
+    background: transparent;
+
+    // Subtle glow behind selected / hovered wireframe station
+    Rectangle {
+        width: parent.width * 0.92;
+        height: parent.height * 0.92;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        opacity: selected ? 1.0 : (ta.has-hover ? 0.55 : 0.0);
+        background: accent-crimson
+            ? @radial-gradient(circle, #D42A492E 0%, #3E1D4B16 48%, #0B0C1000 72%)
+            : @radial-gradient(circle, #4895EF2E 0%, #5BC0EB14 48%, #0B0C1000 72%);
+        animate opacity { duration: AppState.reduced-motion ? 0ms : 150ms; }
+    }
+
+    // Built-in 5-segment meters inside both earcup chambers
+    EarcupMeterStack {
+        x: parent.width * (20.5 / 140.0);
+        y: parent.height * (78.0 / 150.0);
+        width: parent.width * (17.0 / 140.0);
+        height: parent.height * (32.0 / 150.0);
+        level: root.level;
+        active-color: accent-crimson ? Theme.crimson-hover : Theme.cd-glint-b;
+    }
+
+    EarcupMeterStack {
+        x: parent.width * (102.5 / 140.0);
+        y: parent.height * (78.0 / 150.0);
+        width: parent.width * (17.0 / 140.0);
+        height: parent.height * (32.0 / 150.0);
+        level: root.level;
+        active-color: accent-crimson ? Theme.crimson-hover : Theme.cd-glint-b;
+    }
+
+    // Pure-vector wireframe headphones on desk stand
+    Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 140.0;
+        viewbox-height: 150.0;
+        fill: transparent;
+        stroke-width: selected ? 1.8px : 1.4px;
+        stroke: selected
+            ? (accent-crimson ? Theme.crimson-hover : Theme.cd-glint-b)
+            : (ta.has-hover ? Theme.text-primary : #6D87B0D8);
+
+        // Stand desk base
+        MoveTo { x: 38.0; y: 142.0; }
+        LineTo { x: 102.0; y: 142.0; }
+        LineTo { x: 96.0; y: 135.0; }
+        LineTo { x: 44.0; y: 135.0; }
+        Close { }
+
+        // Vertical stand stem & top saddle
+        MoveTo { x: 67.0; y: 135.0; }
+        LineTo { x: 67.0; y: 36.0; }
+        MoveTo { x: 73.0; y: 135.0; }
+        LineTo { x: 73.0; y: 36.0; }
+        MoveTo { x: 54.0; y: 37.0; }
+        CubicTo { control-1-x: 61.0; control-1-y: 30.0; control-2-x: 79.0; control-2-y: 30.0; x: 86.0; y: 37.0; }
+
+        // Outer & inner headband arches + end caps
+        MoveTo { x: 25.0; y: 74.0; }
+        CubicTo { control-1-x: 25.0; control-1-y: 18.0; control-2-x: 115.0; control-2-y: 18.0; x: 115.0; y: 74.0; }
+        MoveTo { x: 33.0; y: 74.0; }
+        CubicTo { control-1-x: 33.0; control-1-y: 28.0; control-2-x: 107.0; control-2-y: 28.0; x: 107.0; y: 74.0; }
+        MoveTo { x: 25.0; y: 74.0; }
+        LineTo { x: 33.0; y: 74.0; }
+        MoveTo { x: 107.0; y: 74.0; }
+        LineTo { x: 115.0; y: 74.0; }
+
+        // Left earcup housing & earpad cushion
+        MoveTo { x: 20.0; y: 72.0; }
+        LineTo { x: 38.0; y: 72.0; }
+        LineTo { x: 42.0; y: 78.0; }
+        LineTo { x: 42.0; y: 110.0; }
+        LineTo { x: 38.0; y: 116.0; }
+        LineTo { x: 20.0; y: 116.0; }
+        LineTo { x: 16.0; y: 110.0; }
+        LineTo { x: 16.0; y: 78.0; }
+        Close { }
+        MoveTo { x: 42.0; y: 77.0; }
+        LineTo { x: 47.0; y: 80.0; }
+        LineTo { x: 47.0; y: 108.0; }
+        LineTo { x: 42.0; y: 111.0; }
+
+        // Right earcup housing & earpad cushion
+        MoveTo { x: 102.0; y: 72.0; }
+        LineTo { x: 120.0; y: 72.0; }
+        LineTo { x: 124.0; y: 78.0; }
+        LineTo { x: 124.0; y: 110.0; }
+        LineTo { x: 120.0; y: 116.0; }
+        LineTo { x: 102.0; y: 116.0; }
+        LineTo { x: 98.0; y: 110.0; }
+        LineTo { x: 98.0; y: 78.0; }
+        Close { }
+        MoveTo { x: 98.0; y: 77.0; }
+        LineTo { x: 93.0; y: 80.0; }
+        LineTo { x: 93.0; y: 108.0; }
+        LineTo { x: 98.0; y: 111.0; }
+    }
+
+    // Active station underline indicator
+    Rectangle {
+        width: parent.width * 0.44;
+        height: 2px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 2px;
+        border-radius: 1px;
+        opacity: selected ? 1.0 : 0.0;
+        background: accent-crimson ? Theme.crimson-hover : Theme.cd-glint-b;
+        animate opacity { duration: AppState.reduced-motion ? 0ms : 150ms; }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MicStandIcon inherits Rectangle {
+    in property <bool> selected: false;
+    in property <float> level: 0.0;
+    callback clicked();
+
+    background: transparent;
+
+    // Subtle glow behind selected / hovered condenser mic station
+    Rectangle {
+        width: parent.width * 0.92;
+        height: parent.height * 0.92;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        opacity: selected ? 1.0 : (ta.has-hover ? 0.55 : 0.0);
+        background: @radial-gradient(circle, #D42A492E 0%, #4895EF1E 48%, #0B0C1000 72%);
+        animate opacity { duration: AppState.reduced-motion ? 0ms : 150ms; }
+    }
+
+    // Built-in 6-segment level meter inside the mic capsule grille
+    Rectangle {
+        x: parent.width * (55.0 / 140.0);
+        y: parent.height * (27.0 / 150.0);
+        width: parent.width * (30.0 / 140.0);
+        height: parent.height * (52.0 / 150.0);
+        background: transparent;
+
+        Rectangle { x: 2px; y: 0px; width: parent.width - 4px; height: parent.height * 0.12; border-radius: 1px; background: level > 0.83 ? Theme.crimson-hover : #2A334855; }
+        Rectangle { x: 0px; y: parent.height * 0.17; width: parent.width; height: parent.height * 0.12; border-radius: 1px; background: level > 0.66 ? Theme.crimson : #2A334855; }
+        Rectangle { x: 0px; y: parent.height * 0.34; width: parent.width; height: parent.height * 0.12; border-radius: 1px; background: level > 0.49 ? Theme.cd-glint-b : #2A334855; }
+        Rectangle { x: 0px; y: parent.height * 0.51; width: parent.width; height: parent.height * 0.12; border-radius: 1px; background: level > 0.32 ? Theme.cd-glint-a : #2A334855; }
+        Rectangle { x: 0px; y: parent.height * 0.68; width: parent.width; height: parent.height * 0.12; border-radius: 1px; background: level > 0.16 ? Theme.led-live : #2A334855; }
+        Rectangle { x: 2px; y: parent.height * 0.85; width: parent.width - 4px; height: parent.height * 0.12; border-radius: 1px; background: level > 0.03 ? Theme.led-live : #2A334855; }
+    }
+
+    // Pure-vector wireframe studio microphone on desk stand
+    Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 140.0;
+        viewbox-height: 150.0;
+        fill: transparent;
+        stroke-width: selected ? 1.8px : 1.4px;
+        stroke: selected
+            ? Theme.refract-border
+            : (ta.has-hover ? Theme.text-primary : #6D87B0D8);
+
+        // Desk base
+        MoveTo { x: 36.0; y: 142.0; }
+        LineTo { x: 104.0; y: 142.0; }
+        LineTo { x: 96.0; y: 133.0; }
+        LineTo { x: 44.0; y: 133.0; }
+        Close { }
+
+        // Vertical stand column & collar
+        MoveTo { x: 66.0; y: 133.0; }
+        LineTo { x: 66.0; y: 105.0; }
+        MoveTo { x: 74.0; y: 133.0; }
+        LineTo { x: 74.0; y: 105.0; }
+        MoveTo { x: 61.0; y: 114.0; }
+        LineTo { x: 79.0; y: 114.0; }
+
+        // U-shaped shock-mount yoke & side tension screws
+        MoveTo { x: 42.0; y: 58.0; }
+        LineTo { x: 42.0; y: 84.0; }
+        CubicTo { control-1-x: 42.0; control-1-y: 105.0; control-2-x: 98.0; control-2-y: 105.0; x: 98.0; y: 84.0; }
+        LineTo { x: 98.0; y: 58.0; }
+        MoveTo { x: 34.0; y: 66.0; }
+        LineTo { x: 42.0; y: 66.0; }
+        MoveTo { x: 98.0; y: 66.0; }
+        LineTo { x: 106.0; y: 66.0; }
+
+        // Condenser microphone capsule & equator seam
+        MoveTo { x: 50.0; y: 40.0; }
+        CubicTo { control-1-x: 50.0; control-1-y: 18.0; control-2-x: 90.0; control-2-y: 18.0; x: 90.0; y: 40.0; }
+        LineTo { x: 90.0; y: 74.0; }
+        CubicTo { control-1-x: 90.0; control-1-y: 92.0; control-2-x: 50.0; control-2-y: 92.0; x: 50.0; y: 74.0; }
+        Close { }
+        MoveTo { x: 50.0; y: 51.0; }
+        LineTo { x: 90.0; y: 51.0; }
+
+        // XLR base connector neck
+        MoveTo { x: 63.0; y: 87.0; }
+        LineTo { x: 63.0; y: 98.0; }
+        LineTo { x: 77.0; y: 98.0; }
+        LineTo { x: 77.0; y: 87.0; }
+    }
+
+    // Active station underline indicator
+    Rectangle {
+        width: parent.width * 0.44;
+        height: 2px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 2px;
+        border-radius: 1px;
+        opacity: selected ? 1.0 : 0.0;
+        background: Theme.refract-ribbon;
+        animate opacity { duration: AppState.reduced-motion ? 0ms : 150ms; }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ToggleChip inherits Rectangle {
+    in property <string> label;
+    in property <string> tutorial-anchor-id: "";
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    height: 44px;
+    border-radius: 6px;
+    opacity: enabled ? 1.0 : 0.46;
+    background: checked ? #2A121C99 : ((root.enabled && ta.has-hover) ? #1B1D2899 : #0B0C1085);
+    border-width: 1px;
+    border-color: checked ? Theme.crimson-hover : ((root.enabled && ta.has-hover) ? Theme.cd-glint-mid : Theme.border-hairline);
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 120ms; }
+
+    if root.tutorial-anchor-id != "": TutorialAnchor {
+        anchor-id: root.tutorial-anchor-id;
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                background: checked ? Theme.crimson-hover : #0B0C10B0;
+                border-width: 1px;
+                border-color: checked ? Theme.cd-glint-b : Theme.border-hairline;
+
+                if checked: Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "✓";
+                    color: #FFFFFF;
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: checked ? Theme.text-primary : Theme.text-secondary;
+            font-size: 11.5px;
+            font-weight: checked ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+component SelectorRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> interactive: true;
+    callback pressed(length, length, length);
+
+    height: 36px;
+    border-radius: 6px;
+    background: ta.has-hover ? #1B1D289E : #0B0C1085;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.cd-glint-mid : Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.value;
+            color: Theme.text-primary;
+            font-family: "monospace";
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Text {
+            text: "▾";
+            color: Theme.cd-glint-mid;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        enabled: root.interactive;
+        clicked => { root.pressed(root.absolute-position.x, root.absolute-position.y + root.height, root.width); }
+    }
+}
+
+component StepperCell inherits Rectangle {
+    in property <string> label;
+    in property <string> val;
+    in property <color> accent: Theme.cd-glint-b;
+    callback dec();
+    callback inc();
+
+    height: 48px;
+    border-radius: 6px;
+    background: #0B0C1085;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: LayoutAlignment.center;
+            spacing: 2px;
+
+            Text {
+                text: root.label;
+                color: Theme.text-muted;
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 0.7px;
+                overflow: elide;
+            }
+            Text {
+                text: root.val;
+                color: root.accent;
+                font-family: "monospace";
+                font-size: 11.5px;
+                font-weight: 700;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: LayoutAlignment.center;
+            HorizontalLayout {
+                spacing: 4px;
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: dec-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: dec-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "−";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    dec-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.dec(); }
+                    }
+                }
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: inc-ta.has-hover ? #2A121CCC : #14151DCC;
+                    border-width: 1px;
+                    border-color: inc-ta.has-hover ? Theme.crimson-hover : Theme.border-hairline;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "+";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    inc-ta := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: pointer;
+                        clicked => { root.inc(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component InputWell inherits Rectangle {
+    in property <string> label: "";
+    in property <string> placeholder: "";
+    in-out property <string> text;
+
+    height: label != "" ? 48px : 36px;
+    border-radius: 6px;
+    background: #0B0C1085;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.cd-glint-b : Theme.border-hairline;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: label != "" ? 5px : 6px;
+        padding-bottom: label != "" ? 5px : 6px;
+        alignment: LayoutAlignment.center;
+        spacing: 2px;
+
+        if root.label != "": Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 0.7px;
+            overflow: elide;
+        }
+
+        Rectangle {
+            height: 22px;
+            background: transparent;
+            clip: true;
+
+            if inp.text == "" && root.placeholder != "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-family: "monospace";
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                color: Theme.text-primary;
+                font-family: "monospace";
+                font-size: 11.5px;
+                vertical-alignment: center;
+                single-line: true;
+            }
+        }
+    }
+}
+
+component ActionBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-cyan: false;
+    in property <bool> active-live: false;
+    in property <bool> enabled: true;
+    in property <string> tutorial-anchor-id: "";
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    opacity: enabled ? 1.0 : 0.46;
+    background: primary
+        ? ((root.enabled && ta.has-hover)
+            ? @linear-gradient(90deg, #D42A497A 0%, #3E1D4B44 68%, #14151D26 100%)
+            : @linear-gradient(90deg, #A818345E 0%, #3E1D4B34 68%, #14151D18 100%))
+        : (active-live
+            ? #14364ECC
+            : (accent-cyan
+                ? ((root.enabled && ta.has-hover) ? #16324DCC : #10243899)
+                : ((root.enabled && ta.has-hover) ? #1B1D28CC : #0B0C1085)));
+    border-width: 1px;
+    border-color: primary
+        ? Theme.refract-border
+        : (active-live
+            ? Theme.led-live
+            : (accent-cyan
+                ? ((root.enabled && ta.has-hover) ? Theme.cd-glint-b : Theme.cd-glint-mid)
+                : ((root.enabled && ta.has-hover) ? Theme.cd-glint-mid : Theme.border-hairline)));
+
+    animate border-color { duration: AppState.reduced-motion ? 0ms : 110ms; }
+
+    if root.tutorial-anchor-id != "": TutorialAnchor {
+        anchor-id: root.tutorial-anchor-id;
+    }
+
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.label;
+        color: primary ? #FFFFFF : (active-live ? #FFFFFF : (accent-cyan ? Theme.cd-glint-b : Theme.text-primary));
+        font-size: 11.5px;
+        font-weight: primary ? 700 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MenuOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 5px;
+    background: ta.has-hover ? #2A121CCC : (selected ? #1F2433CC : transparent);
+
+    animate background { duration: AppState.reduced-motion ? 0ms : 100ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            text: root.label;
+            color: selected ? Theme.cd-glint-b : Theme.text-primary;
+            font-size: 11.5px;
+            font-weight: selected ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if selected: Text {
+            text: "✓";
+            color: Theme.cd-glint-b;
+            font-size: 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tape Transport Workspace
+// ---------------------------------------------------------------------------
+
+export component TapeTransportWorkspace inherits Rectangle {
+    background: Theme.obsidian;
+    clip: true;
+
+    property <length> pad: 16px;
+    property <length> icon-sz: clamp(root.width * 0.125, 76px, 122px);
+    property <length> icon-h: icon-sz * 1.078;
+    property <bool> filter-on: TapeTransportState.sound-filter-enabled;
+
+    changed filter-on => {
+        if (!self.filter-on && root.pop == "dd_rec_filter") {
+            root.pop = "";
+        }
+    }
+
+    // Floating dropdown popover state
+    property <string> pop: "";
+    property <length> pop-x: 0px;
+    property <length> pop-y: 0px;
+    property <length> pop-w: 300px;
+
+    function toggle-dd(key: string, ax: length, ay: length, w: length) {
+        if (root.pop == key) {
+            root.pop = "";
+        } else {
+            root.pop = key;
+            root.pop-x = ax - root.absolute-position.x;
+            root.pop-y = ay - root.absolute-position.y;
+            root.pop-w = w;
+        }
+    }
+
+    // 0. Seam-free crimson top-left bloom + subtle CD-blue optical tail
+    Rectangle {
+        property <length> bloom-d: max(parent.width, parent.height) * 1.40;
+        x: -bloom-d * 0.46;
+        y: -bloom-d * 0.46;
+        width: bloom-d;
+        height: bloom-d;
+        background: @radial-gradient(
+            circle,
+            #A8183450 0%,
+            #D42A492C 25%,
+            #3E1D4B20 50%,
+            #0B0C1000 74%
+        );
+    }
+
+    Rectangle {
+        property <length> tail-d: max(parent.width, parent.height) * 1.05;
+        x: parent.width * 0.62 - tail-d * 0.5;
+        y: parent.height * 0.44 - tail-d * 0.5;
+        width: tail-d;
+        height: tail-d;
+        background: @radial-gradient(
+            circle,
+            #4895EF20 0%,
+            #5BC0EB14 28%,
+            #3E1D4B0C 50%,
+            #0B0C1000 72%
+        );
+    }
+
+    VerticalLayout {
+        padding: root.pad;
+        spacing: 12px;
+
+        // Console Header
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: "Tape Transport — Wireframe Audio Routing & Deck Console";
+                color: Theme.text-primary;
+                font-family: "monospace";
+                font-size: 11.5px;
+                font-weight: 700;
+                letter-spacing: 0.7px;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                width: clamp(root.width * 0.24, 168px, 206px);
+                height: 22px;
+                border-radius: 5px;
+                background: #14151DD8;
+                border-width: 1px;
+                border-color: Theme.refract-border;
+
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: TapeTransportState.active-station == "monitor"
+                        ? "STATION: MONITOR ROUTE"
+                        : (TapeTransportState.active-station == "play"
+                            ? "STATION: PLAY TO DECK"
+                            : "STATION: RECORD FROM DECK");
+                    color: Theme.cd-glint-b;
+                    font-family: "monospace";
+                    font-size: 9.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Scrollable Body holding Top Wireframe Console Stage + Contextual Action Panel
+        ScrollView {
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                spacing: 14px;
+                alignment: LayoutAlignment.start;
+                padding-right: 6px;
+
+                // ---------------- 1. THREE-STATION WIREFRAME CONSOLE ----------------
+                HorizontalLayout {
+                    spacing: root.width < 820px ? 12px : 18px;
+                    height: max(224px, root.icon-h + 90px);
+
+                    // LEFT — ISOLATED MONITOR STATION (with subtle card border separating it from Deck I/O)
+                    Rectangle {
+                        horizontal-stretch: 1.0;
+                        border-radius: 10px;
+                        background: #10121AD8;
+                        border-width: 1px;
+                        border-color: TapeTransportState.feedback-guard-warn
+                            ? Theme.crimson-hover
+                            : (TapeTransportState.active-station == "monitor" ? Theme.refract-border : #2E344ACC);
+
+                        animate border-color { duration: AppState.reduced-motion ? 0ms : 150ms; }
+
+                        TutorialAnchor {
+                            anchor-id: "tt_monitor_station";
+                        }
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            alignment: LayoutAlignment.space-between;
+
+                            // Micro-header + live state pill
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "MONITOR";
+                                    color: TapeTransportState.feedback-guard-warn
+                                        ? #FF6B8B
+                                        : (TapeTransportState.active-station == "monitor" ? Theme.cd-glint-b : Theme.text-muted);
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.9px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: TapeTransportState.feedback-guard-warn
+                                        ? "BLOCKED"
+                                        : ((TapeTransportState.monitor-passthrough ? "LIVE · " : "MUTED · ") + TapeTransportState.monitor-db-text);
+                                    color: TapeTransportState.feedback-guard-warn
+                                        ? #FF6B8B
+                                        : (TapeTransportState.monitor-passthrough ? Theme.led-live : Theme.text-muted);
+                                    font-family: "monospace";
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // Center icon + circular route switchers
+                            HorizontalLayout {
+                                alignment: LayoutAlignment.center;
+                                spacing: root.width < 800px ? 4px : 8px;
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    RouteCycleBtn {
+                                        sym: "‹";
+                                        clicked => { TapeTransportState.cycle-route("monitor", -1); }
+                                    }
+                                }
+
+                                HeadphonesStandIcon {
+                                    width: root.icon-sz;
+                                    height: root.icon-h;
+                                    selected: TapeTransportState.active-station == "monitor";
+                                    level: TapeTransportState.monitor-level;
+                                    clicked => {
+                                        root.pop = "";
+                                        TapeTransportState.select-station("monitor");
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    RouteCycleBtn {
+                                        sym: "›";
+                                        clicked => { TapeTransportState.cycle-route("monitor", 1); }
+                                    }
+                                }
+                            }
+
+                            // Stand label directly beneath Monitor headphone stand
+                            Rectangle {
+                                height: 28px;
+                                border-radius: 5px;
+                                background: #0B0C10A6;
+                                border-width: 1px;
+                                border-color: TapeTransportState.feedback-guard-warn
+                                    ? Theme.crimson-hover
+                                    : (TapeTransportState.active-station == "monitor" ? Theme.cd-glint-mid : Theme.border-hairline);
+
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text: TapeTransportState.monitor-route;
+                                    color: Theme.text-primary;
+                                    font-family: "monospace";
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    // CENTER + RIGHT — OPEN DECK I/O STAGE (Record & Play separated by breathing room, NO dividing border)
+                    Rectangle {
+                        horizontal-stretch: 2.15;
+                        border-radius: 10px;
+                        background: #14151D88;
+                        border-width: 1px;
+                        border-color: (TapeTransportState.active-station == "record" || TapeTransportState.active-station == "play")
+                            ? #3A3F58CC
+                            : Theme.border-hairline;
+
+                        TutorialAnchor {
+                            anchor-id: "tt_deck_io_stations";
+                        }
+
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 0px;
+
+                            // CENTER — RECORD FROM DECK (Microphone on stand)
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                alignment: LayoutAlignment.space-between;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: "RECORD FROM DECK";
+                                        color: TapeTransportState.active-station == "record" ? Theme.cd-glint-b : Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: !TapeTransportState.record-device-available
+                                            ? "NO INPUT"
+                                            : ((TapeTransportState.recording ? "REC · " : (TapeTransportState.dcd-armed ? "DCD · " : "")) + TapeTransportState.record-meter-short);
+                                        color: !TapeTransportState.record-device-available
+                                            ? #F87171
+                                            : (TapeTransportState.recording ? Theme.crimson-hover : (TapeTransportState.dcd-armed ? Theme.led-live : Theme.text-muted));
+                                        font-family: "monospace";
+                                        font-size: 9.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    spacing: root.width < 800px ? 4px : 8px;
+
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        RouteCycleBtn {
+                                            sym: "‹";
+                                            clicked => { TapeTransportState.cycle-route("record", -1); }
+                                        }
+                                    }
+
+                                    MicStandIcon {
+                                        width: root.icon-sz;
+                                        height: root.icon-h;
+                                        selected: TapeTransportState.active-station == "record";
+                                        level: TapeTransportState.record-level;
+                                        clicked => {
+                                            root.pop = "";
+                                            TapeTransportState.select-station("record");
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        RouteCycleBtn {
+                                            sym: "›";
+                                            clicked => { TapeTransportState.cycle-route("record", 1); }
+                                        }
+                                    }
+                                }
+
+                                // Stand label directly at foot of Microphone stand
+                                Rectangle {
+                                    height: 28px;
+                                    border-radius: 5px;
+                                    background: #0B0C10A6;
+                                    border-width: 1px;
+                                    border-color: TapeTransportState.active-station == "record" ? Theme.refract-border : Theme.border-hairline;
+
+                                    Text {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text: TapeTransportState.record-route;
+                                        color: Theme.text-primary;
+                                        font-family: "monospace";
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            // Generous breathing room between Record and Play (strictly open, zero divider line)
+                            Rectangle {
+                                width: clamp(root.width * 0.045, 16px, 58px);
+                                background: transparent;
+                            }
+
+                            // RIGHT — PLAY TO DECK (Headphones on stand)
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                alignment: LayoutAlignment.space-between;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: "PLAY TO DECK";
+                                        color: TapeTransportState.active-station == "play" ? Theme.crimson-hover : Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.9px;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: !TapeTransportState.play-device-available
+                                            ? "NO OUTPUT"
+                                            : ((TapeTransportState.play-state == "playing" ? "PLAY · " : (TapeTransportState.play-state == "paused" ? "PAUSE · " : "")) + TapeTransportState.play-db-text);
+                                        color: !TapeTransportState.play-device-available
+                                            ? #F87171
+                                            : (TapeTransportState.play-state == "playing" ? Theme.led-live : (TapeTransportState.play-state == "paused" ? Theme.cd-glint-b : Theme.text-muted));
+                                        font-family: "monospace";
+                                        font-size: 9.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: LayoutAlignment.center;
+                                    spacing: root.width < 800px ? 4px : 8px;
+
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        RouteCycleBtn {
+                                            sym: "‹";
+                                            clicked => { TapeTransportState.cycle-route("play", -1); }
+                                        }
+                                    }
+
+                                    HeadphonesStandIcon {
+                                        width: root.icon-sz;
+                                        height: root.icon-h;
+                                        selected: TapeTransportState.active-station == "play";
+                                        accent-crimson: true;
+                                        level: TapeTransportState.play-level;
+                                        clicked => {
+                                            root.pop = "";
+                                            TapeTransportState.select-station("play");
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: LayoutAlignment.center;
+                                        RouteCycleBtn {
+                                            sym: "›";
+                                            clicked => { TapeTransportState.cycle-route("play", 1); }
+                                        }
+                                    }
+                                }
+
+                                // Stand label directly beneath Play headphone stand
+                                Rectangle {
+                                    height: 28px;
+                                    border-radius: 5px;
+                                    background: #0B0C10A6;
+                                    border-width: 1px;
+                                    border-color: TapeTransportState.active-station == "play" ? Theme.crimson-hover : Theme.border-hairline;
+
+                                    Text {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text: TapeTransportState.play-route;
+                                        color: Theme.text-primary;
+                                        font-family: "monospace";
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---------------- 2. CONTEXTUAL CLICK-TO-EXPAND ACTION PANEL ----------------
+
+                // (A) RECORD FROM DECK PANEL
+                if TapeTransportState.active-station == "record": Rectangle {
+                    border-radius: 9px;
+                    background: #14151D99;
+                    border-width: 1px;
+                    border-color: Theme.refract-border;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "RECORD FROM DECK  ·  CAPTURE, DCD & SOUND FILTER";
+                                color: Theme.cd-glint-b;
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                letter-spacing: 0.9px;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 104px;
+                                height: 22px;
+                                border-radius: 4px;
+                                background: #0B0C10B0;
+                                border-width: 1px;
+                                border-color: TapeTransportState.recording ? Theme.crimson-hover : (TapeTransportState.dcd-armed ? Theme.led-live : Theme.border-hairline);
+
+                                Text {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: TapeTransportState.recording ? "RECORDING" : (TapeTransportState.dcd-armed ? "DCD ARMED" : "STANDBY");
+                                    color: TapeTransportState.recording ? Theme.crimson-hover : (TapeTransportState.dcd-armed ? Theme.led-live : Theme.text-muted);
+                                    font-family: "monospace";
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: LayoutAlignment.center;
+                                ActionBtn {
+                                    width: root.width < 820px ? 152px : 186px;
+                                    enabled: TapeTransportState.record-device-available || TapeTransportState.recording;
+                                    primary: !TapeTransportState.recording;
+                                    active-live: TapeTransportState.recording;
+                                    label: TapeTransportState.recording ? "Stop Recording" : "Start Recording";
+                                    clicked => { TapeTransportState.toggle-recording(); }
+                                }
+                            }
+                            StepperCell {
+                                width: root.width < 820px ? 142px : 158px;
+                                label: "DURATION (S)";
+                                val: TapeTransportState.record-duration-sec + " s";
+                                dec => { TapeTransportState.record-duration-sec = max(3, TapeTransportState.record-duration-sec - 5); }
+                                inc => { TapeTransportState.record-duration-sec = min(1800, TapeTransportState.record-duration-sec + 5); }
+                            }
+                            InputWell {
+                                horizontal-stretch: 1;
+                                label: "OUTPUT WAV NAME (OPTIONAL)";
+                                placeholder: "tape_recording.wav";
+                                text <=> TapeTransportState.record-output-name;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ToggleChip {
+                                horizontal-stretch: 1;
+                                tutorial-anchor-id: "tt_dcd_toggle";
+                                label: "Auto-Encode Watch (DCD)";
+                                checked: TapeTransportState.dcd-armed;
+                                enabled: TapeTransportState.record-device-available || TapeTransportState.dcd-armed;
+                                toggled(v) => { TapeTransportState.toggle-dcd(v); }
+                            }
+                            ToggleChip {
+                                horizontal-stretch: 1;
+                                label: "Decode Sound Filter";
+                                checked: TapeTransportState.sound-filter-enabled;
+                                toggled(v) => { TapeTransportState.trigger-action(v ? "rec_filter_on" : "rec_filter_off"); }
+                            }
+                        }
+
+                        if TapeTransportState.sound-filter-enabled: SelectorRow {
+                            label: "Decode Sound Filter Profile";
+                            value: TapeTransportState.sound-filter-profile;
+                            pressed(ax, ay, w) => { root.toggle-dd("dd_rec_filter", ax, ay, w); }
+                        }
+
+                        // Output & Level Status Strip
+                        Rectangle {
+                            height: 48px;
+                            border-radius: 6px;
+                            background: #07080CE0;
+                            border-width: 1px;
+                            border-color: Theme.border-hairline;
+
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: LayoutAlignment.center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: "Input Level: " + TapeTransportState.record-db-text + "  ·  " + TapeTransportState.dcd-buffer-text;
+                                    color: Theme.cd-glint-b;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: "Capture Target: Convert/Loop_folder/" + (TapeTransportState.record-output-name == "" ? "tape_recording.wav" : TapeTransportState.record-output-name);
+                                    color: Theme.text-muted;
+                                    font-family: "monospace";
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // (B) PLAY TO DECK PANEL (+ COMPACT OPTICAL DISC STRIP)
+                if TapeTransportState.active-station == "play": Rectangle {
+                    border-radius: 9px;
+                    background: #14151D99;
+                    border-width: 1px;
+                    border-color: Theme.refract-border;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "PLAY TO DECK  ·  TRANSPORT & OPTICAL DISC";
+                                color: Theme.crimson-hover;
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                letter-spacing: 0.9px;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 98px;
+                                height: 22px;
+                                border-radius: 4px;
+                                background: #0B0C10B0;
+                                border-width: 1px;
+                                border-color: TapeTransportState.play-state == "playing" ? Theme.led-live : (TapeTransportState.play-state == "paused" ? Theme.cd-glint-b : Theme.border-hairline);
+
+                                Text {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: TapeTransportState.play-state == "playing" ? "PLAYING" : (TapeTransportState.play-state == "paused" ? "PAUSED" : "STOPPED");
+                                    color: TapeTransportState.play-state == "playing" ? Theme.led-live : (TapeTransportState.play-state == "paused" ? Theme.cd-glint-b : Theme.text-muted);
+                                    font-family: "monospace";
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: LayoutAlignment.center;
+                                SelectorRow {
+                                    label: "Source WAV / Track";
+                                    value: TapeTransportState.play-source-wav;
+                                    pressed(ax, ay, w) => { root.toggle-dd("dd_play_source", ax, ay, w); }
+                                }
+                            }
+                            StepperCell {
+                                width: root.width < 820px ? 142px : 158px;
+                                label: "COUNTDOWN (S)";
+                                val: TapeTransportState.play-countdown-sec + " s";
+                                dec => { TapeTransportState.play-countdown-sec = max(1, TapeTransportState.play-countdown-sec - 1); }
+                                inc => { TapeTransportState.play-countdown-sec = min(30, TapeTransportState.play-countdown-sec + 1); }
+                            }
+                        }
+
+                        // Transport Buttons
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ActionBtn {
+                                horizontal-stretch: 1;
+                                enabled: TapeTransportState.play-device-available && TapeTransportState.play-state != "playing";
+                                primary: true;
+                                active-live: TapeTransportState.play-state == "playing";
+                                label: "Play";
+                                clicked => { TapeTransportState.set-play-state("playing"); }
+                            }
+                            ActionBtn {
+                                horizontal-stretch: 1;
+                                enabled: TapeTransportState.play-state == "playing";
+                                accent-cyan: true;
+                                active-live: TapeTransportState.play-state == "paused";
+                                label: "Pause";
+                                clicked => { TapeTransportState.set-play-state("paused"); }
+                            }
+                            ActionBtn {
+                                horizontal-stretch: 1;
+                                enabled: TapeTransportState.play-state != "stopped";
+                                label: "Stop";
+                                clicked => { TapeTransportState.set-play-state("stopped"); }
+                            }
+                        }
+
+                        // Compact Optical Disc (CD-DA) Toggle & Action Strip
+                        Rectangle {
+                            border-radius: 7px;
+                            background: #0B0C10A0;
+                            border-width: 1px;
+                            border-color: TapeTransportState.optical-disc-mode ? Theme.cd-glint-mid : Theme.border-hairline;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    ToggleChip {
+                                        width: root.width < 820px ? 188px : 224px;
+                                        label: "Optical Disc (CD-DA)";
+                                        checked: TapeTransportState.optical-disc-mode;
+                                        toggled(v) => { TapeTransportState.toggle-optical-disc(v); }
+                                    }
+                                    Text {
+                                        text: TapeTransportState.optical-burner-summary;
+                                        color: Theme.text-secondary;
+                                        font-family: "monospace";
+                                        font-size: 10.5px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ActionBtn {
+                                        horizontal-stretch: 1.2;
+                                        enabled: TapeTransportState.optical-disc-mode && !TapeTransportState.optical-busy && !AppState.eject-busy;
+                                        accent-cyan: true;
+                                        label: TapeTransportState.optical-busy ? "Optical Busy..." : "Burn Selected WAV to Disc";
+                                        clicked => { TapeTransportState.trigger-action("burn_disc"); }
+                                    }
+                                    ActionBtn {
+                                        horizontal-stretch: 1;
+                                        enabled: TapeTransportState.optical-disc-mode && !TapeTransportState.optical-busy && !AppState.eject-busy;
+                                        label: "Blank CD-RW";
+                                        clicked => { TapeTransportState.trigger-action("blank_cdrw"); }
+                                    }
+                                    ActionBtn {
+                                        horizontal-stretch: 1;
+                                        enabled: !TapeTransportState.optical-busy && !AppState.eject-busy;
+                                        label: "Refresh Drive";
+                                        clicked => { TapeTransportState.trigger-action("refresh_drive"); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // (C) MONITOR STATION PANEL
+                if TapeTransportState.active-station == "monitor": Rectangle {
+                    border-radius: 9px;
+                    background: #14151D99;
+                    border-width: 1px;
+                    border-color: Theme.refract-border;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "MONITOR ROUTE  ·  PASS-THROUGH, GAIN & LOOPBACK TEST";
+                                color: Theme.cd-glint-b;
+                                font-size: 10.5px;
+                                font-weight: 700;
+                                letter-spacing: 0.9px;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 88px;
+                                height: 22px;
+                                border-radius: 4px;
+                                background: #0B0C10B0;
+                                border-width: 1px;
+                                border-color: TapeTransportState.feedback-guard-warn
+                                    ? Theme.crimson-hover
+                                    : (TapeTransportState.monitor-passthrough ? Theme.led-live : Theme.border-hairline);
+
+                                Text {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: TapeTransportState.feedback-guard-warn
+                                        ? "BLOCKED"
+                                        : (TapeTransportState.monitor-passthrough ? "LIVE" : "MUTED");
+                                    color: TapeTransportState.feedback-guard-warn
+                                        ? #FF6B8B
+                                        : (TapeTransportState.monitor-passthrough ? Theme.led-live : Theme.text-muted);
+                                    font-family: "monospace";
+                                    font-size: 9.5px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ToggleChip {
+                                horizontal-stretch: 1;
+                                label: "Monitor Pass-Through";
+                                checked: TapeTransportState.monitor-passthrough;
+                                enabled: TapeTransportState.monitor-can-passthrough || TapeTransportState.monitor-passthrough;
+                                toggled(v) => { TapeTransportState.toggle-monitor-passthrough(v); }
+                            }
+                            StepperCell {
+                                width: root.width < 820px ? 156px : 186px;
+                                label: "MONITOR GAIN";
+                                val: round(TapeTransportState.monitor-gain * 100.0) + "%";
+                                dec => { TapeTransportState.set-monitor-gain(max(0.0, TapeTransportState.monitor-gain - 0.05)); }
+                                inc => { TapeTransportState.set-monitor-gain(min(1.0, TapeTransportState.monitor-gain + 0.05)); }
+                            }
+                        }
+
+                        ActionBtn {
+                            tutorial-anchor-id: "tt_loopback_btn";
+                            enabled: TapeTransportState.loopback-testing || (!TapeTransportState.feedback-guard-warn && TapeTransportState.record-device-available && TapeTransportState.play-device-available);
+                            primary: !TapeTransportState.loopback-testing;
+                            active-live: TapeTransportState.loopback-testing;
+                            label: TapeTransportState.loopback-testing ? "Stop Cable / Loopback Test" : "Run Cable / Loopback Test";
+                            clicked => { TapeTransportState.toggle-loopback-test(); }
+                        }
+
+                        // Feedback Loop Guard & Route Verification Strip
+                        Rectangle {
+                            min-height: 44px;
+                            clip: true;
+                            border-radius: 6px;
+                            background: TapeTransportState.feedback-guard-warn ? #240B12E0 : #07080CE0;
+                            border-width: 1px;
+                            border-color: TapeTransportState.feedback-guard-warn ? Theme.crimson-hover : Theme.border-hairline;
+
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                alignment: LayoutAlignment.center;
+
+                                Text {
+                                    text: TapeTransportState.feedback-guard-text;
+                                    color: TapeTransportState.feedback-guard-warn ? #FF6B8B : Theme.cd-glint-b;
+                                    font-family: "monospace";
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    horizontal-alignment: left;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pinned Status Footer Bar
+        Rectangle {
+            height: 42px;
+            border-radius: 6px;
+            background: #0B0C1085;
+            border-width: 1px;
+            border-color: Theme.border-hairline;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: LayoutAlignment.center;
+
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: TapeTransportState.recording
+                            ? Theme.crimson-hover
+                            : (TapeTransportState.play-state == "playing" ? Theme.cd-glint-b : Theme.led-live);
+                    }
+                }
+
+                Text {
+                    text: TapeTransportState.status-line;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // 3. Popover Layer (outside-click catcher + static MenuOption dropdowns)
+    if root.pop != "": TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        clicked => { root.pop = ""; }
+    }
+
+    if root.pop == "dd_rec_filter": Rectangle {
+        width: clamp(root.pop-w, 260px, 360px);
+        height: 4 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Tape Passband (30 Hz - 12 kHz)";
+                selected: TapeTransportState.sound-filter-profile == "Tape Passband (30 Hz - 12 kHz)";
+                clicked => {
+                    if TapeTransportState.sound-filter-profile != "Tape Passband (30 Hz - 12 kHz)" {
+                        TapeTransportState.sound-filter-profile = "Tape Passband (30 Hz - 12 kHz)";
+                        TapeTransportState.trigger-action("rec_filter_profile_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Type I Ferric Cleanup (35 Hz - 11.6 kHz)";
+                selected: TapeTransportState.sound-filter-profile == "Type I Ferric Cleanup (35 Hz - 11.6 kHz)";
+                clicked => {
+                    if TapeTransportState.sound-filter-profile != "Type I Ferric Cleanup (35 Hz - 11.6 kHz)" {
+                        TapeTransportState.sound-filter-profile = "Type I Ferric Cleanup (35 Hz - 11.6 kHz)";
+                        TapeTransportState.trigger-action("rec_filter_profile_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Type II Chrome Hi-Cut (35 Hz - 14.5 kHz)";
+                selected: TapeTransportState.sound-filter-profile == "Type II Chrome Hi-Cut (35 Hz - 14.5 kHz)";
+                clicked => {
+                    if TapeTransportState.sound-filter-profile != "Type II Chrome Hi-Cut (35 Hz - 14.5 kHz)" {
+                        TapeTransportState.sound-filter-profile = "Type II Chrome Hi-Cut (35 Hz - 14.5 kHz)";
+                        TapeTransportState.trigger-action("rec_filter_profile_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Bypass Filter (Raw 48 kHz Capture)";
+                selected: TapeTransportState.sound-filter-profile == "Bypass Filter (Raw 48 kHz Capture)";
+                clicked => {
+                    if TapeTransportState.sound-filter-profile != "Bypass Filter (Raw 48 kHz Capture)" {
+                        TapeTransportState.sound-filter-profile = "Bypass Filter (Raw 48 kHz Capture)";
+                        TapeTransportState.trigger-action("rec_filter_profile_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+        }
+    }
+
+    if root.pop == "dd_play_source": Rectangle {
+        width: clamp(root.pop-w, 280px, 380px);
+        height: 4 * 30px + 10px;
+        x: clamp(root.pop-x + root.pop-w - self.width, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.pop-y + 4px, 8px, max(8px, root.height - self.height - 8px));
+        border-radius: 8px;
+        background: #1B1D28F5;
+        border-width: 1px;
+        border-color: Theme.refract-border;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 0px;
+            MenuOption {
+                label: "Gladiator_Clip_NBSC.wav [Export/]";
+                selected: TapeTransportState.play-source-wav == "Gladiator_Clip_NBSC.wav [Export/]";
+                clicked => {
+                    if TapeTransportState.play-source-wav != "Gladiator_Clip_NBSC.wav [Export/]" {
+                        TapeTransportState.play-source-wav = "Gladiator_Clip_NBSC.wav [Export/]";
+                        TapeTransportState.trigger-action("play_source_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "FieldNotes_Bulk_KC2.wav [Export/]";
+                selected: TapeTransportState.play-source-wav == "FieldNotes_Bulk_KC2.wav [Export/]";
+                clicked => {
+                    if TapeTransportState.play-source-wav != "FieldNotes_Bulk_KC2.wav [Export/]" {
+                        TapeTransportState.play-source-wav = "FieldNotes_Bulk_KC2.wav [Export/]";
+                        TapeTransportState.trigger-action("play_source_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "Neon_Drive_C64_SID.wav [Export/]";
+                selected: TapeTransportState.play-source-wav == "Neon_Drive_C64_SID.wav [Export/]";
+                clicked => {
+                    if TapeTransportState.play-source-wav != "Neon_Drive_C64_SID.wav [Export/]" {
+                        TapeTransportState.play-source-wav = "Neon_Drive_C64_SID.wav [Export/]";
+                        TapeTransportState.trigger-action("play_source_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+            MenuOption {
+                label: "RedBook_Calibration_Sweep.wav [Export/]";
+                selected: TapeTransportState.play-source-wav == "RedBook_Calibration_Sweep.wav [Export/]";
+                clicked => {
+                    if TapeTransportState.play-source-wav != "RedBook_Calibration_Sweep.wav [Export/]" {
+                        TapeTransportState.play-source-wav = "RedBook_Calibration_Sweep.wav [Export/]";
+                        TapeTransportState.trigger-action("play_source_changed");
+                    }
+                    root.pop = "";
+                }
+            }
+        }
+    }
+}

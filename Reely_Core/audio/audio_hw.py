@@ -2479,6 +2479,13 @@ class AutoDecodeSquelchDaemon:
         monitor_output_device: Optional[Dict[str, str]] = None,
         deck_output_device: Optional[Dict[str, str]] = None,
         nbsc_only: bool = False,
+        lock_mode: str = "auto",
+        soft_stepdown_sec: float = 1.5,
+        force_stepdown_sec: float = 1.5,
+        idle_shutoff_sec: float = 60.0,
+        live_monitor_continuous: bool = False,
+        fallback_header: Optional[Any] = None,
+        enable_live_audio_output: bool = True,
     ) -> None:
         self.output_dir = output_dir or RECEIVED_DIR
         self.converted_dir = converted_dir or CONVERTED_DIR
@@ -2512,6 +2519,14 @@ class AutoDecodeSquelchDaemon:
         self.live_buffer_mode = str(live_buffer_mode or "auto")
         self.calibration_compensation = calibration_compensation
         self.nbsc_only = bool(nbsc_only)
+        lm_norm = str(lock_mode or "auto").strip().lower()
+        self.lock_mode: str = lm_norm if lm_norm in ("auto", "hard", "soft", "force") else "auto"
+        self.soft_stepdown_sec: float = max(0.2, float(soft_stepdown_sec))
+        self.force_stepdown_sec: float = max(0.2, float(force_stepdown_sec))
+        self.idle_shutoff_sec: float = max(0.0, float(idle_shutoff_sec))
+        self.live_monitor_continuous: bool = bool(live_monitor_continuous)
+        self.fallback_header = fallback_header
+        self.enable_live_audio_output: bool = bool(enable_live_audio_output)
         self.live_realtime = (
             (self.capture_mode != "manual_feed")
             if live_realtime is None
@@ -2558,6 +2573,10 @@ class AutoDecodeSquelchDaemon:
         self._pilot_standard = ""
         self._silence_samples = 0
         self._decode_count = 0
+        self._active_lock_mode: str = "standby"
+        self._unrecovered_sec: float = 0.0
+        self._idle_silence_sec: float = 0.0
+        self._mono_fallback_warn: bool = False
         self._last_telemetry: Dict[str, Any] = {
             "state": "STOPPED",
             "dcd_locked": False,
@@ -2578,6 +2597,9 @@ class AutoDecodeSquelchDaemon:
             "live_nbsc_state": "STANDBY",
             "live_nbsc_verified": False,
             "live_nbsc_label": "",
+            "lock_mode": self.lock_mode,
+            "active_lock_mode": self._active_lock_mode,
+            "mono_fallback": False,
         }
 
     def is_running(self) -> bool:
@@ -2604,6 +2626,9 @@ class AutoDecodeSquelchDaemon:
             snap["live_nbsc_state"] = self._live_nbsc_state
             snap["live_nbsc_verified"] = self._live_nbsc_verified
             snap["live_nbsc_label"] = self._live_nbsc_label
+            snap["lock_mode"] = self.lock_mode
+            snap["active_lock_mode"] = self._active_lock_mode
+            snap["mono_fallback"] = bool(self._mono_fallback_warn)
             return snap
 
     def _emit_status(self, force: bool = False, **updates: Any) -> None:
@@ -2617,6 +2642,9 @@ class AutoDecodeSquelchDaemon:
             self._last_telemetry["live_nbsc_state"] = self._live_nbsc_state
             self._last_telemetry["live_nbsc_verified"] = self._live_nbsc_verified
             self._last_telemetry["live_nbsc_label"] = self._live_nbsc_label
+            self._last_telemetry["lock_mode"] = self.lock_mode
+            self._last_telemetry["active_lock_mode"] = self._active_lock_mode
+            self._last_telemetry["mono_fallback"] = bool(self._mono_fallback_warn)
             snap = dict(self._last_telemetry)
             cur_state = snap.get("state", "")
             if (
@@ -2633,6 +2661,52 @@ class AutoDecodeSquelchDaemon:
             except Exception:
                 pass
 
+    def set_lock_mode(
+        self,
+        lock_mode: str,
+        idle_shutoff_sec: Optional[float] = None,
+    ) -> None:
+        """Update requested lock mode (`auto` | `hard` | `soft` | `force`) and/or idle shutoff live."""
+        norm = str(lock_mode or "auto").strip().lower()
+        if norm not in ("auto", "hard", "soft", "force"):
+            norm = "auto"
+        start_mode: Optional[str] = None
+        sess_to_update: Optional[Any] = None
+        target_sess_mode: Optional[str] = None
+        with self._lock:
+            self.lock_mode = norm
+            if idle_shutoff_sec is not None:
+                self.idle_shutoff_sec = max(0.0, float(idle_shutoff_sec))
+            self._unrecovered_sec = 0.0
+            sess = self._live_nbsc_session
+            running_live = bool(self._running and self.live_monitor_continuous and not self.monitor_only)
+            if sess is not None:
+                sess_to_update = sess
+                if norm in ("soft", "force"):
+                    target_sess_mode = norm
+                elif norm == "hard":
+                    target_sess_mode = "hard"
+                else:
+                    target_sess_mode = "hard" if sess.verified else sess.lock_mode
+            elif norm in ("soft", "force"):
+                self._active_lock_mode = norm
+                if running_live:
+                    start_mode = norm
+            else:
+                self._active_lock_mode = "standby"
+        if sess_to_update is not None and target_sess_mode is not None:
+            sess_to_update.set_lock_mode(target_sess_mode)
+            with self._lock:
+                self._active_lock_mode = sess_to_update.lock_mode
+        elif start_mode is not None:
+            self._start_live_nbsc_session(
+                self.get_rolling_buffer_snapshot(),
+                1500.0,
+                initial_lock_mode=start_mode,
+                bypass_pilot_check=True,
+            )
+        self._emit_status(force=True)
+
     def _resolve_calibration_compensation(self) -> Optional[Any]:
         """Return explicit calibration override or lazily load active disk profile compensation."""
         if self.calibration_compensation is not None:
@@ -2643,30 +2717,49 @@ class AutoDecodeSquelchDaemon:
         except Exception:
             return None
 
-    def _start_live_nbsc_session(self, preroll_pcm: array.array, pilot_hz: float) -> None:
-        """Start a streaming NBSC verifier/decoder session when a ~1500 Hz pilot locks."""
+    def _start_live_nbsc_session(
+        self,
+        preroll_pcm: array.array,
+        pilot_hz: float,
+        *,
+        initial_lock_mode: str = "hard",
+        bypass_pilot_check: bool = False,
+    ) -> None:
+        """Start a streaming NBSC verifier/decoder session on verified pilot or Soft/Force fallback."""
         if self.live_video_callback is None or self.monitor_only:
             return
         comp = self._resolve_calibration_compensation()
-        if comp is not None and getattr(comp, "active", False):
-            min_p, max_p = 675.0, 3450.0
-        else:
-            min_p, max_p = 1320.0, 1680.0
-        if not (min_p <= float(pilot_hz) <= max_p):
-            return
+        if not bypass_pilot_check:
+            if comp is not None and getattr(comp, "active", False):
+                min_p, max_p = 675.0, 3450.0
+            else:
+                min_p, max_p = 1320.0, 1680.0
+            if not (min_p <= float(pilot_hz) <= max_p):
+                return
         try:
             from Reely_Core.NBSC_Plus.nbsc_live import NBSCLiveSession
         except Exception:
             return
 
+        eff_init_mode = initial_lock_mode if initial_lock_mode in ("hard", "soft", "force") else "hard"
         prev_sess = None
         with self._lock:
             prev_sess = self._live_nbsc_session
             self._live_session_seq += 1
             sid = self._live_session_seq
-            self._live_nbsc_state = "VERIFYING"
-            self._live_nbsc_verified = False
-            self._live_nbsc_label = f"Verifying {pilot_hz:.0f} Hz carrier..."
+            self._active_lock_mode = eff_init_mode
+            if eff_init_mode == "hard":
+                self._live_nbsc_state = "VERIFYING"
+                self._live_nbsc_verified = False
+                self._live_nbsc_label = f"Verifying {pilot_hz:.0f} Hz carrier..."
+            else:
+                self._live_nbsc_state = "SOFT LOCK" if eff_init_mode == "soft" else "FORCE MON"
+                self._live_nbsc_verified = False
+                self._live_nbsc_label = (
+                    "Soft Lock (sync-only)"
+                    if eff_init_mode == "soft"
+                    else "Force Monitor (raw CRT)"
+                )
 
         if prev_sess is not None:
             try:
@@ -2684,11 +2777,28 @@ class AutoDecodeSquelchDaemon:
                     self._live_nbsc_state = "VERIFIED"
                     self._live_nbsc_verified = True
                     self._live_nbsc_label = ev.get("summary", "NBSC Video")
+                    self._active_lock_mode = "hard"
+                    self._unrecovered_sec = 0.0
+                    self._idle_silence_sec = 0.0
+                    should_emit = True
+                elif kind == "lock_mode_changed":
+                    new_lm = str(ev.get("lock_mode") or "hard")
+                    self._active_lock_mode = new_lm
+                    if new_lm == "hard":
+                        self._live_nbsc_label = ev.get("summary", self._live_nbsc_label or "Hard Lock")
+                    elif new_lm == "soft":
+                        self._live_nbsc_label = "Soft Lock (sync-only)"
+                    elif new_lm == "force":
+                        self._live_nbsc_label = "Force Monitor (raw CRT)"
+                    if bool(ev.get("recovered", False)):
+                        self._unrecovered_sec = 0.0
+                        self._idle_silence_sec = 0.0
                     should_emit = True
                 elif kind == "rejected":
                     self._live_nbsc_state = "REJECTED"
                     self._live_nbsc_verified = False
-                    self._live_nbsc_label = ""
+                    if self.lock_mode == "hard" or not self.live_monitor_continuous:
+                        self._live_nbsc_label = ""
                     should_emit = True
                 elif kind in ("signal_lost", "ended", "error"):
                     self._live_nbsc_state = ev.get("state", self._live_nbsc_state)
@@ -2705,18 +2815,26 @@ class AutoDecodeSquelchDaemon:
         with self._lock:
             init_vol = float(getattr(self, "_live_volume", 0.80))
             init_muted = bool(getattr(self, "_live_muted", False))
+            allow_audio = bool(getattr(self, "enable_live_audio_output", True))
+        src_lbl = (
+            f"DCD Input ({pilot_hz:.0f} Hz)"
+            if eff_init_mode == "hard"
+            else ("Line-In (Soft Lock)" if eff_init_mode == "soft" else "Line-In (Force Monitor)")
+        )
         sess = NBSCLiveSession(
             session_id=sid,
-            source_label=f"DCD Input ({pilot_hz:.0f} Hz)",
+            source_label=src_lbl,
             pilot_hz=pilot_hz,
             buffer_mode=self.live_buffer_mode,
             event_callback=_on_live_evt,
             compensation=comp,
             live_realtime=self.live_realtime,
-            enable_audio_output=True,
+            enable_audio_output=allow_audio,
             initial_volume=init_vol,
             initial_muted=init_muted,
             sample_rate=self.sample_rate,
+            lock_mode=eff_init_mode,
+            fallback_header=self.fallback_header,
         )
         preroll_inter: Optional[array.array] = None
         with self._lock:
@@ -2774,6 +2892,7 @@ class AutoDecodeSquelchDaemon:
                 self._live_nbsc_state = "STANDBY"
                 self._live_nbsc_verified = False
                 self._live_nbsc_label = ""
+                self._active_lock_mode = "standby"
         if sess is not None:
             try:
                 if abort:
@@ -2968,6 +3087,14 @@ class AutoDecodeSquelchDaemon:
             self._feed_r_remainder = array.array("h")
             self._reset_lock_state()
             self._samples_since_fft = 0
+            self._unrecovered_sec = 0.0
+            self._idle_silence_sec = 0.0
+            self._mono_fallback_warn = False
+            self._active_lock_mode = (
+                self.lock_mode
+                if (self.live_monitor_continuous and not self.monitor_only and self.lock_mode in ("soft", "force"))
+                else "standby"
+            )
             self._state = init_state
 
         if self.enable_loopback and self.capture_mode != "manual_feed":
@@ -2986,6 +3113,14 @@ class AutoDecodeSquelchDaemon:
             standard=init_std,
             last_event=init_evt,
         )
+
+        if self.live_monitor_continuous and not self.monitor_only and self.lock_mode in ("soft", "force"):
+            self._start_live_nbsc_session(
+                array.array("h"),
+                1500.0,
+                initial_lock_mode=self.lock_mode,
+                bypass_pilot_check=True,
+            )
 
         if self.capture_mode == "manual_feed":
             return
@@ -3178,7 +3313,12 @@ class AutoDecodeSquelchDaemon:
                     _unregister_child_proc(old_proc)
                     _safe_terminate_proc(old_proc, timeout=0.5)
                 self._active_capture_channels = 1
-                self._emit_status(last_event="Input device rejected 2-ch capture; falling back to mono capture.")
+                self._mono_fallback_warn = True
+                self._emit_status(
+                    force=True,
+                    signal_warning="2-ch capture unsupported on input — degraded to 1-ch mono",
+                    last_event="Input device rejected 2-ch capture; falling back to mono capture.",
+                )
                 try:
                     proc = self._open_capture_handle(1)
                     self._proc = proc
@@ -3226,6 +3366,11 @@ class AutoDecodeSquelchDaemon:
         just_locked = False
         locked_preroll: Optional[array.array] = None
         locked_hz_start = 0.0
+        locked_init_mode = "hard"
+        locked_bypass_pilot = False
+        switch_sess_mode: Optional[str] = None
+        switch_sess_target: Optional[Any] = None
+        idle_shutoff_reason: Optional[str] = None
         feed_live_chunk: Optional[Sequence[int]] = None
         finish_live_mode: Optional[str] = None
 
@@ -3241,31 +3386,35 @@ class AutoDecodeSquelchDaemon:
             self._samples_since_fft += len(samples)
 
             was_locked = self._state == "CARRIER_LOCKED"
-            if was_locked:
+            should_feed_live = bool(
+                self._live_nbsc_session is not None and (was_locked or self.live_monitor_continuous)
+            )
+            if was_locked and not self.live_monitor_continuous:
                 if self._use_right_for_mono and samples_r is not None:
                     self._locked_pcm.extend(samples_r[: len(samples)])
-                    if self._live_nbsc_session is not None:
-                        feed_live_chunk = samples_r[: len(samples)]
                 else:
                     self._locked_pcm.extend(samples)
                     if samples_r is not None:
                         self._locked_pcm_r.extend(samples_r[: len(samples)])
                     elif len(self._locked_pcm_r) > 0:
                         self._locked_pcm_r.extend([0] * len(samples))
-                    if self._live_nbsc_session is not None:
-                        if samples_r is not None:
-                            n_s = min(len(samples), len(samples_r))
-                            l_arr = (
-                                samples[:n_s]
-                                if isinstance(samples, array.array) and samples.typecode == "h"
-                                else array.array("h", samples[:n_s])
-                            )
-                            inter = array.array("h", [0] * (n_s * 2))
-                            inter[0::2] = l_arr
-                            inter[1::2] = samples_r[:n_s]
-                            feed_live_chunk = inter
-                        else:
-                            feed_live_chunk = samples
+
+            if should_feed_live:
+                if self._use_right_for_mono and samples_r is not None:
+                    feed_live_chunk = samples_r[: len(samples)]
+                elif samples_r is not None:
+                    n_s = min(len(samples), len(samples_r))
+                    l_arr = (
+                        samples[:n_s]
+                        if isinstance(samples, array.array) and samples.typecode == "h"
+                        else array.array("h", samples[:n_s])
+                    )
+                    inter = array.array("h", [0] * (n_s * 2))
+                    inter[0::2] = l_arr
+                    inter[1::2] = samples_r[:n_s]
+                    feed_live_chunk = inter
+                else:
+                    feed_live_chunk = samples
 
             # Evaluate FFT when hop_samples accumulated and at least fft_size buffered
             if self._samples_since_fft >= self.hop_samples and len(self._ring) >= self.fft_size:
@@ -3322,6 +3471,230 @@ class AutoDecodeSquelchDaemon:
                             else "Live Audio Scope (Monitor Only)"
                         ),
                     }
+                elif self.live_monitor_continuous:
+                    required_hits = max(
+                        3,
+                        int(round((self.sustain_sec * self.sample_rate) / float(self.hop_samples))),
+                    )
+                    hop_sec = float(self.hop_samples) / float(self.sample_rate)
+                    if not metrics["is_pilot_candidate"] and len(self._ring_r) >= self.fft_size:
+                        metrics_r = PilotToneDetector.analyze_window(
+                            list(self._ring_r)[-self.fft_size:],
+                            sample_rate=self.sample_rate,
+                            pilot_band_hz=self.pilot_band_hz,
+                            min_rms_db=self.min_rms_db,
+                            min_tonality=self.min_tonality,
+                            min_snr_db=self.min_snr_db,
+                            demuffle_eq=self.demuffle_eq,
+                        )
+                        if metrics_r["is_pilot_candidate"] and (
+                            metrics["rms_db"] < -36.0 or metrics_r["rms_db"] > metrics["rms_db"] + 6.0
+                        ):
+                            metrics = metrics_r
+                            vis_fields["waveform_pts"] = metrics.get("waveform_pts", vis_fields["waveform_pts"])
+                            vis_fields["spectrum_bars"] = metrics.get("spectrum_bars", vis_fields["spectrum_bars"])
+                            self._use_right_for_mono = True
+                        elif self._pilot_hits == 0 and self._live_nbsc_session is None:
+                            self._use_right_for_mono = False
+                    elif metrics["is_pilot_candidate"] and self._pilot_hits == 0 and self._live_nbsc_session is None:
+                        self._use_right_for_mono = False
+
+                    if metrics["is_pilot_candidate"]:
+                        freq = metrics["peak_hz"]
+                        if self._pilot_hits == 0:
+                            self._pilot_freq_ema = freq
+                            self._pilot_hits = 1
+                            self._pilot_misses = 0
+                        elif abs(freq - self._pilot_freq_ema) <= max(65.0, 0.08 * self._pilot_freq_ema):
+                            self._pilot_freq_ema = 0.7 * self._pilot_freq_ema + 0.3 * freq
+                            self._pilot_hits += 1
+                            self._pilot_misses = 0
+                        else:
+                            self._pilot_freq_ema = freq
+                            self._pilot_hits = 1
+                            self._pilot_misses = 0
+                        self._pilot_standard = metrics["standard"]
+                    elif self._pilot_hits > 0:
+                        self._pilot_misses += 1
+                        if self._pilot_misses > 2:
+                            self._pilot_hits = 0
+                            self._pilot_misses = 0
+                            self._pilot_freq_ema = 0.0
+
+                    sess = self._live_nbsc_session
+                    sess_verified = bool(sess is not None and sess.verified)
+                    sess_sync = bool(sess is not None and sess.has_sync_lock)
+                    sess_done = bool(sess is not None and sess._done_evt.is_set())
+                    if sess_done and self._live_nbsc_state == "REJECTED":
+                        self._live_nbsc_session = None
+                        sess = None
+
+                    if self.lock_mode in ("soft", "force"):
+                        if sess is None:
+                            preroll_n = min(len(self._ring), int(0.45 * self.sample_rate))
+                            ring_src = self._ring_r if (self._use_right_for_mono and len(self._ring_r) >= preroll_n) else self._ring
+                            locked_preroll = array.array("h", list(ring_src)[-preroll_n:]) if preroll_n > 0 else array.array("h")
+                            locked_hz_start = self._pilot_freq_ema if self._pilot_freq_ema > 0.0 else 1500.0
+                            locked_init_mode = self.lock_mode
+                            locked_bypass_pilot = True
+                            just_locked = True
+                            self._active_lock_mode = self.lock_mode
+                            self._state = "CARRIER_LOCKED"
+                            force_emit = True
+                        elif sess.lock_mode != self.lock_mode and not sess_verified:
+                            switch_sess_mode = self.lock_mode
+                            switch_sess_target = sess
+                            self._active_lock_mode = self.lock_mode
+                        else:
+                            self._active_lock_mode = sess.lock_mode
+                            self._state = "CARRIER_LOCKED"
+                    elif self.lock_mode == "hard":
+                        if sess is None:
+                            if self._pilot_hits >= required_hits:
+                                preroll_n = min(
+                                    len(self._ring),
+                                    self._pilot_hits * self.hop_samples + int(0.35 * self.sample_rate),
+                                )
+                                ring_src = self._ring_r if (self._use_right_for_mono and len(self._ring_r) >= preroll_n) else self._ring
+                                locked_preroll = array.array("h", list(ring_src)[-preroll_n:])
+                                locked_hz_start = self._pilot_freq_ema
+                                locked_init_mode = "hard"
+                                locked_bypass_pilot = False
+                                just_locked = True
+                                self._silence_samples = 0
+                                self._active_lock_mode = "hard"
+                                self._state = "CARRIER_LOCKED"
+                                force_emit = True
+                            else:
+                                self._active_lock_mode = "standby"
+                                self._state = "LISTENING"
+                        else:
+                            if metrics["has_signal"] or sess_sync:
+                                self._silence_samples = 0
+                            else:
+                                self._silence_samples += self.hop_samples
+                            post_sil_samples = int(round(self.post_silence_sec * self.sample_rate))
+                            if self._silence_samples >= post_sil_samples:
+                                self._state = "LISTENING"
+                                self._active_lock_mode = "standby"
+                                self._reset_lock_state()
+                                finish_live_mode = "abort"
+                                force_emit = True
+                            else:
+                                self._active_lock_mode = sess.lock_mode
+                    else:
+                        # Auto Fallback: instant Hard on pilot + N2 -> Soft (soft_stepdown_sec) -> Force (force_stepdown_sec)
+                        if sess is None:
+                            if self._pilot_hits >= required_hits:
+                                preroll_n = min(
+                                    len(self._ring),
+                                    self._pilot_hits * self.hop_samples + int(0.35 * self.sample_rate),
+                                )
+                                ring_src = self._ring_r if (self._use_right_for_mono and len(self._ring_r) >= preroll_n) else self._ring
+                                locked_preroll = array.array("h", list(ring_src)[-preroll_n:])
+                                locked_hz_start = self._pilot_freq_ema
+                                locked_init_mode = "hard"
+                                locked_bypass_pilot = False
+                                just_locked = True
+                                self._unrecovered_sec = 0.0
+                                self._active_lock_mode = "hard"
+                                self._state = "CARRIER_LOCKED"
+                                force_emit = True
+                            else:
+                                self._unrecovered_sec += hop_sec
+                                if self._unrecovered_sec >= self.soft_stepdown_sec:
+                                    preroll_n = min(len(self._ring), int(0.45 * self.sample_rate))
+                                    ring_src = self._ring_r if (self._use_right_for_mono and len(self._ring_r) >= preroll_n) else self._ring
+                                    locked_preroll = array.array("h", list(ring_src)[-preroll_n:]) if preroll_n > 0 else array.array("h")
+                                    locked_hz_start = self._pilot_freq_ema if self._pilot_freq_ema > 0.0 else 1500.0
+                                    locked_init_mode = "soft"
+                                    locked_bypass_pilot = True
+                                    just_locked = True
+                                    self._unrecovered_sec = 0.0
+                                    self._active_lock_mode = "soft"
+                                    self._state = "CARRIER_LOCKED"
+                                    force_emit = True
+                        else:
+                            cur_m = sess.lock_mode
+                            self._active_lock_mode = cur_m
+                            if cur_m == "hard":
+                                if sess_verified and sess_sync:
+                                    self._unrecovered_sec = 0.0
+                                else:
+                                    self._unrecovered_sec += hop_sec
+                                    if self._unrecovered_sec >= self.soft_stepdown_sec:
+                                        switch_sess_mode = "soft"
+                                        switch_sess_target = sess
+                                        self._unrecovered_sec = 0.0
+                                        self._active_lock_mode = "soft"
+                                        force_emit = True
+                            elif cur_m == "soft":
+                                if sess_sync:
+                                    self._unrecovered_sec = 0.0
+                                else:
+                                    self._unrecovered_sec += hop_sec
+                                    if self._unrecovered_sec >= self.force_stepdown_sec:
+                                        switch_sess_mode = "force"
+                                        switch_sess_target = sess
+                                        self._unrecovered_sec = 0.0
+                                        self._active_lock_mode = "force"
+                                        force_emit = True
+                            else:
+                                # Force Monitor stays alive until background N2 sniffer hot-snaps back to Hard or idle shutoff fires
+                                self._unrecovered_sec = 0.0
+
+                    # Idle/no-signal auto-shutoff across continuous modes (when > 0)
+                    if not metrics["has_signal"] and not sess_sync:
+                        self._idle_silence_sec += hop_sec
+                        if self.idle_shutoff_sec > 0.0 and self._idle_silence_sec >= self.idle_shutoff_sec:
+                            idle_shutoff_reason = f"Auto-shutoff after {int(round(self.idle_shutoff_sec))}s idle silence"
+                    else:
+                        self._idle_silence_sec = 0.0
+
+                    if idle_shutoff_reason is None:
+                        eff_lm = self._active_lock_mode
+                        dcd_locked_flag = bool(
+                            eff_lm == "hard" and sess_verified
+                        ) or bool(eff_lm in ("soft", "force") and (sess_sync or sess is not None))
+                        warn_txt = (
+                            "2-ch capture degraded to 1-ch mono"
+                            if self._mono_fallback_warn
+                            else (
+                                f"AUTO FALLBACK · FORCE MONITOR ({metrics['rms_db']:.1f} dBFS)"
+                                if eff_lm == "force"
+                                else (
+                                    f"SOFT LOCK · SYNC-ONLY ({metrics['rms_db']:.1f} dBFS)"
+                                    if eff_lm == "soft"
+                                    else (
+                                        f"HARD LOCK VERIFIED ({self._pilot_freq_ema:.0f} Hz)"
+                                        if eff_lm == "hard" and sess_verified
+                                        else (
+                                            f"Detecting Pilot Tone ({metrics['peak_hz']:.0f} Hz)..."
+                                            if metrics["is_pilot_candidate"]
+                                            else ""
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        std_txt = {
+                            "hard": self._pilot_standard or f"Hard Lock ({self._pilot_freq_ema or 1500.0:.0f} Hz)",
+                            "soft": "Soft Lock (Sync-Only Fallback)",
+                            "force": "Force Monitor (Raw Decode / Squelch Off)",
+                        }.get(eff_lm, "Scanning 5s Rolling Buffer...")
+                        emit_payload = {
+                            **vis_fields,
+                            "state": self._state,
+                            "dcd_locked": dcd_locked_flag,
+                            "peak_hz": round(metrics["peak_hz"], 1),
+                            "rms_db": round(metrics["rms_db"], 1),
+                            "tonality": round(metrics["tonality"], 3),
+                            "snr_db": round(metrics["snr_db"], 1),
+                            "tail_countdown_sec": None,
+                            "signal_warning": warn_txt,
+                            "standard": std_txt,
+                        }
+
                 elif self._state == "LISTENING":
                     required_hits = max(
                         3,
@@ -3491,13 +3864,38 @@ class AutoDecodeSquelchDaemon:
                             "standard": self._pilot_standard or f"Locked ({self._pilot_freq_ema:.0f} Hz)",
                         }
 
+        if idle_shutoff_reason is not None:
+            self._emit_status(
+                force=True,
+                state="STOPPED",
+                dcd_locked=False,
+                signal_warning=idle_shutoff_reason,
+                standard="Idle Auto-Shutoff",
+                last_event=idle_shutoff_reason,
+            )
+            if self.live_video_callback is not None:
+                try:
+                    self.live_video_callback({"kind": "idle_timeout", "summary": idle_shutoff_reason})
+                except Exception:
+                    pass
+            self.stop(flush_locked=False, wait_workers=False)
+            return
+
         if just_locked:
             if locked_preroll is not None:
-                self._start_live_nbsc_session(locked_preroll, locked_hz_start)
-            if self.enable_audio_cue and self.capture_mode != "manual_feed":
+                self._start_live_nbsc_session(
+                    locked_preroll,
+                    locked_hz_start,
+                    initial_lock_mode=locked_init_mode,
+                    bypass_pilot_check=locked_bypass_pilot,
+                )
+            if self.enable_audio_cue and self.capture_mode != "manual_feed" and locked_init_mode == "hard":
                 _play_gentle_cue("lock")
-        elif feed_live_chunk is not None:
-            self._feed_live_nbsc_pcm(feed_live_chunk)
+        else:
+            if switch_sess_target is not None and switch_sess_mode is not None:
+                switch_sess_target.set_lock_mode(switch_sess_mode)
+            if feed_live_chunk is not None:
+                self._feed_live_nbsc_pcm(feed_live_chunk)
 
         if finish_live_mode is not None:
             self._finish_live_nbsc_session(abort=(finish_live_mode == "abort"))
