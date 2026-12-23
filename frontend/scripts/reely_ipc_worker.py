@@ -876,6 +876,70 @@ class WorkerRuntime:
             })
             emit_log("WARN", "SETTINGS", f"Failed persisting settings: {exc}")
 
+    def handle_settings_check_shortcut(self) -> None:
+        try:
+            from Reely_Core.core import shortcuts as sc
+
+            exists = bool(sc.shortcut_exists(REELY_ROOT))
+            desk_dir = sc.resolve_desktop_dir()
+            target_name = "Reely.lnk" if sys.platform.lower().startswith("win") else "Reely.desktop"
+            path = os.path.join(desk_dir, target_name) if exists else ""
+            emit_event({
+                "event": "settings_shortcut_status",
+                "ok": True,
+                "exists": exists,
+                "created": False,
+                "path": path,
+                "message": (
+                    f"Desktop shortcut active ({path})"
+                    if exists
+                    else "Desktop shortcut has not been created yet"
+                ),
+            })
+        except Exception as exc:
+            emit_event({
+                "event": "settings_shortcut_status",
+                "ok": False,
+                "exists": False,
+                "created": False,
+                "path": "",
+                "message": f"Failed checking shortcut status: {exc}",
+            })
+
+    def handle_settings_create_shortcut(self) -> None:
+        try:
+            from Reely_Core.core import shortcuts as sc
+
+            res = sc.create_shortcut(
+                REELY_ROOT,
+                python_exe=sys.executable,
+                force=True,
+            )
+            ok = bool(res.get("ok", False))
+            paths = res.get("paths") or []
+            primary_path = str(paths[0]) if paths else ""
+            msg = str(res.get("message") or ("Desktop shortcut created." if ok else "Failed to create shortcut."))
+            emit_log("INFO" if ok else "WARN", "SETTINGS", msg)
+            emit_event({
+                "event": "settings_shortcut_status",
+                "ok": ok,
+                "exists": ok,
+                "created": bool(res.get("created", False) or ok),
+                "path": primary_path,
+                "message": msg,
+            })
+        except Exception as exc:
+            msg = f"Failed creating desktop shortcut: {exc}"
+            emit_log("WARN", "SETTINGS", msg)
+            emit_event({
+                "event": "settings_shortcut_status",
+                "ok": False,
+                "exists": False,
+                "created": False,
+                "path": "",
+                "message": msg,
+            })
+
     # ------------------------------------------------------------------
     # Live 3D CRT Video Frame Streaming
     # ------------------------------------------------------------------
@@ -3674,6 +3738,10 @@ def main() -> int:
                 rt.handle_sys_run_self_test(cmd_obj)
             elif cmd == "settings_save":
                 rt.handle_settings_save(cmd_obj)
+            elif cmd == "settings_check_shortcut":
+                rt.handle_settings_check_shortcut()
+            elif cmd == "settings_create_shortcut":
+                rt.handle_settings_create_shortcut()
             else:
                 emit_event({"event": "worker_error", "message": f"Unknown IPC command '{cmd}'"})
     finally:

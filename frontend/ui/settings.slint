@@ -1132,6 +1132,65 @@ export component SettingsWorkspace inherits Rectangle {
 
                                 SettingsActionBtn {
                                     horizontal-stretch: 1;
+                                    accent-blue: true;
+                                    label: (SettingsState.shortcut-exists ? "Recreate Desktop Shortcut" : "Create Desktop Shortcut")
+                                        + " · " + SettingsState.shortcut-status-label;
+                                    clicked => {
+                                        root.open-menu = "";
+                                        SettingsState.arm-shortcut-confirm();
+                                    }
+                                }
+                            }
+
+                            // Inline Shortcut Confirmation Guard
+                            if SettingsState.shortcut-confirm-armed: Rectangle {
+                                height: max(46px, sc-row.preferred-height);
+                                border-radius: 7px;
+                                background: #0F1D2CE6;
+                                border-width: 1px;
+                                border-color: #38BDF888;
+
+                                sc-row := HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 10px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: SettingsState.shortcut-exists
+                                            ? "Recreate Reely's Desktop / App Menu shortcut pointing to this installation?"
+                                            : "Create a Desktop / App Menu shortcut so you can launch Reely directly?";
+                                        color: #BAE6FD;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+
+                                    SettingsActionBtn {
+                                        width: 126px;
+                                        height: 28px;
+                                        accent-blue: true;
+                                        label: "Confirm Create";
+                                        clicked => { SettingsState.confirm-create-shortcut(); }
+                                    }
+
+                                    SettingsActionBtn {
+                                        width: 78px;
+                                        height: 28px;
+                                        label: "Cancel";
+                                        clicked => { SettingsState.cancel-shortcut-confirm(); }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                SettingsActionBtn {
+                                    horizontal-stretch: 1;
                                     label: "Open Config Folder";
                                     clicked => {
                                         root.open-menu = "";
@@ -1227,7 +1286,9 @@ export component SettingsWorkspace inherits Rectangle {
                         border-radius: 3.5px;
                         background: SettingsState.reset-confirm-armed
                             ? #F87171
-                            : (AppState.developer-mode ? #FBBF24 : Theme.led-live);
+                            : (SettingsState.shortcut-confirm-armed
+                                ? #38BDF8
+                                : (AppState.developer-mode ? #FBBF24 : Theme.led-live));
                     }
                 }
 

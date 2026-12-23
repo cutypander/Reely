@@ -886,6 +886,9 @@ export global SettingsState {
     in-out property <string> loop-dir-display: "Loop_folder/";
     in-out property <string> config-dir-display: "Export/reely_settings_export.json";
     in-out property <bool> reset-confirm-armed: false;
+    in-out property <bool> shortcut-exists: false;
+    in-out property <bool> shortcut-confirm-armed: false;
+    in-out property <string> shortcut-status-label: "Not created yet";
     in-out property <string> status-line: "Settings ready — preferences organized into collapsible drawers";
 
     callback toggle-developer-mode();
@@ -915,6 +918,9 @@ export global SettingsState {
     callback arm-reset-confirm();
     callback cancel-reset-confirm();
     callback confirm-reset-defaults();
+    callback arm-shortcut-confirm();
+    callback cancel-shortcut-confirm();
+    callback confirm-create-shortcut();
     callback set-all-drawers(bool);
 }
 

@@ -333,6 +333,80 @@ def apply_installed_folder_icon(
         sys.dont_write_bytecode = prev_dont_write
 
 
+def create_installed_shortcut(
+    install_dir: Path,
+    *,
+    python_exe: Optional[str] = None,
+    platform_name: Optional[str] = None,
+    home_dir: Optional[str] = None,
+    desktop_dir: Optional[str] = None,
+    applications_dir: Optional[str] = None,
+    command_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+    force: bool = True,
+) -> Dict[str, Any]:
+    """Create Desktop/Application shortcut cleanly using installed `Reely_Core/core/shortcuts.py`."""
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    install_root = install_dir.resolve()
+    paths_file = install_root / "Reely_Core" / "core" / "paths.py"
+    shortcuts_file = install_root / "Reely_Core" / "core" / "shortcuts.py"
+    if not shortcuts_file.is_file():
+        sys.dont_write_bytecode = prev_dont_write
+        return {
+            "ok": False,
+            "created": False,
+            "already_exists": False,
+            "paths": [],
+            "message": "shortcuts.py not found in install directory.",
+        }
+
+    mod_keys = ("Reely_Core", "Reely_Core.core", "Reely_Core.core.paths", "Reely_Core.core.shortcuts")
+    saved_mods = {k: sys.modules.get(k) for k in mod_keys if k in sys.modules}
+    try:
+        pkg_reely = types.ModuleType("Reely_Core")
+        pkg_reely.__path__ = [str(install_root / "Reely_Core")]
+        pkg_core = types.ModuleType("Reely_Core.core")
+        pkg_core.__path__ = [str(install_root / "Reely_Core" / "core")]
+        sys.modules["Reely_Core"] = pkg_reely
+        sys.modules["Reely_Core.core"] = pkg_core
+
+        if paths_file.is_file():
+            p_spec = importlib.util.spec_from_file_location("Reely_Core.core.paths", str(paths_file))
+            if p_spec and p_spec.loader:
+                p_mod = importlib.util.module_from_spec(p_spec)
+                sys.modules["Reely_Core.core.paths"] = p_mod
+                p_spec.loader.exec_module(p_mod)
+
+        s_spec = importlib.util.spec_from_file_location("Reely_Core.core.shortcuts", str(shortcuts_file))
+        if not s_spec or not s_spec.loader:
+            return {"ok": False, "created": False, "paths": [], "message": "Unable to load shortcuts.py spec."}
+        s_mod = importlib.util.module_from_spec(s_spec)
+        sys.modules["Reely_Core.core.shortcuts"] = s_mod
+        s_spec.loader.exec_module(s_mod)
+
+        plat = platform_name or sys.platform
+        chosen_py = python_exe or _detect_venv_python_for_install(install_root, platform_name=plat) or sys.executable
+        return s_mod.create_shortcut(
+            root_dir=str(install_root),
+            home_dir=home_dir,
+            desktop_dir=desktop_dir,
+            applications_dir=applications_dir,
+            python_exe=chosen_py,
+            platform_name=plat,
+            command_runner=command_runner,
+            force=force,
+        )
+    except Exception as exc:
+        return {"ok": False, "created": False, "paths": [], "message": str(exc)}
+    finally:
+        for k in mod_keys:
+            if k in saved_mods:
+                sys.modules[k] = saved_mods[k]
+            else:
+                sys.modules.pop(k, None)
+        sys.dont_write_bytecode = prev_dont_write
+
+
 def _resolve_windows_pythonw(python_exe: Optional[str] = None) -> str:
     raw = str(python_exe or sys.executable or "pythonw.exe").strip()
     if not raw:
@@ -903,12 +977,14 @@ def install_or_repair(
     branch: str = DEFAULT_BRANCH,
     no_launch: bool = False,
     apply_icon: bool = True,
+    create_shortcut: bool = False,
     release_tag: Optional[str] = None,
     skip_frontend_binary: bool = False,
     build_from_source: bool = False,
     skip_venv: bool = False,
     install_ffmpeg: bool = False,
     timeout: float = 25.0,
+    progress_callback: Optional[Callable[[str], None]] = None,
     urlopen_fn: Optional[Callable[..., Any]] = None,
     command_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
     popen_fn: Optional[Callable[..., Any]] = None,
@@ -916,21 +992,30 @@ def install_or_repair(
     machine_name: Optional[str] = None,
     python_exe: Optional[str] = None,
     which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    home_dir: Optional[str] = None,
+    desktop_dir: Optional[str] = None,
+    applications_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Perform a Fresh Install or non-destructive Repair of Reely into `install_dir`."""
+    def _emit_step(msg: str) -> None:
+        print(f"[Reely Installer] {msg}")
+        if progress_callback is not None:
+            try:
+                progress_callback(msg)
+            except Exception:
+                pass
+
     target_dir = Path(install_dir or default_install_dir()).expanduser().resolve()
     owner, repo = parse_github_repo(repo_url)
     repair = is_existing_install(target_dir)
     mode = "repair" if repair else "install"
 
     if repair:
-        print(
-            f"[Reely Installer] Existing installation detected at {target_dir}.\n"
-            "  -> Repairing Reely core files while strictly preserving "
-            "User_data/, Convert/, Export/, Formatted/, .venv/, and frontend/target/..."
+        _emit_step(
+            f"Existing installation detected at {target_dir} — repairing core files while preserving User_data/, Convert/, Export/, Formatted/, .venv/, and frontend/target/..."
         )
     else:
-        print(f"[Reely Installer] Fresh installing Reely into {target_dir}...")
+        _emit_step(f"Downloading Reely source archive into {target_dir}...")
 
     sha, commit_msg = fetch_latest_commit_sha(
         owner,
@@ -946,6 +1031,7 @@ def install_or_repair(
         timeout=timeout,
         urlopen_fn=urlopen_fn,
     )
+    _emit_step("Extracting repository files cleanly...")
     ext_res = extract_archive_safely(zip_bytes, target_dir, repair=repair)
     final_sha = sha or ext_res.get("archive_sha_hint") or ""
 
@@ -955,7 +1041,7 @@ def install_or_repair(
 
     frontend_res: Dict[str, Any] = {"ok": False, "installed": False, "source": "skipped", "message": "Skipped by flag."}
     if not skip_frontend_binary:
-        print("[Reely Installer] Checking prebuilt Rust/Slint UI binaries...")
+        _emit_step("Checking prebuilt Rust/Slint UI binaries...")
         frontend_res = install_prebuilt_frontend(
             target_dir,
             owner,
@@ -968,18 +1054,18 @@ def install_or_repair(
             urlopen_fn=urlopen_fn,
             command_runner=command_runner,
         )
-        print(f"[Reely Installer] {frontend_res['message']}")
+        _emit_step(str(frontend_res["message"]))
 
     venv_res: Dict[str, Any] = {"ok": False, "venv_python": None, "packages_installed": False, "message": "Skipped by flag."}
     if not skip_venv:
-        print("[Reely Installer] Setting up Python .venv and runtime dependencies...")
+        _emit_step("Setting up Python .venv and runtime dependencies...")
         venv_res = setup_python_venv(
             target_dir,
             python_exe=python_exe,
             platform_name=platform_name,
             command_runner=command_runner,
         )
-        print(f"[Reely Installer] {venv_res['message']}")
+        _emit_step(str(venv_res["message"]))
 
     ffmpeg_res = check_ffmpeg_runtime(
         platform_name=platform_name,
@@ -987,8 +1073,8 @@ def install_or_repair(
         command_runner=command_runner,
         which_fn=which_fn,
     )
-    if not ffmpeg_res.get("available"):
-        print(f"[Reely Installer] Notice: {ffmpeg_res['message']}")
+    if not ffmpeg_res.get("available") or ffmpeg_res.get("installed_now"):
+        _emit_step(f"FFmpeg: {ffmpeg_res['message']}")
 
     icon_res = (
         apply_installed_folder_icon(
@@ -1000,8 +1086,29 @@ def install_or_repair(
         else {"ok": False, "supported": False, "message": "Skipped by flag."}
     )
 
+    shortcut_res: Dict[str, Any] = {
+        "ok": False,
+        "created": False,
+        "skipped": True,
+        "message": "Skipped (unchecked).",
+    }
+    if create_shortcut:
+        _emit_step("Creating Desktop shortcut...")
+        shortcut_res = create_installed_shortcut(
+            target_dir,
+            python_exe=python_exe,
+            platform_name=platform_name,
+            home_dir=home_dir,
+            desktop_dir=desktop_dir,
+            applications_dir=applications_dir,
+            command_runner=command_runner,
+            force=True,
+        )
+        _emit_step(str(shortcut_res.get("message") or "Shortcut processed."))
+
     launch_res: Dict[str, Any] = {"ok": True, "launched": False, "cmd": None}
     if not no_launch:
+        _emit_step("Launching Reely...")
         launch_res = launch_installed_reely(
             target_dir,
             python_exe=python_exe,
@@ -1016,7 +1123,7 @@ def install_or_repair(
         + (f", {ext_res['preserved_skipped']} user files preserved" if repair else "")
         + ")."
     )
-    print(f"[Reely Installer] {summary_msg}")
+    _emit_step(summary_msg)
     return {
         "ok": True,
         "mode": mode,
@@ -1033,9 +1140,373 @@ def install_or_repair(
         "venv": venv_res,
         "ffmpeg": ffmpeg_res,
         "folder_icon": icon_res,
+        "shortcut": shortcut_res,
         "launch": launch_res,
         "message": summary_msg,
     }
+
+
+def should_launch_wizard(
+    argv: Sequence[str],
+    *,
+    platform_name: Optional[str] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Return True when the white Setup Wizard GUI should open instead of headless CLI."""
+    args_list = [str(a).strip() for a in argv if str(a).strip()]
+    if "--cli" in args_list or "--no-gui" in args_list:
+        return False
+    if "--gui" in args_list:
+        return True
+    if args_list:
+        return False
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        return True
+    env = os.environ if environ is None else environ
+    return bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+
+def launch_installer_wizard(
+    *,
+    default_dir: Optional[Path] = None,
+    repo_url: str = DEFAULT_REPO_URL,
+    branch: str = DEFAULT_BRANCH,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+    command_runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+    popen_fn: Optional[Callable[..., Any]] = None,
+    platform_name: Optional[str] = None,
+) -> int:
+    """Display the crisp white Setup Wizard window (`tkinter`/`ttk`, pure stdlib)."""
+    try:
+        import threading
+        import tkinter as tk
+        from tkinter import filedialog, ttk
+    except Exception:
+        print("[Reely Installer] GUI wizard unavailable; running headless installer.")
+        install_or_repair(
+            install_dir=default_dir,
+            repo_url=repo_url,
+            branch=branch,
+            urlopen_fn=urlopen_fn,
+            command_runner=command_runner,
+            popen_fn=popen_fn,
+            platform_name=platform_name,
+        )
+        return 0
+
+    try:
+        root = tk.Tk()
+    except Exception:
+        print("[Reely Installer] No graphical display available; running headless installer.")
+        install_or_repair(
+            install_dir=default_dir,
+            repo_url=repo_url,
+            branch=branch,
+            urlopen_fn=urlopen_fn,
+            command_runner=command_runner,
+            popen_fn=popen_fn,
+            platform_name=platform_name,
+        )
+        return 0
+
+    plat = (platform_name or sys.platform).lower()
+    is_win = plat.startswith("win")
+    exit_code = [0]
+
+    bg_white = "#FFFFFF"
+    bg_bar = "#F3F4F6"
+    bg_log = "#F9FAFB"
+    fg_dark = "#111827"
+    fg_muted = "#6B7280"
+    accent = "#DC2626"
+    accent_hover = "#B91C1C"
+    border_col = "#D1D5DB"
+
+    root.title("Reely Setup Wizard")
+    w_px, h_px = 510, 480 if is_win else 450
+    root.configure(bg=bg_white)
+    root.resizable(False, False)
+    try:
+        scr_w = root.winfo_screenwidth()
+        scr_h = root.winfo_screenheight()
+        root.geometry(f"{w_px}x{h_px}+{max(0, (scr_w - w_px) // 2)}+{max(0, (scr_h - h_px) // 2)}")
+    except Exception:
+        root.geometry(f"{w_px}x{h_px}")
+
+    style = ttk.Style(root)
+    try:
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure("Reely.Horizontal.TProgressbar", troughcolor="#E5E7EB", background=accent, thickness=10)
+    except Exception:
+        pass
+
+    # Top crimson accent strip
+    tk.Frame(root, bg=accent, height=4).pack(fill="x", side="top")
+
+    body = tk.Frame(root, bg=bg_white, padx=22, pady=16)
+    body.pack(fill="both", expand=True)
+
+    tk.Label(
+        body,
+        text="Reely Setup Wizard",
+        bg=bg_white,
+        fg=fg_dark,
+        font=("TkDefaultFont", 14, "bold"),
+        anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        body,
+        text="Downloads Reely from GitHub, sets up the UI & Python environment cleanly.",
+        bg=bg_white,
+        fg=fg_muted,
+        font=("TkDefaultFont", 9),
+        anchor="w",
+    ).pack(fill="x", pady=(2, 12))
+
+    # Destination Folder
+    tk.Label(
+        body,
+        text="Install Location",
+        bg=bg_white,
+        fg=fg_dark,
+        font=("TkDefaultFont", 9, "bold"),
+        anchor="w",
+    ).pack(fill="x")
+
+    dir_var = tk.StringVar(value=str((default_dir or default_install_dir()).resolve()))
+    dir_row = tk.Frame(body, bg=bg_white)
+    dir_row.pack(fill="x", pady=(4, 12))
+
+    dir_entry = tk.Entry(
+        dir_row,
+        textvariable=dir_var,
+        bg="#FFFFFF",
+        fg=fg_dark,
+        relief="solid",
+        bd=1,
+        highlightthickness=0,
+    )
+    dir_entry.pack(side="left", fill="x", expand=True, ipady=4)
+
+    def _browse_dir() -> None:
+        picked = filedialog.askdirectory(initialdir=dir_var.get() or str(Path.home()), title="Select Reely Install Folder")
+        if picked:
+            dir_var.set(str(Path(picked).resolve()))
+
+    browse_btn = tk.Button(
+        dir_row,
+        text="Browse...",
+        command=_browse_dir,
+        bg=bg_bar,
+        fg=fg_dark,
+        activebackground="#E5E7EB",
+        relief="flat",
+        padx=10,
+        pady=3,
+        highlightbackground=border_col,
+        highlightthickness=1,
+    )
+    browse_btn.pack(side="left", padx=(8, 0))
+
+    # Options
+    tk.Label(
+        body,
+        text="Setup Options",
+        bg=bg_white,
+        fg=fg_dark,
+        font=("TkDefaultFont", 9, "bold"),
+        anchor="w",
+    ).pack(fill="x", pady=(0, 4))
+
+    opts_box = tk.Frame(body, bg=bg_white)
+    opts_box.pack(fill="x", pady=(0, 10))
+
+    var_shortcut = tk.BooleanVar(value=False)  # Unchecked by default per user choice
+    var_frontend = tk.BooleanVar(value=True)
+    var_venv = tk.BooleanVar(value=True)
+    var_ffmpeg = tk.BooleanVar(value=False)
+    var_launch = tk.BooleanVar(value=True)
+
+    cb_cfg: Dict[str, Any] = {
+        "bg": bg_white,
+        "fg": fg_dark,
+        "activebackground": bg_white,
+        "activeforeground": fg_dark,
+        "selectcolor": bg_white,
+        "anchor": "w",
+        "highlightthickness": 0,
+    }
+    checkboxes: List[tk.Checkbutton] = []
+    for text_lbl, var_ref in [
+        ("Create Desktop shortcut", var_shortcut),
+        ("Download prebuilt Rust/Slint UI binaries (GitHub Releases)", var_frontend),
+        ("Set up Python virtual environment (.venv) & dependencies", var_venv),
+        *(
+            [("Install FFmpeg automatically via winget", var_ffmpeg)]
+            if is_win
+            else []
+        ),
+        ("Launch Reely when setup completes", var_launch),
+    ]:
+        cb = tk.Checkbutton(opts_box, text=text_lbl, variable=var_ref, **cb_cfg)
+        cb.pack(fill="x", pady=1)
+        checkboxes.append(cb)
+
+    # Progress & log area
+    status_var = tk.StringVar(value="Ready to install.")
+    tk.Label(
+        body,
+        textvariable=status_var,
+        bg=bg_white,
+        fg=fg_muted,
+        font=("TkDefaultFont", 9),
+        anchor="w",
+    ).pack(fill="x", pady=(4, 4))
+
+    pbar = ttk.Progressbar(body, mode="determinate", maximum=100, value=0, style="Reely.Horizontal.TProgressbar")
+    pbar.pack(fill="x", pady=(0, 8))
+
+    log_box = tk.Text(
+        body,
+        height=6,
+        bg=bg_log,
+        fg=fg_dark,
+        relief="solid",
+        bd=1,
+        font=("TkFixedFont", 8),
+        wrap="word",
+        state="disabled",
+    )
+    log_box.pack(fill="both", expand=True)
+
+    def _append_log(line: str) -> None:
+        log_box.configure(state="normal")
+        log_box.insert("end", line.rstrip() + "\n")
+        log_box.see("end")
+        log_box.configure(state="disabled")
+
+    # Bottom white/grey footer bar
+    footer = tk.Frame(root, bg=bg_bar, padx=22, pady=12)
+    footer.pack(fill="x", side="bottom")
+
+    primary_btn = tk.Button(
+        footer,
+        text="Install Reely",
+        bg=accent,
+        fg="#FFFFFF",
+        activebackground=accent_hover,
+        activeforeground="#FFFFFF",
+        font=("TkDefaultFont", 9, "bold"),
+        relief="flat",
+        padx=18,
+        pady=6,
+        cursor="hand2",
+    )
+    primary_btn.pack(side="right")
+
+    cancel_btn = tk.Button(
+        footer,
+        text="Cancel",
+        command=root.destroy,
+        bg="#FFFFFF",
+        fg=fg_dark,
+        activebackground="#E5E7EB",
+        relief="flat",
+        padx=14,
+        pady=6,
+        highlightbackground=border_col,
+        highlightthickness=1,
+    )
+    cancel_btn.pack(side="right", padx=(0, 8))
+
+    running = [False]
+
+    def _refresh_mode_label(*_args: Any) -> None:
+        if running[0]:
+            return
+        try:
+            p = Path(dir_var.get().strip() or str(default_install_dir())).expanduser()
+            is_rep = is_existing_install(p)
+        except Exception:
+            is_rep = False
+        primary_btn.configure(text="Repair Reely" if is_rep else "Install Reely")
+
+    dir_var.trace_add("write", _refresh_mode_label)
+    _refresh_mode_label()
+
+    def _set_controls_enabled(enabled: bool) -> None:
+        state_val = "normal" if enabled else "disabled"
+        dir_entry.configure(state=state_val)
+        browse_btn.configure(state=state_val)
+        primary_btn.configure(state=state_val)
+        for cb in checkboxes:
+            cb.configure(state=state_val)
+
+    def _start_install() -> None:
+        if running[0]:
+            return
+        running[0] = True
+        _set_controls_enabled(False)
+        cancel_btn.configure(state="disabled")
+        status_var.set("Starting setup...")
+        pbar.configure(mode="indeterminate")
+        pbar.start(12)
+        _append_log(f"Target folder: {dir_var.get().strip()}")
+
+        chosen_dir = Path(dir_var.get().strip() or str(default_install_dir()))
+        want_shortcut = bool(var_shortcut.get())
+        skip_fe = not bool(var_frontend.get())
+        skip_v = not bool(var_venv.get())
+        want_ffmpeg = bool(var_ffmpeg.get()) if is_win else False
+        want_launch = bool(var_launch.get())
+
+        def _worker() -> None:
+            try:
+                res = install_or_repair(
+                    install_dir=chosen_dir,
+                    repo_url=repo_url,
+                    branch=branch,
+                    no_launch=(not want_launch),
+                    apply_icon=True,
+                    create_shortcut=want_shortcut,
+                    skip_frontend_binary=skip_fe,
+                    skip_venv=skip_v,
+                    install_ffmpeg=want_ffmpeg,
+                    progress_callback=lambda m: root.after(0, lambda msg=m: (status_var.set(msg[:78]), _append_log(msg))),
+                    urlopen_fn=urlopen_fn,
+                    command_runner=command_runner,
+                    popen_fn=popen_fn,
+                    platform_name=platform_name,
+                )
+                def _on_done() -> None:
+                    running[0] = False
+                    pbar.stop()
+                    pbar.configure(mode="determinate", value=100)
+                    status_var.set("Setup complete!")
+                    cancel_btn.configure(text="Close", state="normal", command=root.destroy)
+                    if want_launch and res.get("ok"):
+                        root.after(700, root.destroy)
+                root.after(0, _on_done)
+            except Exception as exc:
+                err_txt = str(exc)
+                exit_code[0] = 1
+                def _on_err() -> None:
+                    running[0] = False
+                    pbar.stop()
+                    pbar.configure(mode="determinate", value=0)
+                    status_var.set(f"Setup failed: {err_txt[:68]}")
+                    _append_log(f"ERROR: {err_txt}")
+                    _set_controls_enabled(True)
+                    cancel_btn.configure(text="Close", state="normal")
+                root.after(0, _on_err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    primary_btn.configure(command=_start_install)
+    root.mainloop()
+    return exit_code[0]
 
 
 def main(
@@ -1046,6 +1517,15 @@ def main(
     popen_fn: Optional[Callable[..., Any]] = None,
     platform_name: Optional[str] = None,
 ) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if should_launch_wizard(raw_argv, platform_name=platform_name):
+        return launch_installer_wizard(
+            urlopen_fn=urlopen_fn,
+            command_runner=command_runner,
+            popen_fn=popen_fn,
+            platform_name=platform_name,
+        )
+
     parser = argparse.ArgumentParser(
         description="Standalone pure-stdlib installer & repair utility for Reely.",
     )
@@ -1091,6 +1571,22 @@ def main(
         help="On Windows, attempt `winget install Gyan.FFmpeg` if ffmpeg/ffprobe are missing",
     )
     parser.add_argument(
+        "--create-shortcut",
+        action="store_true",
+        help="Create a Desktop / Application shortcut for Reely after install",
+    )
+    parser.add_argument(
+        "--cli",
+        "--no-gui",
+        action="store_true",
+        help="Run headless command-line installer instead of opening the Setup Wizard window",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Force opening the white Setup Wizard window",
+    )
+    parser.add_argument(
         "--no-launch",
         action="store_true",
         help="Install/repair without auto-launching launch.py afterward",
@@ -1106,7 +1602,7 @@ def main(
         default=25.0,
         help="Network timeout in seconds (default: 25)",
     )
-    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    args = parser.parse_args(raw_argv)
 
     try:
         install_or_repair(
@@ -1115,6 +1611,7 @@ def main(
             branch=args.branch,
             no_launch=bool(args.no_launch),
             apply_icon=(not bool(args.no_folder_icon)),
+            create_shortcut=bool(args.create_shortcut),
             release_tag=args.release_tag,
             skip_frontend_binary=bool(args.skip_frontend_binary),
             build_from_source=bool(args.build_from_source),
@@ -1140,6 +1637,7 @@ __all__ = [
     "apply_installed_folder_icon",
     "build_post_install_launch_command",
     "check_ffmpeg_runtime",
+    "create_installed_shortcut",
     "default_install_dir",
     "detect_frontend_asset_name",
     "download_zipball",
@@ -1150,9 +1648,11 @@ __all__ = [
     "install_prebuilt_frontend",
     "is_existing_install",
     "launch_installed_reely",
+    "launch_installer_wizard",
     "main",
     "parse_github_repo",
     "setup_python_venv",
+    "should_launch_wizard",
 ]
 
 

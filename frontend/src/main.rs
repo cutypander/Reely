@@ -5538,7 +5538,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 pause_retro_emu_if_running(&win, &r_guard, &log, "navigated away");
             }
             if prev_page == "settings" && target != "settings" {
-                win.global::<SettingsState>().set_reset_confirm_armed(false);
+                let s = win.global::<SettingsState>();
+                s.set_reset_confirm_armed(false);
+                s.set_shortcut_confirm_armed(false);
             }
             if target == "video_studio" {
                 c3d.borrow_mut().reset_stage_fade();
@@ -5987,7 +5989,10 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             for ev in events {
                 match ev {
-                    backend_bridge::BridgeEvent::Hello(_) | backend_bridge::BridgeEvent::Pong { .. } => {}
+                    backend_bridge::BridgeEvent::Hello(_) => {
+                        b_ctrl.send_cmd(&backend_bridge::BridgeCommand::SettingsCheckShortcut);
+                    }
+                    backend_bridge::BridgeEvent::Pong { .. } => {}
                     backend_bridge::BridgeEvent::TicketProgress(prog) => {
                         let canon_prog = if prog.progress.is_finite() {
                             prog.progress.clamp(0.0, 1.0)
@@ -6788,6 +6793,39 @@ fn main() -> Result<(), slint::PlatformError> {
                                     SharedString::from(parent.display().to_string()),
                                 );
                             }
+                        }
+                    }
+                    backend_bridge::BridgeEvent::SettingsShortcutStatus {
+                        ok,
+                        exists,
+                        created,
+                        path,
+                        message,
+                    } => {
+                        let s = win.global::<SettingsState>();
+                        s.set_shortcut_exists(exists);
+                        s.set_shortcut_status_label(SharedString::from(if exists {
+                            "Installed"
+                        } else if !ok {
+                            "Unavailable"
+                        } else {
+                            "Not created yet"
+                        }));
+                        if (created || !ok) && !message.is_empty() {
+                            s.set_status_line(SharedString::from(message.as_str()));
+                        }
+                        if created || !ok {
+                            let detail = if path.is_empty() {
+                                message.clone()
+                            } else {
+                                format!("{} ({})", message, path)
+                            };
+                            log.log(
+                                win,
+                                if ok { "INFO" } else { "WARN" },
+                                "SETTINGS",
+                                detail,
+                            );
                         }
                     }
                     backend_bridge::BridgeEvent::HealthReport {
@@ -13445,6 +13483,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if s.get_reset_confirm_armed() {
                 return;
             }
+            s.set_shortcut_confirm_armed(false);
             s.set_reset_confirm_armed(true);
             let msg = "Confirm Reset All Settings below or click Cancel to abort";
             s.set_status_line(SharedString::from(msg));
@@ -13495,6 +13534,7 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             sync_crt_appearance(&w, &c3d);
             w.global::<SettingsState>().set_reset_confirm_armed(false);
+            w.global::<SettingsState>().set_shortcut_confirm_armed(false);
             w.global::<AppState>().set_sim_popover_open(false);
             w.global::<CalibrationState>().set_tools_open(false);
             {
@@ -13550,6 +13590,55 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 "Collapsed all Settings subsection drawers"
             }));
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let b_ctrl = bridge_ctrl.clone();
+        let log = session_log.clone();
+        app.global::<SettingsState>().on_arm_shortcut_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let s = w.global::<SettingsState>();
+            if s.get_shortcut_confirm_armed() {
+                return;
+            }
+            s.set_reset_confirm_armed(false);
+            s.set_shortcut_confirm_armed(true);
+            b_ctrl.send_cmd(&backend_bridge::BridgeCommand::SettingsCheckShortcut);
+            let msg = "Confirm Desktop shortcut creation below or click Cancel to abort";
+            s.set_status_line(SharedString::from(msg));
+            log.log(&w, "INFO", "SETTINGS", "Armed Desktop shortcut confirmation");
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let log = session_log.clone();
+        app.global::<SettingsState>().on_cancel_shortcut_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let s = w.global::<SettingsState>();
+            if !s.get_shortcut_confirm_armed() {
+                return;
+            }
+            s.set_shortcut_confirm_armed(false);
+            let msg = "Cancelled Desktop shortcut creation";
+            s.set_status_line(SharedString::from(msg));
+            log.log(&w, "INFO", "SETTINGS", msg);
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let b_ctrl = bridge_ctrl.clone();
+        let log = session_log.clone();
+        app.global::<SettingsState>().on_confirm_create_shortcut(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let s = w.global::<SettingsState>();
+            if !s.get_shortcut_confirm_armed() {
+                return;
+            }
+            s.set_shortcut_confirm_armed(false);
+            s.set_status_line(SharedString::from("Creating Desktop shortcut..."));
+            log.log(&w, "INFO", "SETTINGS", "Confirmed Desktop shortcut creation");
+            b_ctrl.send_cmd(&backend_bridge::BridgeCommand::SettingsCreateShortcut);
         });
     }
 

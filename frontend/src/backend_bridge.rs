@@ -286,6 +286,8 @@ pub enum BridgeCommand {
     SettingsSave {
         settings: SettingsProfileDto,
     },
+    SettingsCheckShortcut,
+    SettingsCreateShortcut,
     Shutdown,
 }
 
@@ -625,6 +627,18 @@ pub enum BridgeEvent {
         ok: bool,
         #[serde(default)]
         path: String,
+    },
+    SettingsShortcutStatus {
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        exists: bool,
+        #[serde(default)]
+        created: bool,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        message: String,
     },
     WorkerLog {
         #[serde(default)]
@@ -1851,6 +1865,38 @@ mod tests {
                 active_lock_mode, ..
             } => assert_eq!(active_lock_mode, ""),
             other => panic!("unexpected event variant: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn settings_shortcut_ndjson_roundtrip() {
+        let chk = serialize_command_ndjson(&BridgeCommand::SettingsCheckShortcut).expect("serialize check");
+        let chk_v: Value = serde_json::from_str(chk.trim()).expect("parse check json");
+        assert_eq!(chk_v["cmd"], "settings_check_shortcut");
+
+        let mk = serialize_command_ndjson(&BridgeCommand::SettingsCreateShortcut).expect("serialize create");
+        let mk_v: Value = serde_json::from_str(mk.trim()).expect("parse create json");
+        assert_eq!(mk_v["cmd"], "settings_create_shortcut");
+
+        let ev = parse_bridge_event_line(
+            r#"{"event":"settings_shortcut_status","ok":true,"exists":true,"created":true,"path":"C:\\Users\\Demo\\Desktop\\Reely.lnk","message":"Windows desktop shortcut created"}"#,
+        )
+        .expect("parse settings_shortcut_status");
+        match ev {
+            BridgeEvent::SettingsShortcutStatus {
+                ok,
+                exists,
+                created,
+                path,
+                message,
+            } => {
+                assert!(ok);
+                assert!(exists);
+                assert!(created);
+                assert!(path.ends_with("Reely.lnk"));
+                assert!(message.contains("created"));
+            }
+            other => panic!("unexpected event: {:?}", other),
         }
     }
 }
